@@ -93,6 +93,7 @@ fn spawn(
                 &[
                     ("Up Down", "pick a track"),
                     ("Enter", "drive"),
+                    ("T", "race together"),
                     ("F11", "full screen"),
                     ("Q", "quit"),
                 ],
@@ -193,6 +194,9 @@ fn pick(
     }
     if go && library.current().is_some() {
         next.set(Screen::Race);
+    }
+    if keys.just_pressed(KeyCode::KeyT) || pad(GamepadButton::West) {
+        next.set(Screen::Lobby);
     }
     if keys.just_pressed(KeyCode::KeyQ) {
         exit.write(AppExit::Success);

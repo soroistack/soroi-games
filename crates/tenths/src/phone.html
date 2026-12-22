@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0b1a22">
+<title>Tenths</title>
+<style>
+  @font-face { font-family: Geist; src: url(/font); font-weight: 600; }
+  * { box-sizing: border-box; margin: 0; -webkit-tap-highlight-color: transparent; }
+  :root { --mine: #e2553d; --ink: #faf7f0; --dim: #a9b8bf; --deep: #0b1a22; --raised: #17303c; }
+  html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
+  body {
+    background: var(--deep); color: var(--ink); font: 600 17px/1.35 Geist, system-ui, sans-serif;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: none;
+  }
+  body > * { position: fixed; inset: 0; padding: max(16px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); }
+  [hidden] { display: none !important; }
+  h1 { font-size: clamp(34px, 11vmin, 56px); line-height: 1.05; letter-spacing: -.02em; }
+  p { color: var(--dim); }
+
+  #form, #wait { display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 14px; text-align: center; }
+  #form input, .go, .other { width: min(320px, 100%); height: 56px; border-radius: 12px; font: inherit; font-size: 19px; border: 0; }
+  #form input { background: var(--raised); color: var(--ink); text-align: center; -webkit-user-select: text; user-select: text; touch-action: manipulation; }
+  #form input::placeholder { color: var(--dim); }
+  #form input:focus-visible, button:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+  .go { background: var(--mine); color: #fff; }
+  .go:active { filter: brightness(1.15); }
+  .other { background: none; color: var(--dim); }
+  #wait h1 { color: var(--mine); }
+
+  #drive { padding: 0; }
+  #stick { position: absolute; left: 0; top: 0; bottom: 0; width: 46%; }
+  #base { position: absolute; width: 148px; height: 148px; margin: -74px; border-radius: 50%; background: var(--raised); }
+  #base::before, #base::after { content: ""; position: absolute; top: 50%; border: 9px solid transparent; transform: translateY(-50%); }
+  #base::before { left: 2px; border-right-color: var(--dim); }
+  #base::after { right: 2px; border-left-color: var(--dim); }
+  #knob { position: absolute; z-index: 1; left: 50%; top: 50%; width: 76px; height: 76px; margin: -38px; border-radius: 50%; background: var(--mine); }
+  #pedals { position: absolute; right: 0; top: 0; bottom: 0; width: 54%; }
+  .pedal {
+    position: absolute; display: grid; place-items: center; border-radius: 20px; font-size: 21px;
+    bottom: max(22px, env(safe-area-inset-bottom)); background: var(--raised);
+  }
+  #gas { right: max(22px, env(safe-area-inset-right)); width: 40%; height: min(62%, 260px); background: color-mix(in srgb, var(--mine) 45%, var(--deep)); }
+  #brake { right: calc(max(22px, env(safe-area-inset-right)) + 40% + 12px); width: 34%; height: min(42%, 180px); }
+  #gas.on { background: var(--mine); }
+  #brake.on { background: #3a6478; }
+  #top { position: absolute; left: 0; right: 0; top: max(12px, env(safe-area-inset-top)); display: flex; justify-content: center; align-items: baseline; gap: 12px; pointer-events: none; font-variant-numeric: tabular-nums; }
+  #top b { font-size: 24px; color: var(--mine); }
+  #top span { color: var(--dim); }
+  #back {
+    position: absolute; right: max(16px, env(safe-area-inset-right)); top: max(10px, env(safe-area-inset-top)); height: 46px; padding: 0 16px;
+    border: 0; border-radius: 12px; background: var(--raised); color: var(--ink); font: inherit; font-size: 15px;
+  }
+  #back.on { background: #3a6478; }
+  @media (orientation: portrait) {
+    #stick { top: 40%; width: 50%; }
+    #pedals { top: 40%; width: 50%; }
+    #gas { width: 48%; }
+    #brake { width: 36%; right: calc(max(22px, env(safe-area-inset-right)) + 48% + 8px); }
+    #back { top: calc(max(12px, env(safe-area-inset-top)) + 44px); }
+    #turn { display: block !important; }
+  }
+  #turn { display: none; position: absolute; left: 24px; right: 24px; top: 27%; text-align: center; }
+  #lost { inset: auto 0 0 0 !important; padding: 12px !important; text-align: center; background: #7a2417; }
+</style>
+
+<form id="form">
+  <h1>Tenths</h1>
+  <input id="name" maxlength="10" placeholder="Your name" aria-label="Your name" autocomplete="off" autocapitalize="words" enterkeyhint="go">
+  <button class="go">Join</button>
+</form>
+
+<main id="wait" hidden>
+  <h1 id="big"></h1>
+  <p id="small"></p>
+  <button class="go" id="main"></button>
+  <button class="other" id="other"></button>
+</main>
+
+<main id="drive" hidden>
+  <div id="stick"><div id="base"><div id="knob"></div></div></div>
+  <div id="pedals"><div class="pedal" id="brake">Brake</div><div class="pedal" id="gas">Gas</div></div>
+  <div id="top"><b id="place"></b><span id="note"></span></div>
+  <p id="turn">Turn your phone sideways</p>
+  <button id="back">Last checkpoint</button>
+</main>
+
+<div id="lost" role="status" hidden>Connection lost, trying again</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const kept = {
+  get(k) { try { return localStorage.getItem(k) } catch { return null } },
+  set(k, v) { try { localStorage.setItem(k, v) } catch {} },
+};
+let token = kept.get('token');
+if (!token) {
+  token = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
+  kept.set('token', token);
+}
+let name = '', socket, mode = 'form';
+$('name').value = kept.get('name') || '';
+
+function screen(next) {
+  mode = next;
+  $('form').hidden = next !== 'form';
+  $('wait').hidden = next !== 'wait';
+  $('drive').hidden = next !== 'drive';
+  if (next === 'drive') { place(); } else { letGo(); }
+}
+
+$('form').onsubmit = e => {
+  e.preventDefault();
+  name = $('name').value.trim();
+  if (!name) { $('name').focus(); return }
+  kept.set('name', name);
+  $('name').blur();
+  // Android turns the phone sideways by itself in full screen. iPhones have neither.
+  document.documentElement.requestFullscreen?.().then(() => screen_lock()).catch(() => {});
+  connect();
+};
+const screen_lock = () => window.screen.orientation?.lock?.('landscape').catch(() => {});
+
+function connect() {
+  socket = new WebSocket(`ws://${location.host}/join`);
+  socket.onopen = () => {
+    $('lost').hidden = true;
+    socket.send(`hello\t${token}\t${name}`);
+    sent = '';
+  };
+  socket.onmessage = e => {
+    const [what, ...rest] = e.data.split('\t');
+    if (what === 'buzz') { navigator.vibrate?.(+rest[0]); return }
+    const [next, color, big, small, main, other] = rest;
+    document.documentElement.style.setProperty('--mine', color);
+    if (next === 'drive') {
+      $('place').textContent = big;
+      $('note').textContent = small;
+    } else {
+      $('big').textContent = big;
+      $('small').textContent = small;
+      $('main').textContent = main;
+      $('main').hidden = !main;
+      $('other').textContent = other;
+      $('other').hidden = !other;
+    }
+    if (next !== mode) screen(next);
+  };
+  socket.onclose = () => {
+    $('lost').hidden = false;
+    setTimeout(connect, 700);
+  };
+}
+const say = words => { if (socket?.readyState === 1) socket.send(words) };
+$('main').onclick = () => say('tap\t0');
+$('other').onclick = () => say('tap\t1');
+
+// The joystick starts wherever the thumb lands. Only left and right count.
+const REACH = 58;
+let thumb = null, from = [0, 0], steer = 0;
+const feet = new Map();
+
+function place() {
+  const box = $('stick').getBoundingClientRect();
+  middle(box.width * 0.5, box.height - Math.min(150, box.height * 0.42));
+}
+function middle(x, y) {
+  $('base').style.left = x + 'px';
+  $('base').style.top = y + 'px';
+  $('knob').style.transform = '';
+}
+$('stick').onpointerdown = e => {
+  if (thumb !== null) return;
+  thumb = e.pointerId;
+  $('stick').setPointerCapture(thumb);
+  const box = $('stick').getBoundingClientRect();
+  from = [e.clientX, e.clientY];
+  middle(e.clientX - box.left, e.clientY - box.top);
+};
+$('stick').onpointermove = e => {
+  if (e.pointerId !== thumb) return;
+  const [x, y] = [e.clientX - from[0], e.clientY - from[1]];
+  const k = Math.min(1, REACH / (Math.hypot(x, y) || 1));
+  $('knob').style.transform = `translate(${x * k}px, ${y * k}px)`;
+  const pull = Math.max(0, Math.min(1, (Math.abs(x) - 4) / (REACH - 4)));
+  steer = Math.round(Math.sign(x) * pull ** 1.25 * 127);
+  tell();
+};
+$('stick').onpointerup = $('stick').onpointercancel = e => {
+  if (e.pointerId !== thumb) return;
+  thumb = null;
+  steer = 0;
+  place();
+  tell();
+};
+
+// A thumb can slide from one pedal to the other, and press both on the edge between them.
+const pedals = { gas: 1, brake: 2, back: 4 };
+function press(e) {
+  let held = 0;
+  for (const id in pedals) {
+    const r = $(id).getBoundingClientRect(), near = id === 'back' ? 0 : 16;
+    if (e.clientX > r.left - near && e.clientX < r.right + near && e.clientY > r.top - near && e.clientY < r.bottom + near) held |= pedals[id];
+  }
+  feet.set(e.pointerId, held);
+  tell();
+}
+for (const el of [$('pedals'), $('back')]) {
+  el.onpointerdown = e => { el.setPointerCapture(e.pointerId); press(e) };
+  el.onpointermove = e => { if (feet.has(e.pointerId)) press(e) };
+  el.onpointerup = el.onpointercancel = e => { feet.delete(e.pointerId); tell() };
+}
+function letGo() {
+  thumb = null;
+  steer = 0;
+  feet.clear();
+  tell();
+}
+
+let sent = '';
+function tell() {
+  let held = 0;
+  for (const h of feet.values()) held |= h;
+  for (const id in pedals) $(id).classList.toggle('on', !!(held & pedals[id]));
+  const words = `wheel\t${steer}\t${held}`;
+  if (words !== sent && mode === 'drive') { say(words); sent = words }
+}
+addEventListener('resize', () => { if (mode === 'drive' && thumb === null) place() });
+addEventListener('blur', letGo);
+addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('gesturestart', e => e.preventDefault());
+document.addEventListener('visibilitychange', () => { if (document.hidden) letGo() });
+</script>
+</html>

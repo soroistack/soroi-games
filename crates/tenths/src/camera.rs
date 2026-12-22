@@ -1,24 +1,34 @@
-//! The camera behind the car, and the slow circle around it in the menu.
+//! A camera behind every car, and the slow circle around the only one in the menu.
 
-use bevy::camera::{Exposure, Hdr};
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{Exposure, Hdr, MsaaWriteback, Viewport};
 use bevy::post_process::bloom::Bloom;
 use bevy::post_process::effect_stack::Vignette;
 use bevy::prelude::*;
-use bevy::render::view::Tonemapping;
+use bevy::render::view::{NoIndirectDrawing, Tonemapping};
 
-use crate::game::{Drive, Screen, Seen};
+use crate::game::{Moved, Screen, Seat, Seen};
 use crate::shot::Shot;
 
 pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn).add_systems(Update, follow);
+        app.insert_resource(ClearColor(crate::hud::night(1.0)))
+            .add_systems(Startup, |mut commands: Commands| {
+                commands.spawn((eye(0), IsDefaultUiCamera));
+            })
+            .add_systems(PreUpdate, split.after(Moved))
+            .add_systems(Update, follow);
     }
 }
 
+/// Looks after the car with the same number. Things only it should see are on the layer one above that number.
+#[derive(Component)]
+pub struct Eye(pub usize);
+
 /// Where the view points, following the car with some lag.
-#[derive(Default)]
+#[derive(Component, Default)]
 struct View {
     /// Follows the car. `dir` follows this, so the view starts and stops turning softly.
     aim: Vec3,
@@ -30,10 +40,15 @@ struct View {
     screen: Screen,
 }
 
-fn spawn(mut commands: Commands) {
-    commands.spawn((
+fn eye(no: usize) -> impl Bundle {
+    (
+        Eye(no),
+        View::default(),
+        RenderLayers::layer(0).with(no + 1),
+        Camera { order: no as isize, msaa_writeback: MsaaWriteback::Off, ..default() },
         Camera3d::default(),
-        IsDefaultUiCamera,
+        // Letting the graphics card sort out what to draw takes twice as long with so few things.
+        NoIndirectDrawing,
         Projection::Perspective(PerspectiveProjection {
             near: 0.2,
             far: 5000.0,
@@ -43,41 +58,104 @@ fn spawn(mut commands: Commands) {
         Msaa::Sample4,
         Tonemapping::TonyMcMapface,
         Exposure { ev100: 10.9 },
-        Vignette { intensity: 0.28, radius: 0.85, smoothness: 1.6, ..default() },
-        Bloom {
-            intensity: 0.10,
-            ..Bloom::NATURAL
-        },
+        bloom(),
         Transform::from_xyz(0.0, 20.0, 20.0).looking_at(Vec3::new(0.0, 12.0, 0.0), Vec3::Y),
-    ));
+    )
+}
+
+fn bloom() -> Bloom {
+    Bloom { intensity: 0.10, ..Bloom::NATURAL }
+}
+
+/// The place of one of the views on the screen: two lie on top of each other, more take a quarter each.
+fn place(no: usize, count: usize, size: UVec2) -> Viewport {
+    const GAP: u32 = 4;
+    let half = (size - GAP) / 2;
+    let (at, part) = match count {
+        2 => (UVec2::new(0, no as u32), UVec2::new(size.x, half.y)),
+        _ => (UVec2::new(no as u32 % 2, no as u32 / 2), half),
+    };
+    Viewport { physical_position: at * (part + GAP), physical_size: part.max(UVec2::ONE), ..default() }
+}
+
+fn split(
+    mut commands: Commands,
+    seats: Query<&Seat>,
+    mut eyes: Query<(Entity, &Eye, &mut Camera)>,
+    mut was: Local<(usize, UVec2)>,
+) {
+    let count = seats.iter().len().max(1);
+    let size = eyes.iter().find_map(|(_, _, c)| c.physical_target_size()).unwrap_or(UVec2::splat(64));
+    if *was == (count, size) {
+        return;
+    }
+    let there = eyes.iter().len();
+    for no in there..count {
+        commands.spawn(eye(no));
+    }
+    for (entity, eye, mut camera) in &mut eyes {
+        if eye.0 >= count {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        camera.viewport = (count > 1).then(|| place(eye.0, count, size));
+        // Four views are four times the work, so each gets less of it.
+        if count > 2 {
+            commands.entity(entity).remove::<Bloom>();
+        } else {
+            commands.entity(entity).insert(bloom());
+        }
+        // The dark corners belong to the whole picture.
+        if count > 1 {
+            commands.entity(entity).remove::<Vignette>();
+        } else {
+            commands.entity(entity).insert(Vignette { intensity: 0.28, radius: 0.85, smoothness: 1.6, ..default() });
+        }
+    }
+    // New ones get their place next frame.
+    if there >= count {
+        *was = (count, size);
+    }
 }
 
 fn follow(
     time: Res<Time>,
     screen: Res<State<Screen>>,
-    drive: Option<Res<Drive>>,
-    seen: Res<Seen>,
+    seats: Query<(&Seat, &Seen)>,
     shot: Option<Res<Shot>>,
-    mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
-    mut view: Local<View>,
+    mut eyes: Query<(&Eye, &mut View, &mut Transform, &mut Projection)>,
 ) {
-    let Some(drive) = drive else { return };
+    let count = seats.iter().len();
+    for (eye, mut view, mut transform, mut projection) in &mut eyes {
+        if let Some((seat, seen)) = seats.iter().find(|(s, _)| s.no == eye.0) {
+            chase(&time, *screen.get(), seat, seen, shot.as_deref(), count, (&mut view, &mut transform, &mut projection));
+        }
+    }
+}
+
+fn chase(
+    time: &Time,
+    screen: Screen,
+    seat: &Seat,
+    seen: &Seen,
+    shot: Option<&Shot>,
+    count: usize,
+    (view, transform, projection): (&mut View, &mut Transform, &mut Projection),
+) {
     let dt = time.delta_secs();
-    let (transform, projection) = &mut *camera;
-    let jump =
-        view.starts != drive.starts || view.dir == Vec3::ZERO || view.screen != *screen.get();
-    view.starts = drive.starts;
-    view.screen = *screen.get();
-    let car = &drive.race.car;
+    let jump = view.starts != seat.starts || view.dir == Vec3::ZERO || view.screen != screen;
+    view.starts = seat.starts;
+    view.screen = screen;
+    let car = &seat.race.car;
     let (fwd, up) = (seen.rot * Vec3::NEG_Z, seen.rot * Vec3::Y);
 
-    if *screen.get() == Screen::Menu {
+    if matches!(screen, Screen::Menu | Screen::Lobby) {
         // Around the auto driver's car, which sits right of the track list.
         let a = time.elapsed_secs() * 0.16 + 0.6;
         let out = Vec3::new(a.sin(), 0.0, a.cos());
         let eye = seen.pos + out * 11.0 + Vec3::Y * 3.6;
         let side = out.cross(Vec3::Y);
-        **transform = Transform::from_translation(eye)
+        *transform = Transform::from_translation(eye)
             .looking_at(seen.pos + side * 3.6 + Vec3::Y * 0.4, Vec3::Y);
         set_fov(projection, 52.0);
         return;
@@ -132,15 +210,16 @@ fn follow(
     // Never under water.
     eye.y = eye.y.max(1.2);
     let target = seen.pos + view.dir * 6.0 + high * 0.75;
-    **transform = Transform::from_translation(eye).looking_at(target, view.up);
+    *transform = Transform::from_translation(eye).looking_at(target, view.up);
     let shake = transform.rotation * shake;
     transform.translation += shake;
-    set_fov(projection, view.fov);
+    // Two views are twice as wide as they are high.
+    set_fov(projection, if count == 2 { view.fov * 0.8 } else { view.fov });
 
     if let Some(orbit) = shot.and_then(|s| s.orbit) {
         let out = Quat::from_rotation_y(orbit.x.to_radians()) * Vec3::Z;
         let eye = seen.pos + out * orbit.z + Vec3::Y * orbit.y;
-        **transform = Transform::from_translation(eye).looking_at(seen.pos, Vec3::Y);
+        *transform = Transform::from_translation(eye).looking_at(seen.pos, Vec3::Y);
         set_fov(projection, 55.0);
     }
 }

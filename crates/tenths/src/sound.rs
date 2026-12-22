@@ -6,14 +6,16 @@ use std::time::Duration;
 use bevy::audio::{AddAudioSource, ChannelCount, Decodable, SampleRate, Source};
 use bevy::prelude::*;
 use tenths_sim::Event;
+use tenths_sim::track::Track;
 
 use crate::car_view::ghost_run;
-use crate::game::{Drive, Happened, Screen, Seen, TrackChanged};
+use crate::game::{Drive, Happened, Screen, Seat, Seen, TrackChanged};
 use crate::library::Library;
 use crate::motor::Motor;
 use crate::shot::Shot;
 use crate::synth::{Kind, Panel, Player, RATE, Strike};
-use crate::world::Now;
+use crate::party::Party;
+use crate::world::{Now, SEATS};
 
 /// Plays the sound, or writes it to a file when there is a `Shot`.
 pub struct SoundPlugin;
@@ -29,14 +31,17 @@ impl Plugin for SoundPlugin {
     }
 }
 
+/// One set for each car.
 #[derive(Resource, Default)]
-struct Dials(Arc<Panel>);
+struct Dials([Arc<Panel>; SEATS]);
 
 #[derive(Asset, TypePath)]
 struct Synth(Arc<Panel>);
 
 fn start(mut commands: Commands, dials: Res<Dials>, mut synths: ResMut<Assets<Synth>>) {
-    commands.spawn(AudioPlayer(synths.add(Synth(dials.0.clone()))));
+    for panel in &dials.0 {
+        commands.spawn(AudioPlayer(synths.add(Synth(panel.clone()))));
+    }
 }
 
 fn turn_dials(
@@ -44,25 +49,97 @@ fn turn_dials(
     screen: Res<State<Screen>>,
     drive: Option<Res<Drive>>,
     library: Res<Library>,
-    seen: Res<Seen>,
-    motor: Res<Motor>,
+    party: Res<Party>,
+    seats: Query<(&Seat, &Seen, &Motor)>,
     now: Res<Now>,
     dials: Res<Dials>,
     mut happened: MessageReader<Happened>,
     mut changed: MessageReader<TrackChanged>,
     mut muted: Local<bool>,
-    mut flown: Local<f32>,
+    mut flown: Local<[f32; SEATS]>,
     mut was: Local<Screen>,
+    mut last_count: Local<u32>,
 ) {
     let Some(drive) = drive else { return };
     if keys.just_pressed(KeyCode::KeyM) {
         *muted = !*muted;
     }
-    let car = &drive.race.car;
-    let p = &dials.0;
-    let menu = *screen.get() == Screen::Menu;
-    // The auto driver in the menu is quieter.
-    p.volume.set(if *muted { 0.0 } else if menu { 0.30 } else { 0.95 });
+    let menu = matches!(screen.get(), Screen::Menu | Screen::Lobby);
+    let cars = seats.iter().len();
+    // The auto driver in the menu is quieter, and four cars together are about as loud as one.
+    let volume = match cars {
+        _ if *muted => 0.0,
+        _ if menu => 0.30,
+        1 => 0.95,
+        n => 1.05 / (n as f32).sqrt(),
+    };
+    for (no, panel) in dials.0.iter().enumerate() {
+        panel.volume.set(if no < cars { volume } else { 0.0 });
+    }
+    let track = library.entries[drive.index].as_ref().map(|e| &*e.track);
+    for (seat, seen, motor) in &seats {
+        turn_car(&dials.0[seat.no], seat, seen, motor, track, now.wet, &mut flown[seat.no]);
+    }
+
+    let strike = |no: usize, kind: Kind, loud: f32, wait: f32, pan: f32| {
+        if let Ok(mut strikes) = dials.0[no].strikes.lock() {
+            strikes.push(Strike { kind, loud, wait, pan });
+        }
+    };
+    if changed.read().last().is_some() || *was != *screen.get() {
+        *was = *screen.get();
+        // Loud enough under the quieter menu.
+        strike(0, Kind::Tick, if menu { 0.7 } else { 0.25 }, 0.0, 0.0);
+    }
+    if menu {
+        happened.clear();
+        return;
+    }
+    let together = *screen.get() == Screen::Party;
+    if let Some(count) = party.counting()
+        && count != *last_count
+    {
+        *last_count = count;
+        strike(0, Kind::Bell(392.0), 0.55, 0.0, 0.0);
+    }
+    for Happened(no, event) in happened.read() {
+        let no = *no;
+        match *event {
+            Event::Checkpoint(..) if together => strike(no, Kind::Bell(659.3), 0.22, 0.0, no as f32 * 0.4 - 0.6),
+            Event::Start if together => {
+                *last_count = 0;
+                if no == 0 {
+                    strike(0, Kind::Bell(784.0), 0.6, 0.0, 0.0);
+                }
+            }
+            Event::Checkpoint(i, at) => {
+                let ahead = ghost_run(&drive, &library).is_none_or(|(g, _)| at <= g.splits[i]);
+                strike(no, Kind::Whoosh, 0.5, 0.0, 0.0);
+                strike(no, Kind::Bell(659.3), 0.32, 0.0, -0.3);
+                strike(no, Kind::Bell(if ahead { 987.8 } else { 523.3 }), 0.32, 0.10, 0.3);
+            }
+            Event::Finish(_) => {
+                strike(no, Kind::Whoosh, 0.7, 0.0, 0.0);
+                for (i, pitch) in [523.3, 659.3, 784.0, 1046.5, 1318.5].into_iter().enumerate() {
+                    strike(no, Kind::Bell(pitch), 0.34, i as f32 * 0.085, i as f32 * 0.3 - 0.6);
+                }
+                for pitch in [261.6, 392.0] {
+                    strike(no, Kind::Bell(pitch), 0.42, 0.42, 0.0);
+                }
+            }
+            Event::Missed => {
+                strike(no, Kind::Bell(233.1), 0.45, 0.0, 0.0);
+                strike(no, Kind::Bell(185.0), 0.45, 0.16, 0.0);
+            }
+            Event::Splash => strike(no, Kind::Splash, 0.9, 0.0, 0.0),
+            Event::Start => strike(no, Kind::Bell(784.0), 0.30, 0.0, 0.0),
+            Event::Respawn => strike(no, Kind::Whoosh, 0.6, 0.0, 0.0),
+        }
+    }
+}
+
+fn turn_car(p: &Panel, seat: &Seat, seen: &Seen, motor: &Motor, track: Option<&Track>, wet: f32, flown: &mut f32) {
+    let car = &seat.race.car;
     p.rpm.set(motor.rpm);
     p.gas.set(motor.gas);
     p.shifts.set(motor.shifts as f32);
@@ -72,10 +149,10 @@ fn turn_dials(
     p.boost.set((car.boost as f32 * 3.0).min(1.0));
     p.road.set(car.grounded() as f32 / 4.0);
     p.scrape.set((seen.hit * 0.45).min(1.0));
-    p.wet.set(now.wet);
+    p.wet.set(wet);
 
-    if let Some(entry) = &library.entries[drive.index] {
-        let nodes = &entry.track.nodes;
+    if let Some(track) = track {
+        let nodes = &track.nodes;
         let near = nodes.iter().min_by(|a, b| a.pos.distance_squared(car.pos).total_cmp(&b.pos.distance_squared(car.pos)));
         // The kerb is the outer 0.62 metres and the wheels stand 0.82 to the side.
         let on = near.is_some_and(|n| (car.pos - n.pos).dot(n.right()).abs() + 0.82 > n.half - 0.62);
@@ -96,55 +173,24 @@ fn turn_dials(
         }
         *flown = 0.0;
     }
-    if changed.read().last().is_some() || *was != *screen.get() {
-        *was = *screen.get();
-        // Loud enough under the quieter menu.
-        strike(Kind::Tick, if menu { 0.7 } else { 0.25 }, 0.0, 0.0);
-    }
-    if menu {
-        happened.clear();
-        return;
-    }
-    for Happened(event) in happened.read() {
-        match *event {
-            Event::Checkpoint(i, at) => {
-                let ahead = ghost_run(&drive, &library).is_none_or(|(g, _)| at <= g.splits[i]);
-                strike(Kind::Whoosh, 0.5, 0.0, 0.0);
-                strike(Kind::Bell(659.3), 0.32, 0.0, -0.3);
-                strike(Kind::Bell(if ahead { 987.8 } else { 523.3 }), 0.32, 0.10, 0.3);
-            }
-            Event::Finish(_) => {
-                strike(Kind::Whoosh, 0.7, 0.0, 0.0);
-                for (i, pitch) in [523.3, 659.3, 784.0, 1046.5, 1318.5].into_iter().enumerate() {
-                    strike(Kind::Bell(pitch), 0.34, i as f32 * 0.085, i as f32 * 0.3 - 0.6);
-                }
-                for pitch in [261.6, 392.0] {
-                    strike(Kind::Bell(pitch), 0.42, 0.42, 0.0);
-                }
-            }
-            Event::Missed => {
-                strike(Kind::Bell(233.1), 0.45, 0.0, 0.0);
-                strike(Kind::Bell(185.0), 0.45, 0.16, 0.0);
-            }
-            Event::Splash => strike(Kind::Splash, 0.9, 0.0, 0.0),
-            Event::Start => strike(Kind::Bell(784.0), 0.30, 0.0, 0.0),
-            Event::Respawn => strike(Kind::Whoosh, 0.6, 0.0, 0.0),
-        }
-    }
 }
 
 /// Makes the sound of each frame of a film and writes it as a wav at the end.
 fn record(
     shot: Res<Shot>,
     dials: Res<Dials>,
-    mut player: Local<Option<Player>>,
+    mut players: Local<Vec<Player>>,
     mut heard: Local<Vec<u8>>,
     mut frame: Local<u32>,
 ) {
     let Some(path) = &shot.sound else { return };
-    let player = player.get_or_insert_with(|| Player::new(dials.0.clone()));
-    let samples = RATE as usize / 60 * 2;
-    heard.extend(player.take(samples).flat_map(|v| ((v * 32000.0) as i16).to_le_bytes()));
+    if players.is_empty() {
+        players.extend(dials.0.iter().map(|p| Player::new(p.clone())));
+    }
+    for _ in 0..RATE as usize / 60 * 2 {
+        let v: f32 = players.iter_mut().filter_map(|p| p.next()).sum();
+        heard.extend(((v * 32000.0) as i16).to_le_bytes());
+    }
     *frame += 1;
     if *frame == shot.end() {
         let size = heard.len() as u32;

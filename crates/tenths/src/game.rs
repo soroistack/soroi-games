@@ -1,18 +1,25 @@
 //! Runs the race: takes the keys, steps the sim and keeps the best run. The menu shows the same race with the auto
-//! driver at the wheel.
+//! driver at the wheel. Racing together lives in `party`.
 
 use bevy::input::InputSystems;
 use bevy::prelude::*;
 use tenths_sim::car::{Car, DT};
+use tenths_sim::track::Track;
 use tenths_sim::{Event, Input, Race};
 
 use crate::library::{Library, Medal};
+use crate::motor::Motor;
+use crate::party::Party;
 
 #[derive(States, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Screen {
     #[default]
     Menu,
     Race,
+    /// Phones join here.
+    Lobby,
+    /// Several players at once.
+    Party,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,26 +38,35 @@ pub struct Outcome {
     pub medal: Option<Medal>,
 }
 
+/// One car on the track with its own view. Alone there is one, together one for each player.
+#[derive(Component)]
+#[require(Seen, Motor, Transform, Visibility)]
+pub struct Seat {
+    /// Counts the views from 0.
+    pub no: usize,
+    pub race: Race,
+    before: Car,
+    /// Counts restarts, so the camera and the motor know when to jump.
+    pub starts: u32,
+    pub paint: usize,
+}
+
 #[derive(Resource)]
 pub struct Drive {
     pub index: usize,
     /// At the start line with the springs settled. A restart copies it, so it takes no time.
-    fresh: Race,
-    pub race: Race,
-    before: Car,
-    left_over: f64,
+    pub fresh: Race,
+    pub left_over: f64,
     pub ghost: GhostOf,
     pub outcome: Option<Outcome>,
     /// The auto driver has the wheel.
     pub auto: bool,
     rest: f32,
-    /// Counts restarts, so the camera and the smoke know when to jump.
-    pub starts: u32,
     gates: usize,
 }
 
 /// The car this frame, between its last two steps.
-#[derive(Resource, Default)]
+#[derive(Component, Default)]
 pub struct Seen {
     pub pos: Vec3,
     pub rot: Quat,
@@ -63,8 +79,9 @@ pub struct Seen {
     pub brake: bool,
 }
 
+/// What happened to the car with this number.
 #[derive(Message, Clone, Copy)]
-pub struct Happened(pub Event);
+pub struct Happened(pub usize, pub Event);
 
 /// Set when the track in view changes, so the world is built again.
 #[derive(Message)]
@@ -79,12 +96,17 @@ pub struct GamePlugin;
 impl Plugin for GamePlugin {
     fn build(&self, app: &mut App) {
         app.init_state::<Screen>()
-            .init_resource::<Seen>()
             .add_message::<Happened>()
             .add_message::<TrackChanged>()
             .add_systems(
                 PreUpdate,
-                (load, take_wheel, keys, step)
+                (
+                    load,
+                    seat,
+                    take_wheel,
+                    keys,
+                    step.run_if(not(in_state(Screen::Party))),
+                )
                     .chain()
                     .in_set(Moved)
                     .after(InputSystems),
@@ -111,12 +133,9 @@ fn load(
     if drive.as_ref().is_some_and(|d| d.index == index) {
         return;
     }
-    let race = Race::new(&entry.track);
     commands.insert_resource(Drive {
         index,
-        fresh: race.clone(),
-        before: race.car.clone(),
-        race,
+        fresh: Race::new(&entry.track),
         left_over: 0.0,
         ghost: drive.map_or(
             if shot.is_some() {
@@ -129,31 +148,122 @@ fn load(
         outcome: None,
         auto: false,
         rest: 0.0,
-        starts: 0,
         gates: entry.track.gates.len(),
     });
     changed.write(TrackChanged);
+}
+
+/// Puts one car on the line, or one for each player when they race together.
+fn seat(
+    mut commands: Commands,
+    screen: Res<State<Screen>>,
+    drive: Option<Res<Drive>>,
+    party: Res<Party>,
+    seats: Query<Entity, With<Seat>>,
+    mut was: Local<(usize, Vec<usize>, u32)>,
+    mut starts: Local<u32>,
+) {
+    let Some(drive) = drive else { return };
+    let together = *screen.get() == Screen::Party;
+    let now = if together {
+        (drive.index, party.racers.clone(), party.round)
+    } else {
+        (drive.index, vec![0], 0)
+    };
+    if *was == now {
+        return;
+    }
+    *was = now;
+    for e in &seats {
+        commands.entity(e).despawn();
+    }
+    let track = &drive.fresh.car;
+    let right = track.rot * bevy::math::DVec3::X;
+    let count = was.1.len();
+    *starts += 1000;
+    for (no, &paint) in was.1.iter().enumerate() {
+        let mut race = drive.fresh.clone();
+        // Side by side on the line.
+        race.car.pos += right * (no as f64 - (count - 1) as f64 / 2.0) * 3.2;
+        commands.spawn(Seat {
+            no,
+            before: race.car.clone(),
+            race,
+            starts: *starts,
+            paint,
+        });
+    }
 }
 
 /// Hands the car over when the screen changes.
 fn take_wheel(
     screen: Res<State<Screen>>,
     drive: Option<ResMut<Drive>>,
+    mut seats: Query<&mut Seat>,
     shot: Option<Res<crate::shot::Shot>>,
 ) {
     let Some(mut drive) = drive else { return };
-    let auto = *screen.get() == Screen::Menu || shot.is_some();
+    let auto = match screen.get() {
+        Screen::Menu | Screen::Lobby => true,
+        Screen::Race => shot.is_some(),
+        Screen::Party => false,
+    };
     if drive.auto != auto {
         drive.auto = auto;
-        drive.restart();
+        if *screen.get() != Screen::Party
+            && let Ok(mut seat) = seats.single_mut()
+        {
+            drive.restart(&mut seat);
+        }
+    }
+}
+
+impl Seat {
+    /// One step of the sim.
+    pub fn step(
+        &mut self,
+        seen: &mut Seen,
+        input: Input,
+        track: &Track,
+        happened: &mut MessageWriter<Happened>,
+    ) {
+        self.before.clone_from(&self.race.car);
+        self.race.step(input, track);
+        let car = &self.race.car;
+        if car.hit as f32 > seen.hit {
+            seen.hit = car.hit as f32;
+            seen.hit_at = car.hit_at.as_vec3();
+        }
+        for &event in &self.race.events {
+            happened.write(Happened(self.no, event));
+            if event == Event::Respawn {
+                self.before.clone_from(&self.race.car);
+            }
+        }
+    }
+
+    /// Where the car is seen this frame, between its last two steps.
+    pub fn show(&self, seen: &mut Seen, input: Input, left_over: f64) {
+        let part = (left_over / DT).clamp(0.0, 1.0);
+        let car = &self.race.car;
+        seen.pos = self.before.pos.lerp(car.pos, part).as_vec3();
+        seen.rot = self
+            .before
+            .rot
+            .as_quat()
+            .slerp(car.rot.as_quat(), part as f32);
+        seen.vel = car.vel.as_vec3();
+        seen.speed = seen.vel.length();
+        seen.gas = input.gas && self.race.finished.is_none();
+        seen.brake = input.brake || self.race.finished.is_some();
     }
 }
 
 impl Drive {
     /// The ghost's step for this frame and how far it is to the next one.
-    pub fn ghost_step(&self) -> (usize, f32) {
+    pub fn ghost_step(&self, race: &Race) -> (usize, f32) {
         (
-            (self.race.ticks as usize).saturating_sub(1),
+            (race.ticks as usize).saturating_sub(1),
             (self.left_over / DT) as f32,
         )
     }
@@ -162,13 +272,13 @@ impl Drive {
         self.gates
     }
 
-    pub fn restart(&mut self) {
-        self.race = self.fresh.clone();
-        self.before = self.race.car.clone();
+    pub fn restart(&mut self, seat: &mut Seat) {
+        seat.race = self.fresh.clone();
+        seat.before = seat.race.car.clone();
+        seat.starts += 1;
         self.left_over = 0.0;
         self.outcome = None;
         self.rest = 0.0;
-        self.starts += 1;
     }
 }
 
@@ -179,18 +289,22 @@ fn keys(
     mut next: ResMut<NextState<Screen>>,
     mut library: ResMut<Library>,
     drive: Option<ResMut<Drive>>,
+    mut seats: Query<&mut Seat>,
 ) {
     let Some(mut drive) = drive else { return };
+    let Ok(mut seat) = seats.single_mut() else {
+        return;
+    };
     if *screen.get() != Screen::Race || drive.auto {
         return;
     }
     let pad = |button| pads.iter().any(|p| p.just_pressed(button));
-    let done = drive.race.finished.is_some();
+    let done = seat.race.finished.is_some();
     if keys.just_pressed(KeyCode::KeyR)
         || pad(GamepadButton::North)
         || done && (keys.just_pressed(KeyCode::Enter) || pad(GamepadButton::South))
     {
-        drive.restart();
+        drive.restart(&mut seat);
     }
     if keys.just_pressed(KeyCode::KeyG) {
         drive.ghost = match drive.ghost {
@@ -208,7 +322,7 @@ fn keys(
     }
 }
 
-fn player_input(keys: &ButtonInput<KeyCode>, pads: &Query<&Gamepad>) -> Input {
+pub fn player_input(keys: &ButtonInput<KeyCode>, pads: &Query<&Gamepad>) -> Input {
     let held = |options: [KeyCode; 2]| keys.any_pressed(options);
     let mut steer = held([KeyCode::ArrowRight, KeyCode::KeyD]) as i32
         - held([KeyCode::ArrowLeft, KeyCode::KeyA]) as i32;
@@ -239,11 +353,14 @@ fn step(
     shot: Option<Res<crate::shot::Shot>>,
     mut library: ResMut<Library>,
     drive: Option<ResMut<Drive>>,
-    mut seen: ResMut<Seen>,
+    mut seats: Query<(&mut Seat, &mut Seen)>,
     mut happened: MessageWriter<Happened>,
 ) {
     let Some(mut drive) = drive else { return };
     let drive = &mut *drive;
+    let Ok((mut seat, mut seen)) = seats.single_mut() else {
+        return;
+    };
     let Some(entry) = library.entries[drive.index].clone() else {
         return;
     };
@@ -262,22 +379,12 @@ fn step(
             };
             let run = &run.run.inputs;
             input = run
-                .get(drive.race.ticks as usize)
+                .get(seat.race.ticks as usize)
                 .copied()
                 .unwrap_or_default();
         }
-        drive.before.clone_from(&drive.race.car);
-        drive.race.step(input, &entry.track);
-        let car = &drive.race.car;
-        if car.hit as f32 > seen.hit {
-            seen.hit = car.hit as f32;
-            seen.hit_at = car.hit_at.as_vec3();
-        }
-        for &event in &drive.race.events {
-            happened.write(Happened(event));
-            if event == Event::Respawn {
-                drive.before.clone_from(&drive.race.car);
-            }
+        seat.step(&mut seen, input, &entry.track, &mut happened);
+        for &event in &seat.race.events {
             if let Event::Finish(time) = event {
                 drive.outcome = Some(Outcome {
                     time,
@@ -285,7 +392,7 @@ fn step(
                     medal: entry.medal(time),
                 });
                 if !drive.auto {
-                    let inputs = drive.race.inputs.clone();
+                    let inputs = seat.race.inputs.clone();
                     library.keep(tenths_sim::run::Run {
                         track: entry.track.id.clone(),
                         time,
@@ -295,24 +402,13 @@ fn step(
             }
         }
     }
-    if drive.auto && drive.race.finished.is_some() {
+    if drive.auto && seat.race.finished.is_some() {
         drive.rest += time.delta_secs();
         if drive.rest > 3.0 {
-            drive.restart();
+            drive.restart(&mut seat);
         }
     }
-    let part = (drive.left_over / DT).clamp(0.0, 1.0);
-    let car = &drive.race.car;
-    seen.pos = drive.before.pos.lerp(car.pos, part).as_vec3();
-    seen.rot = drive
-        .before
-        .rot
-        .as_quat()
-        .slerp(car.rot.as_quat(), part as f32);
-    seen.vel = car.vel.as_vec3();
-    seen.speed = seen.vel.length();
-    seen.gas = input.gas && drive.race.finished.is_none();
-    seen.brake = input.brake || drive.race.finished.is_some();
+    seat.show(&mut seen, input, drive.left_over);
 }
 
 #[cfg(test)]
@@ -329,6 +425,7 @@ mod tests {
     fn game(folder: &Path) -> App {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, StatesPlugin, GamePlugin))
+            .init_resource::<Party>()
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
                 1.0 / 60.0,
             )))
@@ -361,6 +458,11 @@ mod tests {
         app.update();
     }
 
+    fn race(app: &mut App) -> Race {
+        let world = app.world_mut();
+        world.query::<&Seat>().single(world).unwrap().race.clone()
+    }
+
     /// Drives to the finish with the keys, frame by frame like a player.
     fn lap(app: &mut App, nerve: f64) -> u32 {
         let track = app
@@ -372,11 +474,11 @@ mod tests {
             .clone();
         let mut bot = Bot::new(&track, Style { nerve, cut: 0.0 });
         for _ in 0..60 * 60 {
-            let race = &app.world().resource::<Drive>().race;
+            let race = race(app);
             if let Some(time) = race.finished {
                 return time;
             }
-            let want = bot.drive(race);
+            let want = bot.drive(&race);
             let mut held = Vec::new();
             if want.gas || !race.started {
                 held.push(KeyCode::KeyW);
@@ -409,9 +511,8 @@ mod tests {
         assert_eq!(best(&app).unwrap().0, slow);
 
         press(&mut app, &[KeyCode::KeyR]);
-        let drive = app.world().resource::<Drive>();
         assert!(
-            !drive.race.started && drive.outcome.is_none(),
+            !race(&mut app).started && app.world().resource::<Drive>().outcome.is_none(),
             "one key puts you back on the line"
         );
 

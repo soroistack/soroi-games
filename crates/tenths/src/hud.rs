@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use tenths_sim::Event;
 
 use crate::car_view::ghost_run;
-use crate::game::{Drive, Happened, Moved, Screen, TrackChanged};
+use crate::game::{Drive, Happened, Moved, Screen, Seat, TrackChanged};
 use crate::library::{Entry, Library, Medal, clock, delta};
 use crate::motor::{LIMIT, Motor};
 
@@ -298,32 +298,31 @@ pub fn keys(fonts: &Fonts, list: &'static [(&'static str, &'static str)]) -> imp
 }
 
 fn tick(
-    drive: Option<Res<Drive>>,
-    seen: Res<crate::game::Seen>,
+    seat: Single<(&Seat, &crate::game::Seen)>,
     mut texts: ParamSet<(
         Single<&mut Text, With<ClockText>>,
         Single<&mut Text, With<SpeedText>>,
     )>,
     mut hint: Single<&mut Visibility, With<StartHint>>,
 ) {
-    let Some(drive) = drive else { return };
-    let time = match drive.race.finished {
+    let (seat, seen) = *seat;
+    let time = match seat.race.finished {
         // The result shows it big.
         Some(_) => String::new(),
-        None => clock(drive.race.time()),
+        None => clock(seat.race.time()),
     };
     texts.p0().set_if_neq(Text(time));
     texts
         .p1()
         .set_if_neq(Text(format!("{:.0}", seen.speed * 3.6)));
-    hint.set_if_neq(if drive.race.started {
+    hint.set_if_neq(if seat.race.started {
         Visibility::Hidden
     } else {
         Visibility::Inherited
     });
 }
 
-fn revs(motor: Res<Motor>, mut gear: Single<&mut Text, With<GearText>>, bar: Single<(&mut Node, &mut BackgroundColor), With<RevBar>>) {
+fn revs(motor: Single<&Motor>, mut gear: Single<&mut Text, With<GearText>>, bar: Single<(&mut Node, &mut BackgroundColor), With<RevBar>>) {
     gear.set_if_neq(Text(motor.gear.to_string()));
     let (mut node, mut color) = bar.into_inner();
     let share = (motor.rpm / LIMIT).min(1.0);
@@ -334,6 +333,7 @@ fn revs(motor: Res<Motor>, mut gear: Single<&mut Text, With<GearText>>, bar: Sin
 fn splits(
     time: Res<Time>,
     drive: Option<Res<Drive>>,
+    seat: Single<&Seat>,
     library: Res<Library>,
     mut happened: MessageReader<Happened>,
     split: Single<(&mut SplitText, &mut Text, &mut TextColor)>,
@@ -345,7 +345,7 @@ fn splits(
         text.0 = words;
         color.0 = ink;
     };
-    for Happened(event) in happened.read() {
+    for Happened(_, event) in happened.read() {
         match *event {
             Event::Checkpoint(i, at) => match ghost_run(&drive, &library) {
                 Some((ghost, _)) => {
@@ -362,7 +362,7 @@ fn splits(
         }
     }
     split.left -= time.delta_secs();
-    if (split.left < 0.0 || !drive.race.started || drive.race.finished.is_some())
+    if (split.left < 0.0 || !seat.race.started || seat.race.finished.is_some())
         && !text.0.is_empty()
     {
         text.0.clear();

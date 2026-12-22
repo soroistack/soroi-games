@@ -2,14 +2,14 @@
 
 use bevy::prelude::*;
 
-use crate::game::{Drive, Seen};
+use crate::game::{Seat, Seen};
 
 /// Where the revs stop.
 pub const LIMIT: f32 = 8600.0;
 /// Metres per second at the limit in each gear.
 const TOP: [f32; 6] = [15.0, 26.0, 38.0, 50.0, 62.0, 77.0];
 
-#[derive(Resource)]
+#[derive(Component)]
 pub struct Motor {
     pub gear: usize,
     pub rpm: f32,
@@ -31,17 +31,21 @@ pub struct MotorPlugin;
 
 impl Plugin for MotorPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Motor>().add_systems(Update, turn);
+        app.add_systems(Update, turn);
     }
 }
 
-fn turn(time: Res<Time>, drive: Option<Res<Drive>>, seen: Res<Seen>, mut motor: ResMut<Motor>) {
-    let Some(drive) = drive else { return };
-    let dt = time.delta_secs();
-    if motor.starts != drive.starts {
-        *motor = Motor { starts: drive.starts, shifts: motor.shifts, ..default() };
+fn turn(time: Res<Time>, mut seats: Query<(&Seat, &Seen, &mut Motor)>) {
+    for (seat, seen, mut motor) in &mut seats {
+        one(time.delta_secs(), seat, seen, &mut motor);
     }
-    let car = &drive.race.car;
+}
+
+fn one(dt: f32, seat: &Seat, seen: &Seen, motor: &mut Motor) {
+    if motor.starts != seat.starts {
+        *motor = Motor { starts: seat.starts, shifts: motor.shifts, ..default() };
+    }
+    let car = &seat.race.car;
     let speed = seen.vel.dot(seen.rot * Vec3::NEG_Z).abs();
     let at = |gear: usize| speed / TOP[gear - 1] * LIMIT;
     let down = car.grounded() > 0;

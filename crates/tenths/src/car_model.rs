@@ -183,9 +183,8 @@ fn guard(keys: &[[f32; 4]], wheel: f32, u: f32, v: f32) -> Vec3 {
     Vec3::new(0.835 + x - lean + 0.02 * a.cos(), y, z)
 }
 
-pub fn car() -> Model {
+pub fn car(color: LinearRgba) -> Model {
     let mut m = Model::default();
-    let red = LinearRgba::rgb(0.52, 0.014, 0.010);
     let cream = LinearRgba::rgb(0.78, 0.74, 0.66);
     let black = LinearRgba::rgb(0.012, 0.013, 0.015);
     let carbon = LinearRgba::rgb(0.020, 0.021, 0.024);
@@ -203,11 +202,11 @@ pub fn car() -> Model {
     let spine = round(&SPINE, 0.0);
 
     // The lower third is bare carbon, the rest is painted.
-    patch(&mut m.paint, Patch { u: (0.36, 1.0), ..whole(&tub, (18, 60)) }, red);
+    patch(&mut m.paint, Patch { u: (0.36, 1.0), ..whole(&tub, (18, 60)) }, color);
     patch(&mut m.carbon, Patch { u: (0.0, 0.36), ..whole(&tub, (8, 60)) }, carbon);
     patch(&mut m.paint, Patch { u: (0.875, 1.0), v: (0.04, 0.34), lift: 0.003, ..whole(&tub, (5, 30)) }, cream);
     patch(&mut m.glass, whole(&canopy, (22, 34)), black);
-    patch(&mut m.paint, whole(&spine, (18, 30)), red);
+    patch(&mut m.paint, whole(&spine, (18, 30)), color);
     patch(&mut m.paint, Patch { u: (0.885, 1.0), v: (0.02, 0.9), lift: 0.003, ..whole(&spine, (5, 24)) }, cream);
     // A frame around the glass, and an opening for air behind it.
     patch(&mut m.carbon, Patch { u: (0.0, 1.0), v: (0.785, 0.80), lift: 0.004, ..whole(&canopy, (22, 2)) }, carbon);
@@ -219,7 +218,7 @@ pub fn car() -> Model {
             let (x, y) = rib(u, wide, low, high, box_);
             Vec3::new(side * 0.70 + x, y, z)
         };
-        patch(&mut m.paint, Patch { u: (0.42, 1.0), ..whole(&outer, (14, 30)) }, red);
+        patch(&mut m.paint, Patch { u: (0.42, 1.0), ..whole(&outer, (14, 30)) }, color);
         patch(&mut m.carbon, Patch { u: (0.0, 0.42), ..whole(&outer, (8, 30)) }, carbon);
         patch(&mut m.paint, Patch { u: (0.45, 0.50), v: (0.05, 1.0), lift: 0.003, ..whole(&outer, (3, 26)) }, cream);
         for s in [-1.0f32, 1.0] {
@@ -229,16 +228,16 @@ pub fn car() -> Model {
                 LinearRgba::rgb(0.002, 0.002, 0.002),
             );
             // The top of the pod runs on to the tub.
-            m.paint.cuboid(Transform::from_xyz(s * 0.62, 0.05, 0.25), Vec3::new(0.24, 0.17, 1.6), red);
+            m.paint.cuboid(Transform::from_xyz(s * 0.62, 0.05, 0.25), Vec3::new(0.24, 0.17, 1.6), color);
         }
     }
 
     for (keys, wheel, front) in [(&FRONT, -WHEEL_Z as f32, true), (&REAR, WHEEL_Z as f32, false)] {
         let form = move |u: f32, v: f32| guard(keys, wheel, u, v);
-        patch(&mut m.paint, whole(&form, (22, 64)), red);
+        patch(&mut m.paint, whole(&form, (22, 64)), color);
         patch(&mut m.carbon, Patch { lift: -0.012, inside: true, ..whole(&form, (16, 64)) }, black);
         // A cream line along the ridge.
-        patch(&mut m.paint, Patch { u: (0.345, 0.40), v: (0.30, 1.0), lift: 0.003, ..whole(&form, (3, 40)) }, if front { cream } else { red });
+        patch(&mut m.paint, Patch { u: (0.345, 0.40), v: (0.30, 1.0), lift: 0.003, ..whole(&form, (3, 40)) }, if front { cream } else { color });
         // Slots that let the air out over the wheel.
         for i in 0..4 {
             let v = (if front { 0.52 } else { 0.44 }) + i as f32 * 0.026;
@@ -271,7 +270,7 @@ pub fn car() -> Model {
         m.carbon.cuboid(Transform::from_xyz(s * 1.01, -0.345, 0.25), Vec3::new(0.10, 0.05, 1.7), carbon);
         // Mirrors.
         m.carbon.tube(Vec3::new(s * 0.40, 0.30, -0.52), Vec3::new(s * 0.70, 0.40, -0.60), 0.013, carbon);
-        m.paint.lathe(Vec3::new(s * 0.72, 0.41, -0.70), Vec3::new(s * 0.72, 0.41, -0.54), &[(0.0, 0.01), (0.25, 0.055), (0.75, 0.075), (1.0, 0.07)], 14, |_| red);
+        m.paint.lathe(Vec3::new(s * 0.72, 0.41, -0.70), Vec3::new(s * 0.72, 0.41, -0.54), &[(0.0, 0.01), (0.25, 0.055), (0.75, 0.075), (1.0, 0.07)], 14, |_| color);
         m.glass.lathe(Vec3::new(s * 0.72, 0.41, -0.545), Vec3::new(s * 0.72, 0.41, -0.535), &[(0.0, 0.066), (1.0, 0.0)], 14, |_| grey);
         // Exhausts.
         let pipe = Vec3::new(s * 0.17, 0.065, 2.11);
@@ -309,11 +308,11 @@ pub fn car() -> Model {
         let fin = [(0.75, 0.53), (1.15, 0.665), (1.90, 0.70), (2.10, 0.66), (2.05, 0.24), (1.2, 0.30)];
         let v = |i: usize, x: f32| Vec3::new(x, fin[i].1, fin[i].0);
         for i in 1..5 {
-            m.paint.triangle([v(0, 0.010), v(i, 0.010), v(i + 1, 0.010)], red);
-            m.paint.triangle([v(0, -0.010), v(i + 1, -0.010), v(i, -0.010)], red);
+            m.paint.triangle([v(0, 0.010), v(i, 0.010), v(i + 1, 0.010)], color);
+            m.paint.triangle([v(0, -0.010), v(i + 1, -0.010), v(i, -0.010)], color);
         }
-        m.paint.quad([v(0, -0.010), v(0, 0.010), v(1, 0.010), v(1, -0.010)], red);
-        m.paint.quad([v(1, -0.010), v(1, 0.010), v(2, 0.010), v(2, -0.010)], red);
+        m.paint.quad([v(0, -0.010), v(0, 0.010), v(1, 0.010), v(1, -0.010)], color);
+        m.paint.quad([v(1, -0.010), v(1, 0.010), v(2, 0.010), v(2, -0.010)], color);
     }
     // The wing hangs from two necks. Its outline is round in front and thin behind.
     let foil = |z: f32, y: f32, long: f32, tilt: f32| {
@@ -334,13 +333,13 @@ pub fn car() -> Model {
         let v = |i: usize, x: f32| Vec3::new(s * x, end[i].1, end[i].0);
         for i in 1..6 {
             let (a, b) = if s > 0.0 { (i, i + 1) } else { (i + 1, i) };
-            m.paint.triangle([v(0, 0.985), v(a, 0.985), v(b, 0.985)], red);
+            m.paint.triangle([v(0, 0.985), v(a, 0.985), v(b, 0.985)], color);
             m.paint.triangle([v(0, 0.967), v(b, 0.967), v(a, 0.967)], cream);
         }
         for i in 0..7 {
             let j = (i + 1) % 7;
             let q = [v(i, 0.967), v(i, 0.985), v(j, 0.985), v(j, 0.967)];
-            m.paint.quad(if s < 0.0 { q } else { [q[3], q[2], q[1], q[0]] }, red);
+            m.paint.quad(if s < 0.0 { q } else { [q[3], q[2], q[1], q[0]] }, color);
         }
         let neck = [Vec3::new(s * 0.30, 0.20, 1.78), Vec3::new(s * 0.30, 0.58, 1.70), Vec3::new(s * 0.30, 0.84, 1.76), Vec3::new(s * 0.30, 0.83, 1.90)];
         for pair in neck.windows(2) {

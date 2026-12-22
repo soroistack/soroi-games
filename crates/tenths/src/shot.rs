@@ -4,6 +4,7 @@
 //! - `--track 0..5`: 0 is the track of the day
 //! - `--at 3.5`: seconds since the start; several, as in `--at 3.5,8`, write out-1.png, out-2.png
 //! - `--menu`: the menu instead of a race
+//! - `--party 3`: that many auto drivers race together, or wait in the lobby with `--menu`
 //! - `--orbit turn,height,distance`: look at the car from the side
 //! - `--size 1920x1080`
 //! - `--film dir`: every other frame up to the last `--at` as a numbered picture
@@ -36,6 +37,7 @@ pub struct Shot {
     bench: bool,
     pub menu: bool,
     pub track: usize,
+    pub party: usize,
     pub orbit: Option<Vec3>,
 }
 
@@ -68,6 +70,7 @@ impl Shot {
             bench: has("--bench"),
             menu: has("--menu"),
             track: value("--track").map_or(1, |s| s.parse().expect("a track number")),
+            party: value("--party").map_or(0, |s| s.parse().expect("a number of players")),
             orbit: value("--orbit").map(|s| Vec3::from_slice(&numbers(s, ','))),
         })
     }
@@ -134,7 +137,7 @@ fn make_target(mut commands: Commands, shot: Res<Shot>, mut images: ResMut<Asset
     commands.insert_resource(Target(images.add(image)));
 }
 
-fn redirect(target: Res<Target>, mut cameras: Query<&mut RenderTarget, With<Camera3d>>) {
+fn redirect(target: Res<Target>, mut cameras: Query<&mut RenderTarget, With<Camera>>) {
     for mut camera in &mut cameras {
         if camera.as_image() != Some(&target.0) {
             *camera = RenderTarget::Image(target.0.clone().into());

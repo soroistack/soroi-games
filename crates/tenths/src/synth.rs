@@ -500,6 +500,10 @@ impl Player {
         }
         self.count = self.count.wrapping_add(1);
         let p = &self.panel;
+        if p.volume.get() == 0.0 && self.now[10] < 1e-4 {
+            self.voices.clear();
+            return [0.0; 2];
+        }
         // How long each dial takes: the throttle is quick, the rest is smooth.
         let want = [
             (p.rpm.get(), 0.016),

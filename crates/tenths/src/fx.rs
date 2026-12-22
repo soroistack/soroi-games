@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use bevy::asset::{RenderAssetUsages, uuid_handle};
-use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
@@ -12,11 +12,12 @@ use bevy::shader::ShaderRef;
 use tenths_sim::Event;
 use tenths_sim::car::{GRAVITY, RIDE, WHEELS};
 
-use crate::game::{Drive, Happened, Screen, Seen, TrackChanged};
+use crate::camera::Eye;
+use crate::game::{Happened, Screen, Seat, Seen, TrackChanged};
 use crate::noise::smoothstep;
 use crate::sky::add_shader;
 use crate::textures;
-use crate::world::Now;
+use crate::world::{Now, SEATS};
 
 const MARKS: usize = 900;
 const SHADER: Handle<Shader> = uuid_handle!("53a1de0c-1a53-4f0e-8a61-9f2f6a3c7e44");
@@ -80,13 +81,16 @@ struct Bit {
     /// How quickly the air stops it.
     drag: f32,
     color: LinearRgba,
+    /// Only one view sees it.
+    only: Option<usize>,
 }
 
 #[derive(Resource, Default)]
 struct Bits(Vec<Bit>);
 
+/// Bits face the eye that looks at them, so every view has its own.
 #[derive(Component)]
-struct BitsView;
+struct BitsView(usize);
 
 #[derive(Component)]
 struct MarksView;
@@ -102,7 +106,7 @@ struct Print {
 struct Marks {
     pieces: VecDeque<(Print, Print)>,
     /// The rear wheels' prints where they last were.
-    last: [Option<Print>; 2],
+    last: [[Option<Print>; 2]; SEATS],
 }
 
 fn setup(
@@ -112,17 +116,21 @@ fn setup(
     mut smokes: ResMut<Assets<Smoke>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    commands.spawn((
-        BitsView,
-        Mesh3d(meshes.add(Net::default().mesh())),
-        MeshMaterial3d(smokes.add(Smoke {
-            air: Handle::default(),
-            puffs: images.add(textures::puffs()),
-            sun: LinearRgba::WHITE,
-        })),
-        NoFrustumCulling,
-        NotShadowCaster,
-    ));
+    let smoke = smokes.add(Smoke {
+        air: Handle::default(),
+        puffs: images.add(textures::puffs()),
+        sun: LinearRgba::WHITE,
+    });
+    for no in 0..SEATS {
+        commands.spawn((
+            BitsView(no),
+            Mesh3d(meshes.add(Net::default().mesh())),
+            MeshMaterial3d(smoke.clone()),
+            RenderLayers::layer(no + 1),
+            NoFrustumCulling,
+            NotShadowCaster,
+        ));
+    }
     commands.spawn((
         MarksView,
         Mesh3d(meshes.add(Net::default().mesh())),
@@ -139,16 +147,18 @@ fn setup(
     ));
 }
 
-fn match_light(now: Res<Now>, view: Single<&MeshMaterial3d<Smoke>>, mut smokes: ResMut<Assets<Smoke>>) {
-    if now.is_changed() && let Some(mut smoke) = smokes.get_mut(&view.0) {
-        smoke.air = now.air.clone();
-        smoke.sun = now.sun;
+fn match_light(now: Res<Now>, mut smokes: ResMut<Assets<Smoke>>) {
+    if now.is_changed() {
+        for (_, smoke) in smokes.iter_mut() {
+            smoke.air = now.air.clone();
+            smoke.sun = now.sun;
+        }
     }
 }
 
-fn wheel_contact(seen: &Seen, drive: &Drive, i: usize) -> Vec3 {
+fn wheel_contact(seen: &Seen, seat: &Seat, i: usize) -> Vec3 {
     let mount = WHEELS[i].as_vec3();
-    let down = RIDE + GRAVITY / (4.0 * 62.0) - drive.race.car.wheels[i].squeeze;
+    let down = RIDE + GRAVITY / (4.0 * 62.0) - seat.race.car.wheels[i].squeeze;
     seen.pos + seen.rot * (mount - Vec3::Y * down as f32)
 }
 
@@ -172,37 +182,54 @@ fn puff(pos: Vec3, vel: Vec3, size: (f32, f32), life: f32, color: LinearRgba) ->
         fall: 0.0,
         drag: 2.2,
         color,
+        only: None,
     }
 }
 
 fn emit(
     time: Res<Time>,
     screen: Res<State<Screen>>,
-    drive: Option<Res<Drive>>,
-    seen: Res<Seen>,
+    seats: Query<(&Seat, &Seen)>,
     now: Res<Now>,
     mut bits: ResMut<Bits>,
     mut happened: MessageReader<Happened>,
     mut due: Local<f32>,
-    mut flown: Local<f32>,
+    mut flown: Local<[f32; SEATS]>,
 ) {
-    let Some(drive) = drive else { return };
-    let bits = &mut bits.0;
-    let car = &drive.race.car;
+    *due += time.delta_secs() * 60.0;
+    let rounds = *due as usize;
+    *due -= rounds as f32;
+    let happened: Vec<Happened> = happened.read().copied().collect();
+    let racing = matches!(screen.get(), Screen::Race | Screen::Party);
+    for (seat, seen) in &seats {
+        let splash = happened.iter().any(|h| h.0 == seat.no && h.1 == Event::Splash);
+        emit_one(rounds, racing, seat, seen, &now, &mut bits.0, splash, &mut flown[seat.no]);
+    }
+}
+
+fn emit_one(
+    rounds: usize,
+    racing: bool,
+    seat: &Seat,
+    seen: &Seen,
+    now: &Now,
+    bits: &mut Vec<Bit>,
+    splash: bool,
+    flown: &mut f32,
+) {
+    let car = &seat.race.car;
     let up = seen.rot * Vec3::Y;
     let white = |a: f32| LinearRgba::new(0.80, 0.80, 0.82, a);
 
     // Smoke grows with how far the car slides and how hard the tyres rub.
     let rub = car.drift as f32 * smoothstep(6.0, 22.0, seen.speed) * (0.55 + (car.slip() as f32).abs() * 1.3).min(1.25);
-    *due += time.delta_secs() * 60.0;
-    while *due >= 1.0 {
-        *due -= 1.0;
+    for _ in 0..rounds {
         for i in [2, 3] {
             if !car.wheels[i].touching {
                 continue;
             }
             // Spread over the way since the last one, or fast smoke turns into a string of beads.
-            let at = wheel_contact(&seen, &drive, i) - seen.vel * fastrand::f32() / 60.0 + scatter(0.25);
+            let at = wheel_contact(seen, seat, i) - seen.vel * fastrand::f32() / 60.0 + scatter(0.25);
             if fastrand::f32() < rub * 1.1 {
                 let vel = seen.vel * between(0.10, 0.45) + up * between(0.4, 1.8) + scatter(2.6);
                 let mut one = puff(at + up * 0.15, vel, (0.45, between(1.7, 3.4)), between(0.7, 1.5), white(0.30 * rub.min(1.0)));
@@ -217,7 +244,7 @@ fn emit(
             }
         }
         let quick = seen.speed > 58.0 || car.boost > 0.0;
-        if quick && *screen.get() == Screen::Race {
+        if quick && racing {
             let ahead = seen.vel.normalize_or(seen.rot * Vec3::NEG_Z);
             let a = fastrand::f32() * std::f32::consts::TAU;
             let out = seen.rot * Vec3::new(a.cos(), a.sin().abs(), 0.0) * between(3.8, 8.0);
@@ -233,6 +260,7 @@ fn emit(
                 fall: 0.0,
                 drag: 0.0,
                 color: LinearRgba::new(light, light, light, 0.28),
+                only: Some(seat.no),
             });
         }
     }
@@ -250,6 +278,7 @@ fn emit(
                 fall: 15.0,
                 drag: 0.8,
                 color: LinearRgba::new(9.0, 3.6, 0.8, 1.0) * (0.5 + now.lamps * 0.25),
+                only: None,
             });
         }
         bits.push(puff(seen.hit_at, seen.vel * 0.3 + up, (0.3, 1.5), 0.5, white(0.22)));
@@ -262,22 +291,20 @@ fn emit(
             for i in 0..20 {
                 let out = scatter(9.0);
                 let vel = seen.vel * 0.45 + (out - up * out.dot(up)) + up * between(0.2, 1.4);
-                bits.push(puff(wheel_contact(&seen, &drive, i % 4), vel, (0.4, between(1.4, 2.4)), between(0.4, 0.9), white(0.26)));
+                bits.push(puff(wheel_contact(seen, seat, i % 4), vel, (0.4, between(1.4, 2.4)), between(0.4, 0.9), white(0.26)));
             }
         }
         *flown = 0.0;
     }
-    for Happened(event) in happened.read() {
-        if *event == Event::Splash {
-            let at = Vec3::new(seen.pos.x, 0.2, seen.pos.z);
-            for i in 0..90 {
-                let high = if i < 45 { between(6.0, 17.0) } else { between(1.0, 5.0) };
-                let out = scatter(if i < 45 { 6.0 } else { 17.0 }).with_y(0.0);
-                let mut one = puff(at + out * 0.12, out + Vec3::Y * high + seen.vel.with_y(0.0) * 0.12, (0.5, between(1.6, 3.6)), between(0.8, 1.7), white(0.55));
-                one.fall = 18.0;
-                one.drag = 0.7;
-                bits.push(one);
-            }
+    if splash {
+        let at = Vec3::new(seen.pos.x, 0.2, seen.pos.z);
+        for i in 0..90 {
+            let high = if i < 45 { between(6.0, 17.0) } else { between(1.0, 5.0) };
+            let out = scatter(if i < 45 { 6.0 } else { 17.0 }).with_y(0.0);
+            let mut one = puff(at + out * 0.12, out + Vec3::Y * high + seen.vel.with_y(0.0) * 0.12, (0.5, between(1.6, 3.6)), between(0.8, 1.7), white(0.55));
+            one.fall = 18.0;
+            one.drag = 0.7;
+            bits.push(one);
         }
     }
 }
@@ -297,11 +324,11 @@ fn fly(time: Res<Time>, mut bits: ResMut<Bits>) {
 }
 
 fn draw(
-    camera: Single<&GlobalTransform, With<Camera3d>>,
+    eyes: Query<(&Eye, &GlobalTransform)>,
     now: Res<Now>,
-    seen: Res<Seen>,
+    seats: Query<(&Seat, &Seen)>,
     mut bits: ResMut<Bits>,
-    view: Single<&Mesh3d, With<BitsView>>,
+    views: Query<(&BitsView, &Mesh3d)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut empty: Local<bool>,
 ) {
@@ -309,10 +336,19 @@ fn draw(
         return;
     }
     *empty = bits.0.is_empty();
-    let eye = camera.translation();
+    for (eye, camera) in &eyes {
+        let Some((_, seen)) = seats.iter().find(|(s, _)| s.no == eye.0) else { continue };
+        let Some((_, view)) = views.iter().find(|(v, _)| v.0 == eye.0) else { continue };
+        if let Some(mut mesh) = meshes.get_mut(&view.0) {
+            *mesh = bits_mesh(&mut bits, eye.0, camera.translation(), seen, &now);
+        }
+    }
+}
+
+fn bits_mesh(bits: &mut Bits, no: usize, eye: Vec3, seen: &Seen, now: &Now) -> Mesh {
     bits.0.sort_by(|a, b| b.pos.distance_squared(eye).total_cmp(&a.pos.distance_squared(eye)));
     let mut net = Net::default();
-    for b in &bits.0 {
+    for b in bits.0.iter().filter(|b| b.only.is_none_or(|only| only == no)) {
         let t = b.age / b.life;
         // Quick to open up, slow to thin out.
         let size = b.size.0 + (b.size.1 - b.size.0) * (1.0 - (1.0 - t) * (1.0 - t));
@@ -351,35 +387,44 @@ fn draw(
             }
         }
     }
-    if let Some(mut mesh) = meshes.get_mut(&view.0) {
-        *mesh = net.mesh();
-    }
+    net.mesh()
 }
 
 fn mark_road(
-    drive: Option<Res<Drive>>,
-    seen: Res<Seen>,
+    seats: Query<(&Seat, &Seen)>,
     mut marks: ResMut<Marks>,
     view: Single<&Mesh3d, With<MarksView>>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let Some(drive) = drive else { return };
-    let car = &drive.race.car;
+    let mut changed = false;
+    for (seat, seen) in &seats {
+        changed |= mark_one(seat, seen, &mut marks);
+    }
+    while marks.pieces.len() > MARKS {
+        marks.pieces.pop_front();
+    }
+    if changed && let Some(mut mesh) = meshes.get_mut(&view.0) {
+        *mesh = marks_mesh(&marks);
+    }
+}
+
+fn mark_one(seat: &Seat, seen: &Seen, marks: &mut Marks) -> bool {
+    let car = &seat.race.car;
     let hard = if seen.brake { smoothstep(8.0, 25.0, seen.speed) * 0.45 } else { 0.0 };
     let dark = (car.drift as f32 * smoothstep(4.0, 14.0, seen.speed)).max(hard);
     let mut changed = false;
     for (slot, i) in [2usize, 3].into_iter().enumerate() {
         if !car.wheels[i].touching || dark < 0.04 {
-            marks.last[slot] = None;
+            marks.last[seat.no][slot] = None;
             continue;
         }
         let up = seen.rot * Vec3::Y;
-        let at = wheel_contact(&seen, &drive, i) + up * 0.018;
+        let at = wheel_contact(seen, seat, i) + up * 0.018;
         // Sideways the tyre draws a wider line.
         let wide = 0.13 + (car.slip() as f32).abs().min(0.6) * 0.10;
         let side = seen.vel.cross(up).normalize_or(seen.rot * Vec3::X) * wide;
         let print = Print { left: at - side, right: at + side, dark: dark * between(0.85, 1.0) };
-        if let Some(last) = marks.last[slot] {
+        if let Some(last) = marks.last[seat.no][slot] {
             let moved = last.left.distance(print.left);
             if moved < 0.35 {
                 continue;
@@ -390,14 +435,9 @@ fn mark_road(
                 changed = true;
             }
         }
-        marks.last[slot] = Some(print);
+        marks.last[seat.no][slot] = Some(print);
     }
-    while marks.pieces.len() > MARKS {
-        marks.pieces.pop_front();
-    }
-    if changed && let Some(mut mesh) = meshes.get_mut(&view.0) {
-        *mesh = marks_mesh(&marks);
-    }
+    changed
 }
 
 fn wipe_marks(

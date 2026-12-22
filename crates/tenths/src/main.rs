@@ -12,6 +12,10 @@ mod library;
 mod menu;
 mod motor;
 mod noise;
+mod party;
+mod party_ui;
+mod phones;
+mod qr;
 mod road;
 mod shape;
 mod shot;
@@ -47,10 +51,13 @@ fn main() {
         fx::FxPlugin,
         hud::HudPlugin,
         menu::MenuPlugin,
-    ));
+    ))
+    .add_plugins((party::PartyPlugin, party_ui::PartyUiPlugin));
     match shot {
         Some(shot) => {
-            if !shot.menu {
+            if shot.party > 0 {
+                app.insert_state(game::Screen::Lobby);
+            } else if !shot.menu {
                 app.insert_state(game::Screen::Race);
             }
         }

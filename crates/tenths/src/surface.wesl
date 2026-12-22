@@ -116,7 +116,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let tide = 1.0 - smoothstep(0.7, 2.0, p.y + run.b);
         colour = mix(colour, vec3<f32>(0.035, 0.045, 0.030), tide * 0.85);
         rough = mix(0.82 + (d.rough - 0.5) * 0.2, 0.45, tide);
-        slope = d.slope * 0.7;
+        slope = d.slope * 0.35;
     } else if kind == 4 {
         // Land: beach, limestone and grass, by height and steepness.
         let r = surface(2, p, n, 0.075, dx, dy);

@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use bevy::asset::uuid_handle;
+use bevy::camera::visibility::RenderLayers;
 use bevy::light::{CascadeShadowConfigBuilder, NotShadowCaster};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
@@ -14,7 +15,8 @@ use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
 use bevy::shader::ShaderRef;
 use tenths_sim::track::Track;
 
-use crate::game::{Drive, Moved};
+use crate::camera::Eye;
+use crate::game::{Drive, Moved, Seat};
 use crate::land::{self, CHART};
 use crate::library::Library;
 use crate::road;
@@ -37,9 +39,12 @@ impl Plugin for WorldPlugin {
             .init_resource::<Now>()
             .add_systems(Startup, prepare)
             .add_systems(PreUpdate, (receive, show).chain().after(Moved))
-            .add_systems(Update, (light_gates, run_pads, float_along, turn_rotors));
+            .add_systems(Update, (light_gates, run_pads, float_along, turn_rotors, tint, shadows));
     }
 }
+
+/// The most players on one screen.
+pub const SEATS: usize = 4;
 
 /// Everything solid out there: the engine's own light on surfaces of ours.
 pub type Ground = ExtendedMaterial<StandardMaterial, Surface>;
@@ -105,15 +110,22 @@ pub struct Now {
     pub lamps: f32,
     pub wet: f32,
     pub air: Handle<Image>,
+    /// The track in view.
+    pub track: String,
+    grading: ColorGrading,
+    around: EnvironmentMapLight,
 }
 
 /// Everything that belongs to one track.
 #[derive(Component)]
 struct Scenery;
 
-/// The lights of the nth gate.
+/// The lights of a gate, as the player with that number sees them.
 #[derive(Component)]
-struct Board(usize);
+struct Board {
+    gate: usize,
+    seat: usize,
+}
 
 /// Stays around the camera: the sea and the sky.
 #[derive(Component)]
@@ -310,7 +322,6 @@ fn show(
     kit: Res<Kit>,
     library: Res<Library>,
     drive: Option<Res<Drive>>,
-    camera: Single<Entity, With<Camera3d>>,
     mut now: ResMut<Now>,
     mut grounds: ResMut<Assets<Ground>>,
     mut seas: ResMut<Assets<Sea>>,
@@ -337,7 +348,27 @@ fn show(
     // The eye gets used to warm light, so a low sun looks less orange than it is.
     let grey = light.sun.luminance();
     let sun = light.sun.mix(&LinearRgba::rgb(grey, grey, grey), 0.38);
-    *now = Now { sun: sun * (light.lux / EXPOSURE), sun_dir, lamps: mood.lamps, wet: mood.wet, air: light.air.clone() };
+    let curve = ColorGradingSection { gamma: 0.84, ..default() };
+    *now = Now {
+        sun: sun * (light.lux / EXPOSURE),
+        sun_dir,
+        lamps: mood.lamps,
+        wet: mood.wet,
+        air: light.air.clone(),
+        track: track.id.clone(),
+        grading: ColorGrading {
+            global: ColorGradingGlobal { exposure: 0.45, post_saturation: 1.22, temperature: -mood.cool, ..default() },
+            shadows: curve,
+            midtones: curve,
+            highlights: curve,
+        },
+        around: EnvironmentMapLight {
+            diffuse_map: light.diffuse.clone(),
+            specular_map: light.shiny.clone(),
+            intensity: EXPOSURE,
+            ..default()
+        },
+    };
 
     let surface = Surface {
         look: Vec4::new(mood.wet, mood.haze, 0.0, 0.0),
@@ -403,9 +434,17 @@ fn show(
     for (mesh, material) in set.pads.iter().zip(&kit.pads) {
         glowing(mesh, material);
     }
-    let boards: Vec<Entity> = set.gates.iter().map(|mesh| glowing(mesh, &kit.open)).collect();
-    for (i, e) in boards.into_iter().enumerate() {
-        commands.entity(e).insert(Board(i));
+    for (gate, mesh) in set.gates.iter().enumerate() {
+        for seat in 0..SEATS {
+            commands.spawn((
+                Scenery,
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(kit.open.clone()),
+                NotShadowCaster,
+                Board { gate, seat },
+                RenderLayers::layer(seat + 1),
+            ));
+        }
     }
 
     commands.spawn((
@@ -417,32 +456,13 @@ fn show(
             shadow_normal_bias: 1.4,
             ..default()
         },
-        CascadeShadowConfigBuilder {
-            num_cascades: 2,
-            maximum_distance: 150.0,
-            first_cascade_far_bound: 20.0,
-            ..default()
-        }
-        .build(),
+        RenderLayers::from_layers(&[0, 1, 2, 3, 4]),
         Transform::from_translation(sun_dir * 100.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.insert_resource(GlobalAmbientLight {
         // Sun that comes back up from the ground, so shadows are not only blue.
         color: sun.mix(&LinearRgba::WHITE, 0.7).into(),
         brightness: EXPOSURE * 0.09,
-        ..default()
-    });
-    let curve = ColorGradingSection { gamma: 0.84, ..default() };
-    commands.entity(*camera).insert(ColorGrading {
-        global: ColorGradingGlobal { exposure: 0.45, post_saturation: 1.22, temperature: -mood.cool, ..default() },
-        shadows: curve,
-        midtones: curve,
-        highlights: curve,
-    });
-    commands.entity(*camera).insert(EnvironmentMapLight {
-        diffuse_map: light.diffuse.clone(),
-        specular_map: light.shiny.clone(),
-        intensity: EXPOSURE,
         ..default()
     });
     commands.spawn((
@@ -473,15 +493,50 @@ fn show(
     ));
 }
 
+/// Gives every view the light and the colours of the track.
+fn tint(mut commands: Commands, now: Res<Now>, eyes: Query<(Entity, Ref<Eye>)>) {
+    for (e, eye) in &eyes {
+        if (now.is_changed() || eye.is_added()) && !now.track.is_empty() {
+            commands.entity(e).insert((now.grading.clone(), now.around.clone()));
+        }
+    }
+}
+
+/// Every view draws its own shadows, so with several they reach less far.
+fn shadows(
+    mut commands: Commands,
+    seats: Query<&Seat>,
+    lights: Query<(Entity, Ref<DirectionalLight>)>,
+    mut was: Local<usize>,
+) {
+    let count = seats.iter().len();
+    for (e, light) in &lights {
+        if *was != count || light.is_added() {
+            commands.entity(e).insert(
+                CascadeShadowConfigBuilder {
+                    num_cascades: if count > 1 { 1 } else { 2 },
+                    maximum_distance: if count > 1 { 70.0 } else { 150.0 },
+                    first_cascade_far_bound: if count > 1 { 70.0 } else { 20.0 },
+                    ..default()
+                }
+                .build(),
+            );
+        }
+    }
+    *was = count;
+}
+
 fn light_gates(
     drive: Option<Res<Drive>>,
+    seats: Query<&Seat>,
     kit: Res<Kit>,
     mut boards: Query<(&Board, &mut MeshMaterial3d<StandardMaterial>)>,
 ) {
     let Some(drive) = drive else { return };
     for (board, mut material) in &mut boards {
+        let Some(seat) = seats.iter().find(|s| s.no == board.seat) else { continue };
         // The board after the last gate is the one over the start.
-        let taken = if board.0 < drive.gates() { drive.race.taken(board.0) } else { drive.race.started };
+        let taken = if board.gate < drive.gates() { seat.race.taken(board.gate) } else { seat.race.started };
         let want = if taken { &kit.taken } else { &kit.open };
         if material.0 != *want {
             material.0 = want.clone();
@@ -500,9 +555,11 @@ fn run_pads(time: Res<Time>, now: Res<Now>, kit: Res<Kit>, mut materials: ResMut
 }
 
 fn float_along(
-    camera: Single<&Transform, (With<Camera3d>, Without<FloatAlong>)>,
+    eyes: Query<(&Eye, &Transform), Without<FloatAlong>>,
     mut floats: Query<&mut Transform, With<FloatAlong>>,
 ) {
+    // Both are so large that the other views are near enough to the first one.
+    let Some((_, camera)) = eyes.iter().find(|(e, _)| e.0 == 0) else { return };
     for mut t in &mut floats {
         t.translation = Vec3::new(camera.translation.x, 0.0, camera.translation.z);
     }
