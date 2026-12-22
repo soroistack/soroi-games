@@ -26,7 +26,11 @@ impl Bot {
     pub fn new(track: &Track, style: Style) -> Bot {
         let line = racing_line(track, style.cut);
         let speed = speeds(track, &line, style.nerve);
-        Bot { line, speed, at: track.start.node }
+        Bot {
+            line,
+            speed,
+            at: track.start.node,
+        }
     }
 
     pub fn drive(&mut self, race: &Race) -> Input {
@@ -34,7 +38,12 @@ impl Bot {
         if race.events.contains(&Event::Respawn) {
             self.at = nearest(&self.line, car.pos, 0, self.line.len());
         }
-        self.at = nearest(&self.line, car.pos, self.at, (self.at + 30).min(self.line.len()));
+        self.at = nearest(
+            &self.line,
+            car.pos,
+            self.at,
+            (self.at + 30).min(self.line.len()),
+        );
         let speed = car.vel.length();
         let ahead = (6.0 + speed * 0.4) as usize;
         let aim = self.line[(self.at + ahead).min(self.line.len() - 1)];
@@ -74,11 +83,12 @@ fn racing_line(track: &Track, cut: f64) -> Vec<DVec3> {
             for i in reach..nodes.len() - reach {
                 let n = &nodes[i];
                 // Straight over jumps and pads, and through the middle of narrow and looping road.
-                let room = if n.half < HALF_WIDTH - 0.5 || n.fly.is_some() || !n.road || n.up.y < 0.3 {
-                    0.6
-                } else {
-                    (n.half - 2.2) * cut
-                };
+                let room =
+                    if n.half < HALF_WIDTH - 0.5 || n.fly.is_some() || !n.road || n.up.y < 0.3 {
+                        0.6
+                    } else {
+                        (n.half - 2.2) * cut
+                    };
                 let pull = (at(&off, i - reach) + at(&off, i + reach)) / 2.0 - at(&off, i);
                 off[i] = (off[i] + pull.dot(n.right()) * 0.5).clamp(-room, room);
             }
@@ -125,9 +135,22 @@ pub fn attempt(track: &Track, style: Style) -> Option<(Run, Race)> {
     let mut race = Race::new(track);
     while race.ticks < 180 * HZ {
         let input = bot.drive(&race);
-        race.step(Input { gas: input.gas || !race.started, ..input }, track);
+        race.step(
+            Input {
+                gas: input.gas || !race.started,
+                ..input
+            },
+            track,
+        );
         if let Some(time) = race.finished {
-            return Some((Run { track: track.id.clone(), time, inputs: race.inputs.clone() }, race));
+            return Some((
+                Run {
+                    track: track.id.clone(),
+                    time,
+                    inputs: race.inputs.clone(),
+                },
+                race,
+            ));
         }
         // It never gives up on its own, but a run that fell off is no proof.
         if race.events.contains(&Event::Respawn) {

@@ -41,8 +41,15 @@ impl Shot {
     pub fn from_args() -> Option<Shot> {
         let args: Vec<String> = std::env::args().collect();
         let has = |flag: &str| args.iter().any(|a| a == flag);
-        let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
-        let numbers = |s: String, by: char| -> Vec<f32> { s.split(by).map(|n| n.parse().expect("a number")).collect() };
+        let value = |flag: &str| {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+        };
+        let numbers = |s: String, by: char| -> Vec<f32> {
+            s.split(by).map(|n| n.parse().expect("a number")).collect()
+        };
         if !has("--shot") && !has("--film") && !has("--bench") {
             return None;
         }
@@ -75,13 +82,22 @@ pub fn add_default_plugins(app: &mut App, shot: Option<&Shot>) {
     };
     app.add_plugins((
         DefaultPlugins
-            .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
-            .set(RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            })
+            .set(RenderPlugin {
+                synchronous_pipeline_compilation: true,
+                ..default()
+            })
             .disable::<WinitPlugin>()
             .disable::<AudioPlugin>(),
         ScheduleRunnerPlugin::run_loop(Duration::ZERO),
     ))
-    .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)))
+    .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+        1.0 / 60.0,
+    )))
     .insert_resource(shot.clone())
     .insert_resource(UiScale(shot.size.y as f32 / 900.0))
     .add_systems(PreStartup, make_target)
@@ -89,7 +105,12 @@ pub fn add_default_plugins(app: &mut App, shot: Option<&Shot>) {
 }
 
 fn make_target(mut commands: Commands, shot: Res<Shot>, mut images: ResMut<Assets<Image>>) {
-    let image = Image::new_target_texture(shot.size.x, shot.size.y, TextureFormat::Rgba8UnormSrgb, None);
+    let image = Image::new_target_texture(
+        shot.size.x,
+        shot.size.y,
+        TextureFormat::Rgba8UnormSrgb,
+        None,
+    );
     commands.insert_resource(Target(images.add(image)));
 }
 
@@ -116,7 +137,10 @@ fn take(
         times.push(Instant::now());
         if *frame == end.max(120) {
             // The first frames set everything up. Other programs slow some frames down, so the quick tenth says most.
-            let mut ms: Vec<f64> = times[60..].windows(2).map(|t| (t[1] - t[0]).as_secs_f64() * 1000.0).collect();
+            let mut ms: Vec<f64> = times[60..]
+                .windows(2)
+                .map(|t| (t[1] - t[0]).as_secs_f64() * 1000.0)
+                .collect();
             ms.sort_by(f64::total_cmp);
             let at = |share: f64| ms[(ms.len() as f64 * share) as usize];
             println!(
@@ -133,7 +157,9 @@ fn take(
         return;
     }
     let mut save = |path: String| {
-        commands.spawn(Screenshot::image(target.0.clone())).observe(save_to_disk(path));
+        commands
+            .spawn(Screenshot::image(target.0.clone()))
+            .observe(save_to_disk(path));
     };
     if let Some(folder) = &shot.film {
         if *frame % 2 == 0 && *frame <= end {
@@ -152,10 +178,10 @@ fn take(
     }
     // A few frames more, until the last picture has come back from the graphics card.
     if *frame == end + 20 {
-        commands
-            .spawn(Screenshot::image(target.0.clone()))
-            .observe(|_: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
+        commands.spawn(Screenshot::image(target.0.clone())).observe(
+            |_: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
                 exit.write(AppExit::Success);
-            });
+            },
+        );
     }
 }

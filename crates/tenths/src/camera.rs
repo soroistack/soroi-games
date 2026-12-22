@@ -32,12 +32,19 @@ fn spawn(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
         IsDefaultUiCamera,
-        Projection::Perspective(PerspectiveProjection { near: 0.2, far: 5000.0, ..default() }),
+        Projection::Perspective(PerspectiveProjection {
+            near: 0.2,
+            far: 5000.0,
+            ..default()
+        }),
         Hdr,
         Msaa::Sample4,
         Tonemapping::KhronosPbrNeutral,
         Exposure { ev100: 10.9 },
-        Bloom { intensity: 0.10, ..Bloom::NATURAL },
+        Bloom {
+            intensity: 0.10,
+            ..Bloom::NATURAL
+        },
         DistanceFog::default(),
         Transform::from_xyz(0.0, 20.0, 20.0).looking_at(Vec3::new(0.0, 12.0, 0.0), Vec3::Y),
     ));
@@ -55,7 +62,8 @@ fn follow(
     let Some(drive) = drive else { return };
     let dt = time.delta_secs();
     let (transform, projection) = &mut *camera;
-    let jump = view.starts != drive.starts || view.dir == Vec3::ZERO || view.screen != *screen.get();
+    let jump =
+        view.starts != drive.starts || view.dir == Vec3::ZERO || view.screen != *screen.get();
     view.starts = drive.starts;
     view.screen = *screen.get();
     let car = &drive.race.car;
@@ -67,7 +75,8 @@ fn follow(
         let out = Vec3::new(a.sin(), 0.0, a.cos());
         let eye = seen.pos + out * 11.0 + Vec3::Y * 3.6;
         let side = out.cross(Vec3::Y);
-        **transform = Transform::from_translation(eye).looking_at(seen.pos + side * 3.6 + Vec3::Y * 0.4, Vec3::Y);
+        **transform = Transform::from_translation(eye)
+            .looking_at(seen.pos + side * 3.6 + Vec3::Y * 0.4, Vec3::Y);
         set_fov(projection, 52.0);
         return;
     }
@@ -75,7 +84,11 @@ fn follow(
     let grounded = car.grounded() > 0;
     let speed = seen.speed;
     // Between where the car points and where it goes: in a slide you see both the nose and the way out.
-    let going = if speed > 3.0 && seen.vel.dot(fwd) > 0.0 { seen.vel / speed } else { fwd };
+    let going = if speed > 3.0 && seen.vel.dot(fwd) > 0.0 {
+        seen.vel / speed
+    } else {
+        fwd
+    };
     let mut want_dir = (fwd * 0.45 + going * 0.55).normalize_or(fwd);
     let want_up = if grounded { up } else { Vec3::Y };
     if !grounded {
@@ -91,8 +104,17 @@ fn follow(
     }
     // The tighter the road turns over the car, the quicker the view has to keep up.
     let quick = if up.y < 0.6 { 13.0 } else { 9.0 };
-    view.dir = view.dir.lerp(want_dir, 1.0 - (-quick * dt).exp()).normalize_or(want_dir);
-    view.up = view.up.lerp(want_up, 1.0 - (-if grounded { 8.0f32 } else { 2.0 } * dt).exp()).normalize_or(want_up);
+    view.dir = view
+        .dir
+        .lerp(want_dir, 1.0 - (-quick * dt).exp())
+        .normalize_or(want_dir);
+    view.up = view
+        .up
+        .lerp(
+            want_up,
+            1.0 - (-if grounded { 8.0f32 } else { 2.0 } * dt).exp(),
+        )
+        .normalize_or(want_up);
     let side = view.dir.cross(view.up).normalize_or(seen.rot * Vec3::X);
     let high = side.cross(view.dir);
 

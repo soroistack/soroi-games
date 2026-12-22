@@ -37,16 +37,36 @@ pub fn look(fwd: DVec3, up: DVec3) -> DQuat {
     let (m00, m11, m22) = (right.x, up.y, back.z);
     let q = if m00 + m11 + m22 > 0.0 {
         let s = (m00 + m11 + m22 + 1.0).sqrt() * 2.0;
-        DQuat::from_xyzw((up.z - back.y) / s, (back.x - right.z) / s, (right.y - up.x) / s, s / 4.0)
+        DQuat::from_xyzw(
+            (up.z - back.y) / s,
+            (back.x - right.z) / s,
+            (right.y - up.x) / s,
+            s / 4.0,
+        )
     } else if m00 > m11 && m00 > m22 {
         let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
-        DQuat::from_xyzw(s / 4.0, (right.y + up.x) / s, (back.x + right.z) / s, (up.z - back.y) / s)
+        DQuat::from_xyzw(
+            s / 4.0,
+            (right.y + up.x) / s,
+            (back.x + right.z) / s,
+            (up.z - back.y) / s,
+        )
     } else if m11 > m22 {
         let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
-        DQuat::from_xyzw((right.y + up.x) / s, s / 4.0, (up.z + back.y) / s, (back.x - right.z) / s)
+        DQuat::from_xyzw(
+            (right.y + up.x) / s,
+            s / 4.0,
+            (up.z + back.y) / s,
+            (back.x - right.z) / s,
+        )
     } else {
         let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
-        DQuat::from_xyzw((back.x + right.z) / s, (up.z + back.y) / s, s / 4.0, (right.y - up.x) / s)
+        DQuat::from_xyzw(
+            (back.x + right.z) / s,
+            (up.z + back.y) / s,
+            s / 4.0,
+            (right.y - up.x) / s,
+        )
     };
     q.normalize()
 }

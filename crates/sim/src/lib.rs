@@ -105,7 +105,13 @@ impl Race {
         if self.finished.is_some() {
             // The run is over: roll to a stop.
             let going = self.car.vel.dot(self.car.fwd()) > 1.0;
-            self.car.step(Input { brake: going, ..Input::default() }, track);
+            self.car.step(
+                Input {
+                    brake: going,
+                    ..Input::default()
+                },
+                track,
+            );
             return;
         }
         self.inputs.push(input);
@@ -115,7 +121,9 @@ impl Race {
 
         let last = track.gates.len() - 1;
         for (i, gate) in track.gates.iter().enumerate() {
-            let Some(part) = gate.crossed(from, self.car.pos).filter(|_| !self.taken[i]) else { continue };
+            let Some(part) = gate.crossed(from, self.car.pos).filter(|_| !self.taken[i]) else {
+                continue;
+            };
             let time = millis(self.ticks as f64 - 1.0 + part);
             if i < last {
                 self.taken[i] = true;
@@ -144,7 +152,11 @@ impl Race {
             car.vel -= car.vel * 6.0 * car::DT;
         }
         let on_roof = car.grounded() == 0 && car.vel.length() < 2.0;
-        self.stuck = if wet || on_roof { self.stuck + car::DT } else { 0.0 };
+        self.stuck = if wet || on_roof {
+            self.stuck + car::DT
+        } else {
+            0.0
+        };
         let asked = input.respawn && !self.held_respawn;
         self.held_respawn = input.respawn;
         if asked || self.stuck > SINK {

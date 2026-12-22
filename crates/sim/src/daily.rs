@@ -24,7 +24,11 @@ impl Date {
         let mp = (5 * doy + 2) / 153;
         let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
         let year = yoe + era * 400 + (month <= 2) as i64;
-        Date { year, month, day: (doy - (153 * mp + 2) / 5 + 1) as u32 }
+        Date {
+            year,
+            month,
+            day: (doy - (153 * mp + 2) / 5 + 1) as u32,
+        }
     }
 
     pub fn id(&self) -> String {
@@ -85,7 +89,13 @@ pub fn build(date: Date) -> (Track, Run) {
 }
 
 fn lay(date: Date, seed: u64, blocks: &[Block]) -> Track {
-    Track::build(Plan { id: &date.id(), name: &date.name(), seed, rails: false, blocks })
+    Track::build(Plan {
+        id: &date.id(),
+        name: &date.name(),
+        seed,
+        rails: false,
+        blocks,
+    })
 }
 
 fn draw(dice: &mut Dice) -> Vec<Block> {
@@ -97,7 +107,9 @@ fn draw(dice: &mut Dice) -> Vec<Block> {
         for _ in 0..12 {
             let kind = dice.next() % 8;
             // Show pieces come once, and nothing comes twice in a row.
-            if kinds_used.last() == Some(&kind) || (matches!(kind, 5 | 6) && kinds_used.contains(&kind)) {
+            if kinds_used.last() == Some(&kind)
+                || (matches!(kind, 5 | 6) && kinds_used.contains(&kind))
+            {
                 continue;
             }
             let mut longer = blocks.clone();
@@ -122,26 +134,61 @@ fn phrase(kind: u64, dice: &mut Dice) -> Vec<Block> {
     let straight = Straight(dice.pick(&[20.0, 35.0, 50.0]));
     match kind {
         // A flowing corner.
-        0 => vec![right(side * dice.pick(&[60.0, 90.0, 120.0]), dice.pick(&[45.0, 60.0, 75.0])), straight],
+        0 => vec![
+            right(
+                side * dice.pick(&[60.0, 90.0, 120.0]),
+                dice.pick(&[45.0, 60.0, 75.0]),
+            ),
+            straight,
+        ],
         // Esses.
         1 => {
             let (turn, radius) = (side * dice.pick(&[45.0, 60.0]), dice.pick(&[35.0, 45.0]));
             vec![right(turn, radius), left(turn, radius), straight]
         }
         // A hairpin after a straight.
-        2 => vec![straight, right(side * dice.pick(&[150.0, 180.0]), dice.pick(&[22.0, 26.0, 30.0])), Straight(20.0)],
+        2 => vec![
+            straight,
+            right(
+                side * dice.pick(&[150.0, 180.0]),
+                dice.pick(&[22.0, 26.0, 30.0]),
+            ),
+            Straight(20.0),
+        ],
         // A steep banked corner at speed.
         3 => {
             let (radius, bank) = (dice.pick(&[45.0, 55.0]), dice.pick(&[30.0, 40.0]));
             let climb = dice.pick(&[0.0, 6.0]);
-            vec![Boost, Curve { turn: side * dice.pick(&[90.0, 180.0]), radius, bank, climb }, straight]
+            vec![
+                Boost,
+                Curve {
+                    turn: side * dice.pick(&[90.0, 180.0]),
+                    radius,
+                    bank,
+                    climb,
+                },
+                straight,
+            ]
         }
         // Over a hill.
         4 => {
             let climb = dice.pick(&[6.0, 9.0]);
-            vec![hill(65.0, climb), hill(75.0, -climb), right(side * 45.0, 60.0)]
+            vec![
+                hill(65.0, climb),
+                hill(75.0, -climb),
+                right(side * 45.0, 60.0),
+            ]
         }
-        5 => vec![Straight(15.0), Boost, Boost, Loop { radius: 11.0, shift: side * 19.0 }, Straight(40.0)],
+        5 => vec![
+            Straight(15.0),
+            Boost,
+            Boost,
+            Loop {
+                radius: 11.0,
+                shift: side * 19.0,
+            },
+            Straight(40.0),
+        ],
         6 => vec![Narrow(dice.pick(&[70.0, 100.0])), right(side * 60.0, 45.0)],
         // Jumps need a climb first, or the track ends up in the sea.
         _ => {

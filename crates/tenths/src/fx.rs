@@ -55,7 +55,11 @@ struct Marks {
     last: [Option<(Vec3, Vec3)>; 2],
 }
 
-fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+fn setup(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
     let mut matte = |color: LinearRgba, glow: f32| {
         materials.add(StandardMaterial {
             base_color: color.into(),
@@ -97,7 +101,11 @@ fn wheel_contact(seen: &Seen, drive: &Drive, i: usize) -> Vec3 {
 }
 
 fn scatter(size: f32) -> Vec3 {
-    Vec3::new(fastrand::f32() - 0.5, fastrand::f32() - 0.5, fastrand::f32() - 0.5) * size
+    Vec3::new(
+        fastrand::f32() - 0.5,
+        fastrand::f32() - 0.5,
+        fastrand::f32() - 0.5,
+    ) * size
 }
 
 fn emit(
@@ -113,15 +121,16 @@ fn emit(
 ) {
     let Some(drive) = drive else { return };
     let car = &drive.race.car;
-    let mut puff = |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>, at: Transform, puff: Puff| {
-        commands.spawn((
-            Mesh3d(mesh.clone()),
-            MeshMaterial3d(material.clone()),
-            at.with_scale(Vec3::splat(0.01)),
-            NotShadowCaster,
-            puff,
-        ));
-    };
+    let mut puff =
+        |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>, at: Transform, puff: Puff| {
+            commands.spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(material.clone()),
+                at.with_scale(Vec3::splat(0.01)),
+                NotShadowCaster,
+                puff,
+            ));
+        };
     let up = seen.rot * Vec3::Y;
 
     *due += time.delta_secs() * 60.0;
@@ -135,12 +144,16 @@ fn emit(
                     puff(
                         &stuff.ball,
                         &stuff.smoke,
-                        Transform::from_translation(wheel_contact(&seen, &drive, i) - back + scatter(0.4) + up * 0.15),
+                        Transform::from_translation(
+                            wheel_contact(&seen, &drive, i) - back + scatter(0.4) + up * 0.15,
+                        ),
                         Puff {
-                            vel: seen.vel * (0.1 + 0.3 * fastrand::f32()) + up * (0.6 + 1.6 * fastrand::f32()) + scatter(3.0),
+                            vel: seen.vel * (0.1 + 0.3 * fastrand::f32())
+                                + up * (0.6 + 1.6 * fastrand::f32())
+                                + scatter(3.0),
                             age: 0.0,
-                            life: 0.35 + fastrand::f32() * 0.35,
-                            size: Vec3::splat(0.35 + fastrand::f32() * 0.75),
+                            life: 0.25 + fastrand::f32() * 0.3,
+                            size: Vec3::splat(0.25 + fastrand::f32() * 0.5),
                             fall: 0.0,
                         },
                     );
@@ -151,12 +164,20 @@ fn emit(
         if quick && *screen.get() == Screen::Race {
             let ahead = seen.vel.normalize_or(seen.rot * Vec3::NEG_Z);
             let a = fastrand::f32() * std::f32::consts::TAU;
-            let out = seen.rot * Vec3::new(a.cos(), a.sin().abs(), 0.0) * (3.6 + fastrand::f32() * 4.0);
+            let out =
+                seen.rot * Vec3::new(a.cos(), a.sin().abs(), 0.0) * (3.6 + fastrand::f32() * 4.0);
             puff(
                 &stuff.bit,
                 &stuff.air,
-                Transform::from_translation(seen.pos + ahead * 32.0 + out).looking_to(ahead, Vec3::Y),
-                Puff { vel: Vec3::ZERO, age: 0.0, life: 0.45, size: Vec3::new(0.016, 0.016, 3.4), fall: 0.0 },
+                Transform::from_translation(seen.pos + ahead * 32.0 + out)
+                    .looking_to(ahead, Vec3::Y),
+                Puff {
+                    vel: Vec3::ZERO,
+                    age: 0.0,
+                    life: 0.45,
+                    size: Vec3::new(0.016, 0.016, 3.4),
+                    fall: 0.0,
+                },
             );
         }
     }
@@ -206,9 +227,13 @@ fn emit(
                 puff(
                     &stuff.ball,
                     &stuff.spray,
-                    Transform::from_translation(Vec3::new(seen.pos.x, 0.2, seen.pos.z) + scatter(2.0)),
+                    Transform::from_translation(
+                        Vec3::new(seen.pos.x, 0.2, seen.pos.z) + scatter(2.0),
+                    ),
                     Puff {
-                        vel: scatter(11.0) + Vec3::Y * (4.0 + fastrand::f32() * 11.0) + seen.vel.with_y(0.0) * 0.15,
+                        vel: scatter(11.0)
+                            + Vec3::Y * (4.0 + fastrand::f32() * 11.0)
+                            + seen.vel.with_y(0.0) * 0.15,
                         age: 0.0,
                         life: 0.8 + fastrand::f32() * 0.6,
                         size: Vec3::splat(0.3 + fastrand::f32() * 0.9),
@@ -220,7 +245,12 @@ fn emit(
     }
 }
 
-fn fly(mut commands: Commands, time: Res<Time>, mut puffs: Query<(Entity, &mut Puff, &mut Transform)>) {
+fn fly(
+    mut commands: Commands,
+    time: Res<Time>,
+    camera: Single<&Transform, (With<Camera3d>, Without<Puff>)>,
+    mut puffs: Query<(Entity, &mut Puff, &mut Transform)>,
+) {
     let dt = time.delta_secs();
     for (e, mut puff, mut transform) in &mut puffs {
         puff.age += dt;
@@ -231,7 +261,10 @@ fn fly(mut commands: Commands, time: Res<Time>, mut puffs: Query<(Entity, &mut P
         }
         puff.vel.y -= puff.fall * dt;
         transform.translation += puff.vel * dt;
-        transform.scale = puff.size * (t * 5.0).min(1.0) * (1.0 - t * t);
+        // Close to the camera a puff would hide the clock.
+        let room =
+            ((camera.translation.distance(transform.translation) - 2.4) / 2.0).clamp(0.0, 1.0);
+        transform.scale = puff.size * (t * 5.0).min(1.0) * (1.0 - t * t) * room;
     }
 }
 
@@ -291,15 +324,20 @@ fn wipe_marks(
 
 fn marks_mesh(marks: &Marks) -> Mesh {
     let mut pos: Vec<[f32; 3]> = marks.quads.iter().flatten().map(|p| p.to_array()).collect();
-    let mut index: Vec<u32> = (0..marks.quads.len() as u32).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| q * 4 + k)).collect();
+    let mut index: Vec<u32> = (0..marks.quads.len() as u32)
+        .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| q * 4 + k))
+        .collect();
     if pos.is_empty() {
         // The renderer wants at least one triangle.
         pos = vec![[0.0, -50.0, 0.0]; 3];
         index = vec![0, 1, 2];
     }
     let normal = vec![[0.0, 1.0, 0.0]; pos.len()];
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normal)
-        .with_inserted_indices(Indices::U32(index))
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normal)
+    .with_inserted_indices(Indices::U32(index))
 }

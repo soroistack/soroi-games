@@ -37,14 +37,23 @@ impl Run {
             let count: usize = parts.next()?.parse().ok()?;
             let steer = parts.next()?.parse().ok()?;
             let keys: u8 = parts.next()?.parse().ok()?;
-            let input = Input { steer, gas: keys & 1 != 0, brake: keys & 2 != 0, respawn: keys & 4 != 0 };
+            let input = Input {
+                steer,
+                gas: keys & 1 != 0,
+                brake: keys & 2 != 0,
+                respawn: keys & 4 != 0,
+            };
             // An hour of driving: more than that is a broken file.
             if inputs.len() + count > 3600 * crate::car::HZ as usize {
                 return None;
             }
             inputs.extend(std::iter::repeat_n(input, count));
         }
-        Some(Run { track, time, inputs })
+        Some(Run {
+            track,
+            time,
+            inputs,
+        })
     }
 
     /// Drives the run again. None when it does not end at the time it claims.

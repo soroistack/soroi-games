@@ -3,7 +3,7 @@
 use bevy::prelude::*;
 
 use crate::game::Screen;
-use crate::hud::{DIM, Fonts, INK, dot, keys, medals};
+use crate::hud::{DIM, Fonts, INK, dot, keys, medals, night};
 use crate::library::{Library, clock, until_next_day};
 use crate::shot::Shot;
 
@@ -15,7 +15,9 @@ impl Plugin for MenuPlugin {
             .add_systems(OnExit(Screen::Menu), despawn)
             .add_systems(
                 Update,
-                (pick, spawn.run_if(resource_exists_and_changed::<Library>)).chain().run_if(in_state(Screen::Menu)),
+                (pick, spawn.run_if(resource_exists_and_changed::<Library>))
+                    .chain()
+                    .run_if(in_state(Screen::Menu)),
             );
     }
 }
@@ -31,11 +33,15 @@ fn despawn(mut commands: Commands, menu: Query<Entity, With<Menu>>) {
     }
 }
 
-fn spawn(mut commands: Commands, old: Query<Entity, With<Menu>>, fonts: Res<Fonts>, library: Res<Library>) {
+fn spawn(
+    mut commands: Commands,
+    old: Query<Entity, With<Menu>>,
+    fonts: Res<Fonts>,
+    library: Res<Library>,
+) {
     for e in &old {
         commands.entity(e).despawn();
     }
-    let night = |a: f32| Color::srgba(0.03, 0.08, 0.12, a);
     commands
         .spawn((
             Menu,
@@ -52,25 +58,45 @@ fn spawn(mut commands: Commands, old: Query<Entity, With<Menu>>, fonts: Res<Font
             BackgroundGradient::from(LinearGradient::to_right(vec![
                 ColorStop::percent(night(0.86), 0),
                 ColorStop::percent(night(0.74), 34),
-                ColorStop::percent(night(0.0), 66),
+                ColorStop::percent(night(0.0), 70),
             ])),
         ))
         .with_children(|p| {
             p.spawn(fonts.strong("Tenths", 92.0, INK));
-            p.spawn(Node { height: px(26), ..default() });
+            p.spawn(Node {
+                height: px(26),
+                ..default()
+            });
             for i in 0..library.entries.len() {
                 row(p, &fonts, &library, i);
                 if i == 0 {
-                    p.spawn(Node { height: px(16), ..default() });
+                    p.spawn(Node {
+                        height: px(16),
+                        ..default()
+                    });
                 }
             }
-            p.spawn(Node { height: px(30), ..default() });
+            p.spawn(Node {
+                height: px(30),
+                ..default()
+            });
             if let Some(entry) = library.current() {
                 let have = entry.best.as_ref().and_then(|b| entry.medal(b.run.time));
                 p.spawn(medals(&fonts, entry, have));
             }
-            p.spawn(Node { height: px(22), ..default() });
-            p.spawn(keys(&fonts, &[("Up Down", "pick a track"), ("Enter", "drive"), ("F11", "full screen"), ("Q", "quit")]));
+            p.spawn(Node {
+                height: px(22),
+                ..default()
+            });
+            p.spawn(keys(
+                &fonts,
+                &[
+                    ("Up Down", "pick a track"),
+                    ("Enter", "drive"),
+                    ("F11", "full screen"),
+                    ("Q", "quit"),
+                ],
+            ));
         });
 }
 
@@ -90,18 +116,30 @@ fn row(p: &mut ChildSpawnerCommands, fonts: &Fonts, library: &Library, i: usize)
         },
         BackgroundColor(if on { MARK } else { Color::NONE }),
     ))
-    .observe(move |_: On<PointerPress>, mut library: ResMut<Library>, mut next: ResMut<NextState<Screen>>| {
-        if library.selected != i {
-            library.selected = i;
-        } else if library.current().is_some() {
-            next.set(Screen::Race);
-        }
-    })
+    .observe(
+        move |_: On<PointerPress>,
+              mut library: ResMut<Library>,
+              mut next: ResMut<NextState<Screen>>| {
+            if library.selected != i {
+                library.selected = i;
+            } else if library.current().is_some() {
+                next.set(Screen::Race);
+            }
+        },
+    )
     .with_children(|p| {
         let best = entry.and_then(|e| e.best.as_ref().map(|b| b.run.time));
         let medal = entry.zip(best).and_then(|(e, t)| e.medal(t));
-        p.spawn(dot(medal.map_or(Color::srgba(1.0, 1.0, 1.0, 0.14), |m| m.color()), 18.0));
-        p.spawn(Node { flex_direction: FlexDirection::Column, flex_grow: 1.0, ..default() }).with_children(|p| {
+        p.spawn(dot(
+            medal.map_or(Color::srgba(1.0, 1.0, 1.0, 0.14), |m| m.color()),
+            18.0,
+        ));
+        p.spawn(Node {
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            ..default()
+        })
+        .with_children(|p| {
             let ink = if entry.is_some() { INK } else { DIM };
             if i == 0 {
                 p.spawn(fonts.strong(format!("Today, {}", library.date.name()), 25.0, ink));
@@ -134,12 +172,20 @@ fn pick(
     }
     let pad = |button| pads.iter().any(|p| p.just_pressed(button));
     let count = library.entries.len();
-    let go = keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) || pad(GamepadButton::South);
+    let go = keys.just_pressed(KeyCode::Enter)
+        || keys.just_pressed(KeyCode::Space)
+        || pad(GamepadButton::South);
     let mut want = library.selected;
-    if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) || pad(GamepadButton::DPadDown) {
+    if keys.just_pressed(KeyCode::ArrowDown)
+        || keys.just_pressed(KeyCode::KeyS)
+        || pad(GamepadButton::DPadDown)
+    {
         want = (want + 1) % count;
     }
-    if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) || pad(GamepadButton::DPadUp) {
+    if keys.just_pressed(KeyCode::ArrowUp)
+        || keys.just_pressed(KeyCode::KeyW)
+        || pad(GamepadButton::DPadUp)
+    {
         want = (want + count - 1) % count;
     }
     if want != library.selected {

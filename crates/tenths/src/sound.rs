@@ -76,7 +76,13 @@ fn start(mut commands: Commands, dials: Res<Dials>, mut synths: ResMut<Assets<Sy
 }
 
 fn chime(pitch: f32, wait: f32) -> Strike {
-    Strike { pitch, fade: 0.5, loud: 0.16, wait, rough: 0.0 }
+    Strike {
+        pitch,
+        fade: 0.5,
+        loud: 0.16,
+        wait,
+        rough: 0.0,
+    }
 }
 
 fn turn_dials(
@@ -98,30 +104,51 @@ fn turn_dials(
     let car = &drive.race.car;
     let p = &dials.0;
     // The auto driver in the menu is quieter.
-    let volume = if *screen.get() == Screen::Menu { 0.18 } else { 0.55 };
+    let volume = if *screen.get() == Screen::Menu {
+        0.18
+    } else {
+        0.55
+    };
     p.volume.set(if *muted { 0.0 } else { volume });
 
     // Five gears, each from about 60 percent of the revs to the top.
     let gears = [0.0, 17.0, 29.0, 42.0, 56.0, 100.0];
     let gear = (1..6).find(|&g| seen.speed < gears[g]).unwrap_or(5);
     let floor = if gear == 1 { 0.22 } else { 0.58 };
-    let mut want = floor + (1.0 - floor) * (seen.speed - gears[gear - 1]) / (gears[gear] - gears[gear - 1]);
+    let mut want =
+        floor + (1.0 - floor) * (seen.speed - gears[gear - 1]) / (gears[gear] - gears[gear - 1]);
     if car.grounded() == 0 && seen.gas {
         want += 0.15;
     }
     *revs += (want - *revs) * (1.0 - (-14.0 * time.delta_secs()).exp());
     p.motor.set(28.0 + 105.0 * *revs);
     p.load.set(if seen.gas { 1.0 } else { 0.25 });
-    let slide = if car.sliding { (car.slip().abs() as f32 * 2.2).min(1.0) } else { 0.0 };
-    let brake = if seen.brake && seen.speed > 6.0 && car.grounded() > 2 { 0.45 } else { 0.0 };
+    let slide = if car.sliding {
+        (car.slip().abs() as f32 * 2.2).min(1.0)
+    } else {
+        0.0
+    };
+    let brake = if seen.brake && seen.speed > 6.0 && car.grounded() > 2 {
+        0.45
+    } else {
+        0.0
+    };
     p.skid.set(slide.max(brake));
     p.wind.set((seen.speed / 80.0).powi(2).min(1.3));
     p.boost.set((car.boost as f32 * 3.0).min(1.0));
 
-    let Ok(mut strikes) = p.strikes.lock() else { return };
+    let Ok(mut strikes) = p.strikes.lock() else {
+        return;
+    };
     if seen.hit > 1.5 {
         let loud = (seen.hit * 0.03).min(0.5);
-        strikes.push(Strike { pitch: 70.0, fade: 0.18, loud, wait: 0.0, rough: 0.7 });
+        strikes.push(Strike {
+            pitch: 70.0,
+            fade: 0.18,
+            loud,
+            wait: 0.0,
+            rough: 0.7,
+        });
     }
     if *screen.get() == Screen::Menu {
         happened.clear();
@@ -136,12 +163,24 @@ fn turn_dials(
             }
             Event::Finish(_) => {
                 for (i, pitch) in [523.3, 659.3, 784.0, 1046.5].into_iter().enumerate() {
-                    strikes.push(Strike { fade: 0.9, ..chime(pitch, i as f32 * 0.09) });
+                    strikes.push(Strike {
+                        fade: 0.9,
+                        ..chime(pitch, i as f32 * 0.09)
+                    });
                 }
             }
             Event::Missed => strikes.push(chime(220.0, 0.0)),
-            Event::Splash => strikes.push(Strike { pitch: 90.0, fade: 0.8, loud: 0.5, wait: 0.0, rough: 1.0 }),
-            Event::Start | Event::Respawn => strikes.push(Strike { fade: 0.15, ..chime(784.0, 0.0) }),
+            Event::Splash => strikes.push(Strike {
+                pitch: 90.0,
+                fade: 0.8,
+                loud: 0.5,
+                wait: 0.0,
+                rough: 1.0,
+            }),
+            Event::Start | Event::Respawn => strikes.push(Strike {
+                fade: 0.15,
+                ..chime(784.0, 0.0)
+            }),
         }
     }
 }
@@ -203,11 +242,22 @@ impl Iterator for Player {
         if self.count % 128 == 0
             && let Ok(mut new) = self.panel.strikes.try_lock()
         {
-            self.voices.extend(new.drain(..).map(|strike| Voice { strike, age: -strike.wait, phase: 0.0 }));
+            self.voices.extend(new.drain(..).map(|strike| Voice {
+                strike,
+                age: -strike.wait,
+                phase: 0.0,
+            }));
         }
         self.count = self.count.wrapping_add(1);
         let p = &self.panel;
-        let want = [p.volume.get(), p.motor.get(), p.load.get(), p.skid.get(), p.wind.get(), p.boost.get()];
+        let want = [
+            p.volume.get(),
+            p.motor.get(),
+            p.load.get(),
+            p.skid.get(),
+            p.wind.get(),
+            p.boost.get(),
+        ];
         for (now, want) in self.now.iter_mut().zip(want) {
             *now += (want - *now) * 0.0009;
         }
@@ -224,7 +274,8 @@ impl Iterator for Player {
             + (a * 4.0 + 1.1).sin() * 0.16 * load;
         let grit = self.hiss() * 0.12 * load;
         let growl = ((raw + grit) * (0.9 + load * 0.8)).tanh();
-        let motor_out = self.soften(0, growl, 500.0 + motor * 9.0 * (0.4 + load)) * (0.15 + 0.11 * load);
+        let motor_out =
+            self.soften(0, growl, 500.0 + motor * 9.0 * (0.4 + load)) * (0.15 + 0.11 * load);
 
         let hiss = self.hiss();
         let air = self.soften(1, hiss, 300.0 + 900.0 * wind);
@@ -250,7 +301,8 @@ impl Iterator for Player {
             voice.phase = (voice.phase + s.pitch * STEP) % 1.0;
             let t = voice.age / s.fade;
             let shape = (voice.age * 300.0).min(1.0) * (-5.0 * t).exp();
-            let tone = (voice.phase * std::f32::consts::TAU).sin() + 0.2 * (voice.phase * 2.0 * std::f32::consts::TAU).sin();
+            let tone = (voice.phase * std::f32::consts::TAU).sin()
+                + 0.2 * (voice.phase * 2.0 * std::f32::consts::TAU).sin();
             out += (tone * (1.0 - s.rough) + thud * 2.5 * s.rough) * shape * s.loud;
         }
         self.voices.retain(|v| v.age < v.strike.fade * 1.4);

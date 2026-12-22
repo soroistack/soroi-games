@@ -17,14 +17,32 @@ const START_HEIGHT: f64 = 12.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Block {
     Straight(f64),
-    Curve { turn: f64, radius: f64, bank: f64, climb: f64 },
-    Slope { len: f64, climb: f64 },
+    Curve {
+        turn: f64,
+        radius: f64,
+        bank: f64,
+        climb: f64,
+    },
+    Slope {
+        len: f64,
+        climb: f64,
+    },
     /// A kicker of length `ramp` that ends `lift` high, then `gap` metres of nothing, then a landing that comes down
     /// `fall` metres over `land` metres and ends `level` metres above the start.
-    Jump { ramp: f64, lift: f64, gap: f64, land: f64, fall: f64, level: f64 },
+    Jump {
+        ramp: f64,
+        lift: f64,
+        gap: f64,
+        land: f64,
+        fall: f64,
+        level: f64,
+    },
     Boost,
     /// Comes down `shift` metres to the side of where it went up.
-    Loop { radius: f64, shift: f64 },
+    Loop {
+        radius: f64,
+        shift: f64,
+    },
     /// Half as wide in the middle, without walls.
     Narrow(f64),
     Checkpoint,
@@ -68,7 +86,10 @@ impl Spot {
 
     /// How far between `from` and `to` this line was crossed forwards, 0 to 1.
     pub fn crossed(&self, from: DVec3, to: DVec3) -> Option<f64> {
-        let (a, b) = ((from - self.pos).dot(self.fwd), (to - self.pos).dot(self.fwd));
+        let (a, b) = (
+            (from - self.pos).dot(self.fwd),
+            (to - self.pos).dot(self.fwd),
+        );
         if a >= 0.0 || b < 0.0 {
             return None;
         }
@@ -81,7 +102,10 @@ impl Spot {
     pub fn on_pad(&self, p: DVec3) -> bool {
         let d = p - self.pos;
         let high = d.dot(self.up);
-        d.dot(self.fwd).abs() < PAD_LEN / 2.0 && d.dot(self.right()).abs() < PAD_HALF && high > -0.5 && high < 1.5
+        d.dot(self.fwd).abs() < PAD_LEN / 2.0
+            && d.dot(self.right()).abs() < PAD_HALF
+            && high > -0.5
+            && high < 1.5
     }
 }
 
@@ -122,7 +146,12 @@ pub struct Plan<'a> {
 
 impl Track {
     pub fn build(plan: Plan) -> Track {
-        let mut pen = Pen { pos: DVec3::new(0.0, START_HEIGHT, 0.0), yaw: 0.0, points: Vec::new(), rails: plan.rails };
+        let mut pen = Pen {
+            pos: DVec3::new(0.0, START_HEIGHT, 0.0),
+            yaw: 0.0,
+            points: Vec::new(),
+            rails: plan.rails,
+        };
         pen.points.push(Point {
             pos: pen.pos,
             up: DVec3::Y,
@@ -156,7 +185,13 @@ impl Track {
         let nodes = finish_nodes(&pen.points);
         let spot = |i: usize| {
             let n = nodes[i];
-            Spot { pos: n.pos, fwd: n.fwd, up: n.up, half: n.half, node: i }
+            Spot {
+                pos: n.pos,
+                fwd: n.fwd,
+                up: n.up,
+                half: n.half,
+                node: i,
+            }
         };
         Track {
             id: plan.id.into(),
@@ -202,12 +237,23 @@ struct Pen {
 
 fn heading(yaw: f64) -> (DVec3, DVec3) {
     let a = yaw.to_radians();
-    (DVec3::new(sin(a), 0.0, -cos(a)), DVec3::new(cos(a), 0.0, sin(a)))
+    (
+        DVec3::new(sin(a), 0.0, -cos(a)),
+        DVec3::new(cos(a), 0.0, sin(a)),
+    )
 }
 
 impl Pen {
     fn push(&mut self, block: usize, pos: DVec3, up: DVec3, walls: [bool; 2]) -> &mut Point {
-        self.points.push(Point { pos, up, half: HALF_WIDTH, walls, road: true, block, fly: None });
+        self.points.push(Point {
+            pos,
+            up,
+            half: HALF_WIDTH,
+            walls,
+            road: true,
+            block,
+            fly: None,
+        });
         self.points.last_mut().unwrap()
     }
 
@@ -215,7 +261,12 @@ impl Pen {
         let (fwd, _) = heading(self.yaw);
         let steps = len.ceil() as usize;
         for i in 1..=steps {
-            self.push(block, self.pos + fwd * (len * i as f64 / steps as f64), DVec3::Y, [self.rails; 2]);
+            self.push(
+                block,
+                self.pos + fwd * (len * i as f64 / steps as f64),
+                DVec3::Y,
+                [self.rails; 2],
+            );
         }
         self.pos += fwd * len;
     }
@@ -232,11 +283,17 @@ impl Pen {
                 for i in 1..=steps {
                     let s = len * i as f64 / steps as f64;
                     let pinch = smooth(s.min(len - s) / 20.0);
-                    self.push(block, start + fwd * s, DVec3::Y, [false; 2]).half = HALF_WIDTH * (1.0 - 0.5 * pinch);
+                    self.push(block, start + fwd * s, DVec3::Y, [false; 2]).half =
+                        HALF_WIDTH * (1.0 - 0.5 * pinch);
                 }
                 self.pos += fwd * len;
             }
-            Block::Curve { turn, radius, bank, climb } => {
+            Block::Curve {
+                turn,
+                radius,
+                bank,
+                climb,
+            } => {
                 let side = turn.signum();
                 let len = turn.abs().to_radians() * radius;
                 let steps = len.ceil() as usize;
@@ -252,7 +309,12 @@ impl Pen {
                     let lift = climb * smooth(t);
                     let up = DVec3::Y * cos(roll) + r * side * sin(roll);
                     debug_assert!(up.dot(f).abs() < 1e-9);
-                    self.push(block, center - r * side * radius + DVec3::Y * lift, up, walls);
+                    self.push(
+                        block,
+                        center - r * side * radius + DVec3::Y * lift,
+                        up,
+                        walls,
+                    );
                 }
                 self.yaw += turn;
                 self.pos = center - heading(self.yaw).1 * side * radius + DVec3::Y * climb;
@@ -266,24 +328,48 @@ impl Pen {
                 }
                 self.pos += fwd * len + DVec3::Y * climb;
             }
-            Block::Jump { ramp, lift, gap, land, fall, level } => {
+            Block::Jump {
+                ramp,
+                lift,
+                gap,
+                land,
+                fall,
+                level,
+            } => {
                 let steps = ramp.ceil() as usize;
                 for i in 1..=steps {
                     let t = i as f64 / steps as f64;
-                    self.push(block, start + fwd * ramp * t + DVec3::Y * lift * t * t, DVec3::Y, [false; 2]);
+                    self.push(
+                        block,
+                        start + fwd * ramp * t + DVec3::Y * lift * t * t,
+                        DVec3::Y,
+                        [false; 2],
+                    );
                 }
                 let lip = start + fwd * ramp + DVec3::Y * lift;
-                self.points.last_mut().unwrap().fly = Some(jump_speed(ramp, lift, gap, land, fall, level));
+                self.points.last_mut().unwrap().fly =
+                    Some(jump_speed(ramp, lift, gap, land, fall, level));
                 let landing = start + fwd * (ramp + gap) + DVec3::Y * (level + fall);
                 let steps = gap.ceil() as usize;
                 for i in 1..=steps {
-                    self.push(block, lip.lerp(landing, i as f64 / steps as f64), DVec3::Y, [false; 2]).road = false;
+                    self.push(
+                        block,
+                        lip.lerp(landing, i as f64 / steps as f64),
+                        DVec3::Y,
+                        [false; 2],
+                    )
+                    .road = false;
                 }
                 let steps = land.ceil() as usize;
                 for i in 1..=steps {
                     let t = i as f64 / steps as f64;
                     let y = level + fall * (1.0 - t) * (1.0 - t);
-                    self.push(block, start + fwd * (ramp + gap + land * t) + DVec3::Y * y, DVec3::Y, [false; 2]);
+                    self.push(
+                        block,
+                        start + fwd * (ramp + gap + land * t) + DVec3::Y * y,
+                        DVec3::Y,
+                        [false; 2],
+                    );
                 }
                 self.pos += fwd * (ramp + gap + land) + DVec3::Y * level;
             }
@@ -334,7 +420,16 @@ fn finish_nodes(points: &[Point]) -> Vec<Node> {
             };
             let fwd = (points[to].pos - points[from].pos).normalize();
             let up = (p.up - fwd * p.up.dot(fwd)).normalize();
-            Node { pos: p.pos, fwd, up, half: p.half, walls: p.walls, road: p.road, block: p.block, fly: p.fly }
+            Node {
+                pos: p.pos,
+                fwd,
+                up,
+                half: p.half,
+                walls: p.walls,
+                road: p.road,
+                block: p.block,
+                fly: p.fly,
+            }
         })
         .collect()
 }

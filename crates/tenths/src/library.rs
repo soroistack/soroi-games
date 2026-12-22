@@ -37,9 +37,17 @@ impl Trace {
         for &input in &run.inputs {
             race.step(input, track);
             let car = &race.car;
-            poses.push(Pose { pos: car.pos.as_vec3(), rot: car.rot.as_quat(), steer: car.steer as f32 });
+            poses.push(Pose {
+                pos: car.pos.as_vec3(),
+                rot: car.rot.as_quat(),
+                steer: car.steer as f32,
+            });
         }
-        Some(Trace { run, poses, splits: done.splits })
+        Some(Trace {
+            run,
+            poses,
+            splits: done.splits,
+        })
     }
 }
 
@@ -84,7 +92,10 @@ impl Entry {
     }
 
     pub fn medal(&self, time: u32) -> Option<Medal> {
-        Medal::ALL.into_iter().rev().find(|&m| time <= self.medal_time(m))
+        Medal::ALL
+            .into_iter()
+            .rev()
+            .find(|&m| time <= self.medal_time(m))
     }
 }
 
@@ -101,8 +112,16 @@ pub struct Library {
 impl Library {
     /// `offline` is for pictures and checks: no saved runs are read or written, and all tracks are there at once.
     pub fn new(offline: bool, selected: usize) -> Library {
+        Library::open(if offline { None } else { folder() }, offline, selected)
+    }
+
+    #[cfg(test)]
+    pub fn in_folder(folder: &std::path::Path, selected: usize) -> Library {
+        Library::open(Some(folder.into()), false, selected)
+    }
+
+    fn open(folder: Option<PathBuf>, offline: bool, selected: usize) -> Library {
         let (send, incoming) = channel();
-        let folder = if offline { None } else { folder() };
         let date = Date::from_days((now() / DAY) as i64);
         let from = folder.clone();
         let work = std::thread::spawn(move || {
@@ -116,22 +135,43 @@ impl Library {
                     (track, run)
                 };
                 let best = if offline {
-                    bot::attempt(&track, bot::Style { nerve: 38.0, cut: 0.6 }).and_then(|(r, _)| Trace::new(r, &track))
+                    bot::attempt(
+                        &track,
+                        bot::Style {
+                            nerve: 38.0,
+                            cut: 0.6,
+                        },
+                    )
+                    .and_then(|(r, _)| Trace::new(r, &track))
                 } else {
-                    from
-                        .as_ref()
+                    from.as_ref()
                         .and_then(|f| std::fs::read_to_string(f.join(file_name(&track))).ok())
                         .and_then(|text| Trace::new(Run::from_text(&text)?, &track))
                 };
                 let best = best.map(Arc::new);
                 let pilot = Arc::new(Trace::new(run, &track).expect("a fresh run replays"));
-                if send.send((i, Entry { track: Arc::new(track), pilot, best })).is_err() {
+                if send
+                    .send((
+                        i,
+                        Entry {
+                            track: Arc::new(track),
+                            pilot,
+                            best,
+                        },
+                    ))
+                    .is_err()
+                {
                     return;
                 }
             }
         });
-        let mut library =
-            Library { entries: vec![None; TRACKS], selected, date, folder, incoming: Mutex::new(incoming) };
+        let mut library = Library {
+            entries: vec![None; TRACKS],
+            selected,
+            date,
+            folder,
+            incoming: Mutex::new(incoming),
+        };
         if offline {
             work.join().expect("tracks build");
             library.receive();
@@ -154,13 +194,16 @@ impl Library {
 
     /// Keeps the run when it is the best so far.
     pub fn keep(&mut self, run: Run) {
-        let Some(entry) = &mut self.entries[self.selected] else { return };
+        let Some(entry) = &mut self.entries[self.selected] else {
+            return;
+        };
         if entry.best.as_ref().is_some_and(|b| b.run.time <= run.time) {
             return;
         }
         if let Some(folder) = &self.folder {
             let file = folder.join(file_name(&entry.track));
-            let saved = std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&file, run.to_text()));
+            let saved =
+                std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&file, run.to_text()));
             if let Err(e) = saved {
                 warn!("could not save the run to {}: {e}", file.display());
             }
@@ -175,7 +218,10 @@ pub fn until_next_day() -> (u64, u64) {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).expect("the clock is past 1970").as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is past 1970")
+        .as_secs()
 }
 
 fn file_name(track: &Track) -> String {
@@ -188,20 +234,35 @@ fn folder() -> Option<PathBuf> {
     if let Some(dir) = var_os("TENTHS_DATA") {
         return Some(dir.into());
     }
-    let base = var_os("XDG_DATA_HOME").or_else(|| var_os("APPDATA")).map(PathBuf::from).or_else(|| {
-        let home = PathBuf::from(var_os("HOME")?);
-        Some(home.join(if cfg!(target_os = "macos") { "Library/Application Support" } else { ".local/share" }))
-    })?;
+    let base = var_os("XDG_DATA_HOME")
+        .or_else(|| var_os("APPDATA"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = PathBuf::from(var_os("HOME")?);
+            Some(home.join(if cfg!(target_os = "macos") {
+                "Library/Application Support"
+            } else {
+                ".local/share"
+            }))
+        })?;
     Some(base.join("tenths"))
 }
 
 /// 28.412, or 1:02.345 from a minute up.
 pub fn clock(ms: u32) -> String {
     let (m, s, ms) = (ms / 60_000, ms / 1000 % 60, ms % 1000);
-    if m > 0 { format!("{m}:{s:02}.{ms:03}") } else { format!("{s}.{ms:03}") }
+    if m > 0 {
+        format!("{m}:{s:02}.{ms:03}")
+    } else {
+        format!("{s}.{ms:03}")
+    }
 }
 
 /// +0.123 or -0.123.
 pub fn delta(ms: i64) -> String {
-    format!("{}{}", if ms < 0 { "-" } else { "+" }, clock(ms.unsigned_abs() as u32))
+    format!(
+        "{}{}",
+        if ms < 0 { "-" } else { "+" },
+        clock(ms.unsigned_abs() as u32)
+    )
 }

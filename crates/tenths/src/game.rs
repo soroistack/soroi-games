@@ -81,7 +81,13 @@ impl Plugin for GamePlugin {
             .init_resource::<Seen>()
             .add_message::<Happened>()
             .add_message::<TrackChanged>()
-            .add_systems(PreUpdate, (load, take_wheel, keys, step).chain().in_set(Moved).after(InputSystems));
+            .add_systems(
+                PreUpdate,
+                (load, take_wheel, keys, step)
+                    .chain()
+                    .in_set(Moved)
+                    .after(InputSystems),
+            );
     }
 }
 
@@ -97,7 +103,9 @@ fn load(
         return;
     }
     library.set_changed();
-    let Some(entry) = library.current() else { return };
+    let Some(entry) = library.current() else {
+        return;
+    };
     let index = library.selected;
     if drive.as_ref().is_some_and(|d| d.index == index) {
         return;
@@ -109,7 +117,14 @@ fn load(
         before: race.car.clone(),
         race,
         left_over: 0.0,
-        ghost: drive.map_or(if shot.is_some() { GhostOf::Pilot } else { GhostOf::Best }, |d| d.ghost),
+        ghost: drive.map_or(
+            if shot.is_some() {
+                GhostOf::Pilot
+            } else {
+                GhostOf::Best
+            },
+            |d| d.ghost,
+        ),
         outcome: None,
         auto: false,
         rest: 0.0,
@@ -119,7 +134,11 @@ fn load(
 }
 
 /// Hands the car over when the screen changes.
-fn take_wheel(screen: Res<State<Screen>>, drive: Option<ResMut<Drive>>, shot: Option<Res<crate::shot::Shot>>) {
+fn take_wheel(
+    screen: Res<State<Screen>>,
+    drive: Option<ResMut<Drive>>,
+    shot: Option<Res<crate::shot::Shot>>,
+) {
     let Some(mut drive) = drive else { return };
     let auto = *screen.get() == Screen::Menu || shot.is_some();
     if drive.auto != auto {
@@ -131,7 +150,10 @@ fn take_wheel(screen: Res<State<Screen>>, drive: Option<ResMut<Drive>>, shot: Op
 impl Drive {
     /// The ghost's step for this frame and how far it is to the next one.
     pub fn ghost_step(&self) -> (usize, f32) {
-        ((self.race.ticks as usize).saturating_sub(1), (self.left_over / DT) as f32)
+        (
+            (self.race.ticks as usize).saturating_sub(1),
+            (self.left_over / DT) as f32,
+        )
     }
 
     pub fn restart(&mut self) {
@@ -182,7 +204,8 @@ fn keys(
 
 fn player_input(keys: &ButtonInput<KeyCode>, pads: &Query<&Gamepad>) -> Input {
     let held = |options: [KeyCode; 2]| keys.any_pressed(options);
-    let mut steer = held([KeyCode::ArrowRight, KeyCode::KeyD]) as i32 - held([KeyCode::ArrowLeft, KeyCode::KeyA]) as i32;
+    let mut steer = held([KeyCode::ArrowRight, KeyCode::KeyD]) as i32
+        - held([KeyCode::ArrowLeft, KeyCode::KeyA]) as i32;
     steer *= 127;
     let mut input = Input {
         steer: 0,
@@ -215,7 +238,9 @@ fn step(
 ) {
     let Some(mut drive) = drive else { return };
     let drive = &mut *drive;
-    let Some(entry) = library.entries[drive.index].clone() else { return };
+    let Some(entry) = library.entries[drive.index].clone() else {
+        return;
+    };
     let mut input = player_input(&keys, &pads);
     seen.hit = 0.0;
     // After a long hitch the race goes on from where it was, instead of jumping ahead.
@@ -224,9 +249,16 @@ fn step(
         drive.left_over -= DT;
         if drive.auto {
             // In pictures a slower run is at the wheel, so the auto driver's ghost is there to see.
-            let run = if shot.is_some() { entry.best.as_ref().unwrap_or(&entry.pilot) } else { &entry.pilot };
+            let run = if shot.is_some() {
+                entry.best.as_ref().unwrap_or(&entry.pilot)
+            } else {
+                &entry.pilot
+            };
             let run = &run.run.inputs;
-            input = run.get(drive.race.ticks as usize).copied().unwrap_or_default();
+            input = run
+                .get(drive.race.ticks as usize)
+                .copied()
+                .unwrap_or_default();
         }
         drive.before.clone_from(&drive.race.car);
         drive.race.step(input, &entry.track);
@@ -248,7 +280,11 @@ fn step(
                 });
                 if !drive.auto {
                     let inputs = drive.race.inputs.clone();
-                    library.keep(tenths_sim::run::Run { track: entry.track.id.clone(), time, inputs });
+                    library.keep(tenths_sim::run::Run {
+                        track: entry.track.id.clone(),
+                        time,
+                        inputs,
+                    });
                 }
             }
         }
@@ -262,9 +298,131 @@ fn step(
     let part = (drive.left_over / DT).clamp(0.0, 1.0);
     let car = &drive.race.car;
     seen.pos = drive.before.pos.lerp(car.pos, part).as_vec3();
-    seen.rot = drive.before.rot.as_quat().slerp(car.rot.as_quat(), part as f32);
+    seen.rot = drive
+        .before
+        .rot
+        .as_quat()
+        .slerp(car.rot.as_quat(), part as f32);
     seen.vel = car.vel.as_vec3();
     seen.speed = seen.vel.length();
     seen.gas = input.gas && drive.race.finished.is_none();
     seen.brake = input.brake || drive.race.finished.is_some();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use bevy::state::app::StatesPlugin;
+    use bevy::time::TimeUpdateStrategy;
+    use tenths_sim::bot::{Bot, Style};
+
+    use super::*;
+
+    fn game(folder: &Path) -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, StatesPlugin, GamePlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+                1.0 / 60.0,
+            )))
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(Library::in_folder(folder, 1))
+            .insert_state(Screen::Race);
+        while !app.world().contains_resource::<Drive>() {
+            app.update();
+        }
+        app.update();
+        app
+    }
+
+    fn press(app: &mut App, held: &[KeyCode]) {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        for key in [
+            KeyCode::KeyW,
+            KeyCode::KeyA,
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            KeyCode::KeyR,
+        ] {
+            if held.contains(&key) {
+                keys.press(key)
+            } else {
+                keys.release(key)
+            }
+        }
+        app.update();
+    }
+
+    /// Drives to the finish with the keys, frame by frame like a player.
+    fn lap(app: &mut App, nerve: f64) -> u32 {
+        let track = app
+            .world()
+            .resource::<Library>()
+            .current()
+            .unwrap()
+            .track
+            .clone();
+        let mut bot = Bot::new(&track, Style { nerve, cut: 0.0 });
+        for _ in 0..60 * 60 {
+            let race = &app.world().resource::<Drive>().race;
+            if let Some(time) = race.finished {
+                return time;
+            }
+            let want = bot.drive(race);
+            let mut held = Vec::new();
+            if want.gas || !race.started {
+                held.push(KeyCode::KeyW);
+            }
+            if want.brake {
+                held.push(KeyCode::KeyS);
+            }
+            if want.steer < -40 {
+                held.push(KeyCode::KeyA);
+            }
+            if want.steer > 40 {
+                held.push(KeyCode::KeyD);
+            }
+            press(app, &held);
+        }
+        panic!("did not finish");
+    }
+
+    #[test]
+    fn a_better_run_becomes_the_ghost_and_is_still_there_next_time() {
+        let folder = std::env::temp_dir().join(format!("tenths-test-{}", std::process::id()));
+        let mut app = game(&folder);
+        let best = |app: &App| {
+            let entry = app.world().resource::<Library>().current().unwrap().clone();
+            entry.best.map(|b| (b.run.time, b.poses.len()))
+        };
+        assert_eq!(best(&app), None);
+
+        let slow = lap(&mut app, 20.0);
+        assert_eq!(best(&app).unwrap().0, slow);
+
+        press(&mut app, &[KeyCode::KeyR]);
+        let drive = app.world().resource::<Drive>();
+        assert!(
+            !drive.race.started && drive.outcome.is_none(),
+            "one key puts you back on the line"
+        );
+
+        let fast = lap(&mut app, 35.0);
+        assert!(fast < slow);
+        let outcome = app.world().resource::<Drive>().outcome.unwrap();
+        assert_eq!(outcome.delta, Some(fast as i64 - slow as i64));
+        assert_eq!(best(&app).unwrap().0, fast);
+
+        // A slower run changes nothing.
+        press(&mut app, &[KeyCode::KeyR]);
+        lap(&mut app, 20.0);
+        let kept = best(&app);
+        assert_eq!(kept.unwrap().0, fast);
+
+        let next_time = game(&folder);
+        assert_eq!(best(&next_time), kept);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

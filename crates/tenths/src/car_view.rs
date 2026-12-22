@@ -12,7 +12,8 @@ pub struct CarViewPlugin;
 
 impl Plugin for CarViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn).add_systems(Update, (place_car, place_ghost));
+        app.add_systems(Startup, spawn)
+            .add_systems(Update, (place_car, place_ghost));
     }
 }
 
@@ -49,10 +50,24 @@ struct Looks {
     ghost: Handle<StandardMaterial>,
 }
 
-fn spawn(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    let paint = materials.add(StandardMaterial { perceptual_roughness: 0.38, reflectance: 0.5, ..default() });
-    let rubber = materials.add(StandardMaterial { perceptual_roughness: 0.8, ..default() });
-    let tail = materials.add(StandardMaterial { base_color: Color::srgb(0.8, 0.05, 0.05), ..default() });
+fn spawn(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let paint = materials.add(StandardMaterial {
+        perceptual_roughness: 0.38,
+        reflectance: 0.5,
+        ..default()
+    });
+    let rubber = materials.add(StandardMaterial {
+        perceptual_roughness: 0.8,
+        ..default()
+    });
+    let tail = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.8, 0.05, 0.05),
+        ..default()
+    });
     let flame = materials.add(StandardMaterial {
         base_color: Color::srgb(0.8, 1.0, 0.3),
         emissive: rgb(0.80, 0.98, 0.22) * 14.0,
@@ -75,46 +90,68 @@ fn spawn(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
     let body = meshes.add(body());
     let wheel = meshes.add(wheel());
     let mut lights = Shape::default();
-    lights.cuboid(Transform::from_xyz(0.0, 0.17, 2.06), Vec3::new(1.15, 0.09, 0.06), LinearRgba::WHITE);
+    lights.cuboid(
+        Transform::from_xyz(0.0, 0.17, 2.06),
+        Vec3::new(1.15, 0.09, 0.06),
+        LinearRgba::WHITE,
+    );
     let mut cone = Shape::default();
     for x in [-0.32, 0.32] {
-        let mouth: Vec<Vec3> = ring(Vec3::ZERO, 0.15, 7, 0.0).iter().map(|p| Vec3::new(p.x + x, p.z, 0.0)).collect();
+        let mouth: Vec<Vec3> = ring(Vec3::ZERO, 0.15, 7, 0.0)
+            .iter()
+            .map(|p| Vec3::new(p.x + x, p.z, 0.0))
+            .collect();
         cone.fan(&mouth, Vec3::new(x, 0.0, 1.0), |_| LinearRgba::WHITE);
     }
 
-    commands.spawn((CarRoot, Transform::default(), Visibility::default())).with_children(|p| {
-        p.spawn((Body::default(), Transform::default(), Visibility::default())).with_children(|p| {
-            p.spawn((Mesh3d(body), MeshMaterial3d(paint)));
-            p.spawn((TailLight, Mesh3d(meshes.add(lights.mesh())), MeshMaterial3d(tail.clone())));
-            p.spawn((
-                Flame,
-                Mesh3d(meshes.add(cone.mesh())),
-                MeshMaterial3d(flame),
-                Transform::from_xyz(0.0, 0.0, 2.0),
-                NotShadowCaster,
-            ));
+    commands
+        .spawn((CarRoot, Transform::default(), Visibility::default()))
+        .with_children(|p| {
+            p.spawn((Body::default(), Transform::default(), Visibility::default()))
+                .with_children(|p| {
+                    p.spawn((Mesh3d(body), MeshMaterial3d(paint)));
+                    p.spawn((
+                        TailLight,
+                        Mesh3d(meshes.add(lights.mesh())),
+                        MeshMaterial3d(tail.clone()),
+                    ));
+                    p.spawn((
+                        Flame,
+                        Mesh3d(meshes.add(cone.mesh())),
+                        MeshMaterial3d(flame),
+                        Transform::from_xyz(0.0, 0.0, 2.0),
+                        NotShadowCaster,
+                    ));
+                });
+            for index in 0..4 {
+                p.spawn((
+                    WheelView { index, turned: 0.0 },
+                    Mesh3d(wheel.clone()),
+                    MeshMaterial3d(rubber.clone()),
+                    Transform::default(),
+                ));
+            }
         });
-        for index in 0..4 {
+    commands
+        .spawn((GhostRoot, Transform::default(), Visibility::Hidden))
+        .with_children(|p| {
             p.spawn((
-                WheelView { index, turned: 0.0 },
-                Mesh3d(wheel.clone()),
-                MeshMaterial3d(rubber.clone()),
-                Transform::default(),
-            ));
-        }
-    });
-    commands.spawn((GhostRoot, Transform::default(), Visibility::Hidden)).with_children(|p| {
-        p.spawn((Mesh3d(ghost_body), MeshMaterial3d(ghost.clone()), NotShadowCaster));
-        for (i, mount) in WHEELS.iter().enumerate() {
-            p.spawn((
-                GhostWheel(i),
-                Mesh3d(ghost_wheel.clone()),
+                Mesh3d(ghost_body),
                 MeshMaterial3d(ghost.clone()),
-                Transform::from_translation(mount.as_vec3() + Vec3::Y * (WHEEL_R - RIDE) as f32),
                 NotShadowCaster,
             ));
-        }
-    });
+            for (i, mount) in WHEELS.iter().enumerate() {
+                p.spawn((
+                    GhostWheel(i),
+                    Mesh3d(ghost_wheel.clone()),
+                    MeshMaterial3d(ghost.clone()),
+                    Transform::from_translation(
+                        mount.as_vec3() + Vec3::Y * (WHEEL_R - RIDE) as f32,
+                    ),
+                    NotShadowCaster,
+                ));
+            }
+        });
     commands.insert_resource(Looks { tail, ghost });
 }
 
@@ -124,7 +161,15 @@ fn place_car(
     seen: Res<Seen>,
     looks: Res<Looks>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut root: Single<&mut Transform, (With<CarRoot>, Without<Body>, Without<WheelView>, Without<Flame>)>,
+    mut root: Single<
+        &mut Transform,
+        (
+            With<CarRoot>,
+            Without<Body>,
+            Without<WheelView>,
+            Without<Flame>,
+        ),
+    >,
     mut body: Single<(&mut Body, &mut Transform), (Without<WheelView>, Without<Flame>)>,
     mut wheels: Query<(&mut WheelView, &mut Transform), Without<Flame>>,
     mut flame: Single<(&mut Transform, &mut Visibility), With<Flame>>,
@@ -139,7 +184,11 @@ fn place_car(
     let push = seen.rot.inverse() * ((seen.vel - *last_vel) / dt).clamp_length_max(60.0);
     *last_vel = seen.vel;
     let grounded = car.grounded() >= 3;
-    let want = if grounded { Vec2::new(-push.x * 0.0021, -push.z * 0.0016) } else { Vec2::ZERO };
+    let want = if grounded {
+        Vec2::new(-push.x * 0.0021, -push.z * 0.0016)
+    } else {
+        Vec2::ZERO
+    };
     let (body, transform) = &mut *body;
     let ease = 1.0 - (-9.0 * dt).exp();
     let lean = body.lean + (want - body.lean) * ease;
@@ -167,7 +216,11 @@ fn place_car(
         tail.emissive = rgb(1.0, 0.08, 0.05) * if seen.brake { 14.0 } else { 1.2 };
     }
     let (transform, visible) = &mut *flame;
-    **visible = if car.boost > 0.0 { Visibility::Inherited } else { Visibility::Hidden };
+    **visible = if car.boost > 0.0 {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
     let flicker = 0.8 + 0.4 * fastrand::f32();
     transform.scale = Vec3::new(1.0, 1.0, (0.3 + car.boost as f32 * 1.6) * flicker);
 }
@@ -176,7 +229,11 @@ fn place_car(
 pub fn ghost_run<'a>(drive: &Drive, library: &'a Library) -> Option<(&'a Trace, bool)> {
     let entry = library.entries[drive.index].as_ref()?;
     match drive.ghost {
-        GhostOf::Best => entry.best.as_deref().map(|b| (b, true)).or(Some((&*entry.pilot, false))),
+        GhostOf::Best => entry
+            .best
+            .as_deref()
+            .map(|b| (b, true))
+            .or(Some((&*entry.pilot, false))),
         GhostOf::Pilot => Some((&*entry.pilot, false)),
         GhostOf::Nobody => None,
     }
@@ -195,7 +252,9 @@ fn place_ghost(
     let (transform, visible) = &mut *ghost;
     **visible = Visibility::Hidden;
     let Some(drive) = drive else { return };
-    let Some((run, _)) = ghost_run(&drive, &library) else { return };
+    let Some((run, _)) = ghost_run(&drive, &library) else {
+        return;
+    };
     if *screen.get() == Screen::Menu {
         return;
     }
@@ -230,8 +289,20 @@ struct Slice {
     top: (f32, f32),
 }
 
-const fn slice(z: f32, floor: (f32, f32), side: (f32, f32), shoulder: f32, top: (f32, f32)) -> Slice {
-    Slice { z, floor, side, shoulder, top }
+const fn slice(
+    z: f32,
+    floor: (f32, f32),
+    side: (f32, f32),
+    shoulder: f32,
+    top: (f32, f32),
+) -> Slice {
+    Slice {
+        z,
+        floor,
+        side,
+        shoulder,
+        top,
+    }
 }
 
 const HULL: [Slice; 9] = [
@@ -282,15 +353,30 @@ fn loft(shape: &mut Shape, slices: &[Slice], colors: [LinearRgba; 6]) {
     let (front, back) = (&ribs[0], &ribs[ribs.len() - 1]);
     for k in 0..6 {
         let c = if k < 2 { colors[1] } else { colors[2] };
-        shape.quad([front[k], mirror(front[k]), mirror(front[k + 1]), front[k + 1]], c);
-        shape.quad([mirror(back[k]), back[k], back[k + 1], mirror(back[k + 1])], colors[1]);
+        shape.quad(
+            [
+                front[k],
+                mirror(front[k]),
+                mirror(front[k + 1]),
+                front[k + 1],
+            ],
+            c,
+        );
+        shape.quad(
+            [mirror(back[k]), back[k], back[k + 1], mirror(back[k + 1])],
+            colors[1],
+        );
     }
 }
 
 fn body() -> Mesh {
     let mut shape = Shape::default();
-    let (red, deep, cream, dark) =
-        (rgb(0.92, 0.28, 0.20), rgb(0.76, 0.19, 0.15), rgb(0.95, 0.92, 0.85), rgb(0.11, 0.12, 0.15));
+    let (red, deep, cream, dark) = (
+        rgb(0.92, 0.28, 0.20),
+        rgb(0.76, 0.19, 0.15),
+        rgb(0.95, 0.92, 0.85),
+        rgb(0.11, 0.12, 0.15),
+    );
     let (glass, pane) = (rgb(0.09, 0.14, 0.20), rgb(0.16, 0.24, 0.32));
     loft(&mut shape, &HULL, [dark, dark, deep, red, red, cream]);
     loft(&mut shape, &CABIN, [glass, glass, glass, pane, red, cream]);
@@ -303,20 +389,45 @@ fn body() -> Mesh {
             let r = 0.45;
             let at = m + Vec3::new(m.x.signum() * 0.02, a.sin() * r, -a.cos() * r);
             let turn = Quat::from_rotation_x(a - std::f32::consts::FRAC_PI_2);
-            shape.cuboid(Transform::from_translation(at).with_rotation(turn), Vec3::new(0.36, 0.05, 0.22), color);
+            shape.cuboid(
+                Transform::from_translation(at).with_rotation(turn),
+                Vec3::new(0.36, 0.05, 0.22),
+                color,
+            );
         }
         let strut = Transform::from_xyz(m.x.signum() * 0.6, m.y, m.z);
         shape.cuboid(strut, Vec3::new(0.22, 0.08, 0.10), dark);
     }
-    shape.cuboid(Transform::from_xyz(0.0, 0.70, 1.92), Vec3::new(1.72, 0.05, 0.40), cream);
+    shape.cuboid(
+        Transform::from_xyz(0.0, 0.70, 1.92),
+        Vec3::new(1.72, 0.05, 0.40),
+        cream,
+    );
     for side in [-1.0, 1.0] {
-        shape.cuboid(Transform::from_xyz(side * 0.86, 0.66, 1.92), Vec3::new(0.05, 0.24, 0.48), red);
-        shape.cuboid(Transform::from_xyz(side * 0.42, 0.50, 1.90), Vec3::new(0.05, 0.38, 0.16), dark);
-        let lamp = Transform::from_xyz(side * 0.50, -0.06, -2.02).with_rotation(Quat::from_rotation_x(-0.5));
+        shape.cuboid(
+            Transform::from_xyz(side * 0.86, 0.66, 1.92),
+            Vec3::new(0.05, 0.24, 0.48),
+            red,
+        );
+        shape.cuboid(
+            Transform::from_xyz(side * 0.42, 0.50, 1.90),
+            Vec3::new(0.05, 0.38, 0.16),
+            dark,
+        );
+        let lamp = Transform::from_xyz(side * 0.50, -0.06, -2.02)
+            .with_rotation(Quat::from_rotation_x(-0.5));
         shape.cuboid(lamp, Vec3::new(0.24, 0.10, 0.12), rgb(1.0, 0.98, 0.9));
-        shape.cuboid(Transform::from_xyz(side * 0.32, 0.0, 2.05), Vec3::new(0.24, 0.20, 0.10), dark);
+        shape.cuboid(
+            Transform::from_xyz(side * 0.32, 0.0, 2.05),
+            Vec3::new(0.24, 0.20, 0.10),
+            dark,
+        );
     }
-    shape.cuboid(Transform::from_xyz(0.0, -0.32, -2.16), Vec3::new(1.5, 0.05, 0.34), dark);
+    shape.cuboid(
+        Transform::from_xyz(0.0, -0.32, -2.16),
+        Vec3::new(1.5, 0.05, 0.34),
+        dark,
+    );
     shape.mesh()
 }
 
@@ -325,9 +436,16 @@ fn wheel() -> Mesh {
     let (r, half) = (WHEEL_R as f32, 0.15);
     let count = 14;
     let round = |x: f32, r: f32| -> Vec<Vec3> {
-        ring(Vec3::ZERO, r, count, 0.0).into_iter().map(|p| Vec3::new(x, p.x, p.z)).collect()
+        ring(Vec3::ZERO, r, count, 0.0)
+            .into_iter()
+            .map(|p| Vec3::new(x, p.x, p.z))
+            .collect()
     };
-    let (tyre, side, hub) = (rgb(0.10, 0.10, 0.11), rgb(0.15, 0.15, 0.16), rgb(0.90, 0.87, 0.80));
+    let (tyre, side, hub) = (
+        rgb(0.10, 0.10, 0.11),
+        rgb(0.15, 0.15, 0.16),
+        rgb(0.90, 0.87, 0.80),
+    );
     let rings = [
         (round(-half, r * 0.60), side),
         (round(-half, r * 0.90), tyre),

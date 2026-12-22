@@ -42,8 +42,16 @@ impl Collider {
             lo = lo.min(DVec2::new(t.lo.x, t.lo.z));
             hi = hi.max(DVec2::new(t.hi.x, t.hi.z));
         }
-        let size = (((hi.x - lo.x) / CELL) as usize + 1, ((hi.y - lo.y) / CELL) as usize + 1);
-        let mut grid = Collider { tris, cells: vec![Vec::new(); size.0 * size.1], lo, size };
+        let size = (
+            ((hi.x - lo.x) / CELL) as usize + 1,
+            ((hi.y - lo.y) / CELL) as usize + 1,
+        );
+        let mut grid = Collider {
+            tris,
+            cells: vec![Vec::new(); size.0 * size.1],
+            lo,
+            size,
+        };
         for i in 0..grid.tris.len() {
             let (from, to) = (grid.tris[i].lo, grid.tris[i].hi);
             if let Some((x0, x1, z0, z1)) = grid.range(from, to) {
@@ -133,7 +141,10 @@ pub fn ball(tris: &[&Tri], at: DVec3, r: f64) -> Option<Hit> {
         let away = at - closest(t, at);
         let d = away.length();
         if d < r && best.as_ref().is_none_or(|b| r - d > b.dist) {
-            best = Some(Hit { dist: r - d, n: if d > 1e-9 { away / d } else { t.n } });
+            best = Some(Hit {
+                dist: r - d,
+                n: if d > 1e-9 { away / d } else { t.n },
+            });
         }
     }
     best
@@ -202,22 +213,73 @@ fn segment(tris: &mut Vec<Tri>, a: &Node, b: &Node) {
         let r = -1.0 + 2.0 * (i + 1) as f64 / strips as f64;
         quad(
             tris,
-            [at(a, l * a.half, 0.0), at(a, r * a.half, 0.0), at(b, r * b.half, 0.0), at(b, l * b.half, 0.0)],
+            [
+                at(a, l * a.half, 0.0),
+                at(a, r * a.half, 0.0),
+                at(b, r * b.half, 0.0),
+                at(b, l * b.half, 0.0),
+            ],
             Some([a.up, a.up, b.up, b.up]),
         );
     }
     let d = -THICKNESS;
-    quad(tris, [at(a, a.half, d), at(a, -a.half, d), at(b, -b.half, d), at(b, b.half, d)], None);
+    quad(
+        tris,
+        [
+            at(a, a.half, d),
+            at(a, -a.half, d),
+            at(b, -b.half, d),
+            at(b, b.half, d),
+        ],
+        None,
+    );
     for (wall, side) in b.walls.into_iter().zip([-1.0, 1.0]) {
-        let (h, inner_a, inner_b) = (if wall { WALL_HEIGHT } else { 0.0 }, side * a.half, side * b.half);
-        let (outer_a, outer_b) = (inner_a + side * WALL_THICKNESS, inner_b + side * WALL_THICKNESS);
-        let mut face = |p: [DVec3; 4]| quad(tris, if side < 0.0 { p } else { [p[3], p[2], p[1], p[0]] }, None);
+        let (h, inner_a, inner_b) = (
+            if wall { WALL_HEIGHT } else { 0.0 },
+            side * a.half,
+            side * b.half,
+        );
+        let (outer_a, outer_b) = (
+            inner_a + side * WALL_THICKNESS,
+            inner_b + side * WALL_THICKNESS,
+        );
+        let mut face = |p: [DVec3; 4]| {
+            quad(
+                tris,
+                if side < 0.0 {
+                    p
+                } else {
+                    [p[3], p[2], p[1], p[0]]
+                },
+                None,
+            )
+        };
         if wall {
-            face([at(a, inner_a, 0.0), at(b, inner_b, 0.0), at(b, inner_b, h), at(a, inner_a, h)]);
-            face([at(a, inner_a, h), at(b, inner_b, h), at(b, outer_b, h), at(a, outer_a, h)]);
-            face([at(a, outer_a, h), at(b, outer_b, h), at(b, outer_b, d), at(a, outer_a, d)]);
+            face([
+                at(a, inner_a, 0.0),
+                at(b, inner_b, 0.0),
+                at(b, inner_b, h),
+                at(a, inner_a, h),
+            ]);
+            face([
+                at(a, inner_a, h),
+                at(b, inner_b, h),
+                at(b, outer_b, h),
+                at(a, outer_a, h),
+            ]);
+            face([
+                at(a, outer_a, h),
+                at(b, outer_b, h),
+                at(b, outer_b, d),
+                at(a, outer_a, d),
+            ]);
         } else {
-            face([at(a, inner_a, 0.0), at(b, inner_b, 0.0), at(b, inner_b, d), at(a, inner_a, d)]);
+            face([
+                at(a, inner_a, 0.0),
+                at(b, inner_b, 0.0),
+                at(b, inner_b, d),
+                at(a, inner_a, d),
+            ]);
         }
     }
 }

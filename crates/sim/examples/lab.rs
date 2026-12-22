@@ -5,7 +5,13 @@ use tenths_sim::track::{Block, Plan, Track};
 use tenths_sim::{Input, Race, bot, daily, tracks};
 
 fn flat(blocks: &[Block]) -> Track {
-    Track::build(Plan { id: "lab", name: "Lab", seed: 0, rails: false, blocks })
+    Track::build(Plan {
+        id: "lab",
+        name: "Lab",
+        seed: 0,
+        rails: false,
+        blocks,
+    })
 }
 
 /// The track from above as target/maps/<id>.svg, with block numbers.
@@ -17,17 +23,28 @@ fn write_map(track: &Track) {
         hi = hi.max(n.pos);
     }
     for pair in track.nodes.windows(2).filter(|p| p[1].road) {
-        let ([a, b], shade) = ([pair[0].pos, pair[1].pos], 200.0 - (pair[1].pos.y - 6.0) * 5.0);
+        let ([a, b], shade) = (
+            [pair[0].pos, pair[1].pos],
+            200.0 - (pair[1].pos.y - 6.0) * 5.0,
+        );
         out += &format!(
             "<line x1='{:.0}' y1='{:.0}' x2='{:.1}' y2='{:.1}' stroke='rgb({shade:.0},{shade:.0},255)' stroke-width='16'/>",
             a.x, a.z, b.x, b.z
         );
         if pair[0].block != pair[1].block {
-            out += &format!("<text x='{:.0}' y='{:.0}' font-size='14'>{}</text>", b.x + 9.0, b.z, pair[1].block);
+            out += &format!(
+                "<text x='{:.0}' y='{:.0}' font-size='14'>{}</text>",
+                b.x + 9.0,
+                b.z,
+                pair[1].block
+            );
         }
     }
     for g in &track.gates {
-        out += &format!("<circle cx='{:.0}' cy='{:.0}' r='5' fill='red'/>", g.pos.x, g.pos.z);
+        out += &format!(
+            "<circle cx='{:.0}' cy='{:.0}' r='5' fill='red'/>",
+            g.pos.x, g.pos.z
+        );
     }
     let (lo, size) = (lo - 20.0, hi - lo + 40.0);
     let svg = format!(
@@ -46,24 +63,50 @@ fn main() {
             let (track, run) = daily::build(date);
             let mut kinds: Vec<_> = track.nodes.iter().map(|n| n.block).collect();
             kinds.dedup();
-            println!("{} {} m, {} blocks, {} ms, {:?}", date.id(), track.nodes.len(), kinds.len(), run.time, clock.elapsed());
+            println!(
+                "{} {} m, {} blocks, {} ms, {:?}",
+                date.id(),
+                track.nodes.len(),
+                kinds.len(),
+                run.time,
+                clock.elapsed()
+            );
         }
         return;
     }
     let track = flat(&[Block::Straight(1500.0)]);
     let mut race = Race::new(&track);
-    println!("rest {:.3} squeeze {:.3}", race.car.pos.y - 12.0, race.car.wheels[0].squeeze);
-    let gas = Input { gas: true, ..Input::default() };
+    println!(
+        "rest {:.3} squeeze {:.3}",
+        race.car.pos.y - 12.0,
+        race.car.wheels[0].squeeze
+    );
+    let gas = Input {
+        gas: true,
+        ..Input::default()
+    };
     for i in 1..=10 * HZ {
         race.step(gas, &track);
         if i % HZ == 0 {
-            println!("{}s {:.1} m/s ({:.0} km/h)", i / HZ, race.car.vel.length(), race.car.vel.length() * 3.6);
+            println!(
+                "{}s {:.1} m/s ({:.0} km/h)",
+                i / HZ,
+                race.car.vel.length(),
+                race.car.vel.length() * 3.6
+            );
         }
     }
 
-    println!("full lock circles on a wide plate: entry speed, way through 90 degrees, time, exit speed, radius");
+    println!(
+        "full lock circles on a wide plate: entry speed, way through 90 degrees, time, exit speed, radius"
+    );
     for entry in [25.0, 35.0, 45.0, 60.0] {
-        for (name, brake_ticks, gas) in [("grip", 0, true), ("lift", 0, false), ("tap slide", 24, true), ("long slide", 80, true)] {
+        for (name, brake_ticks, gas) in [
+            ("grip", 0, true),
+            ("lift", 0, false),
+            ("tap slide", 24, true),
+            ("long slide", 80, true),
+        ] {
             let mut car = Race::new(&track).car;
             car.pos.z = -300.0;
             car.vel = car.fwd() * entry;
@@ -73,7 +116,12 @@ fn main() {
             // The plate is 16 m wide, so the lab lets the car drive on its own ground: it is moved back every step.
             let mut path = glam::DVec3::ZERO;
             while ticks < 5 * HZ {
-                let input = Input { steer: 127, gas, brake: (24..24 + brake_ticks).contains(&ticks), respawn: false };
+                let input = Input {
+                    steer: 127,
+                    gas,
+                    brake: (24..24 + brake_ticks).contains(&ticks),
+                    respawn: false,
+                };
                 car.step(input, &track);
                 path += car.vel * DT;
                 car.pos.x = start.x;
@@ -95,32 +143,115 @@ fn main() {
         }
     }
 
+    println!("into the wall: angle, speed before and one second later, turned by");
+    let walled = Track::build(Plan {
+        id: "lab",
+        name: "Lab",
+        seed: 0,
+        rails: true,
+        blocks: &[Block::Straight(1500.0)],
+    });
+    for angle in [5.0f64, 15.0, 30.0, 60.0, 90.0] {
+        let mut car = Race::new(&walled).car;
+        car.rot = tenths_sim::math::turn(glam::DVec3::Y, -angle.to_radians());
+        car.vel = car.fwd() * 45.0;
+        for _ in 0..HZ + HZ / 4 {
+            car.step(gas, &walled);
+        }
+        let turned = car.fwd().angle_between(glam::DVec3::NEG_Z).to_degrees();
+        println!(
+            "{angle:>4} deg: {:.1} m/s, nose {turned:.0} deg off the road, x {:.1}, up {:.2}",
+            car.vel.length(),
+            car.pos.x,
+            car.up().y
+        );
+    }
+
+    println!("only full keys, 12 taps a second: best time and share of the auto driver's best");
+    for i in 0..tracks::COUNT {
+        let track = tracks::build(i);
+        let pilot = bot::best(&track).unwrap().time;
+        let mut best = u32::MAX;
+        for nerve in [44.0, 40.0, 35.0, 28.0] {
+            for cut in [0.9, 0.6, 0.3, 0.0] {
+                let mut bot = bot::Bot::new(&track, bot::Style { nerve, cut });
+                let mut race = Race::new(&track);
+                let mut steer = 0;
+                while race.finished.is_none()
+                    && race.ticks < 90 * HZ
+                    && !race.events.contains(&tenths_sim::Event::Respawn)
+                {
+                    let i = bot.drive(&race);
+                    if race.ticks % 20 == 0 {
+                        steer = (i.steer as i32 / 40).signum() as i8 * 127;
+                    }
+                    race.step(
+                        Input {
+                            steer,
+                            gas: i.gas || !race.started,
+                            ..i
+                        },
+                        &track,
+                    );
+                }
+                best = best.min(race.finished.unwrap_or(u32::MAX));
+            }
+        }
+        println!(
+            "  {}: {best} against {pilot}, {:.3}",
+            track.name,
+            best as f64 / pilot as f64
+        );
+    }
+
     for i in 0..tracks::COUNT {
         let clock = std::time::Instant::now();
         let track = tracks::build(i);
         let built = clock.elapsed();
-        println!("{}: {} m, clash {:?}", track.name, track.nodes.len(), track.clash().map(|(a, b)| (a, track.nodes[a].block, b, track.nodes[b].block)));
+        println!(
+            "{}: {} m, clash {:?}",
+            track.name,
+            track.nodes.len(),
+            track
+                .clash()
+                .map(|(a, b)| (a, track.nodes[a].block, b, track.nodes[b].block))
+        );
         write_map(&track);
         for n in track.nodes.iter().filter(|n| n.fly.is_some()) {
-            println!("  jump in block {} wants {:.0} m/s", n.block, n.fly.unwrap());
+            println!(
+                "  jump in block {} wants {:.0} m/s",
+                n.block,
+                n.fly.unwrap()
+            );
         }
         for nerve in [44.0, 40.0, 35.0, 28.0] {
             for cut in [0.9, 0.0] {
                 let style = bot::Style { nerve, cut };
                 match bot::attempt(&track, style) {
-                    Some((run, race)) => println!("  {style:?}: {} splits {:?}", run.time, race.splits),
+                    Some((run, race)) => {
+                        println!("  {style:?}: {} splits {:?}", run.time, race.splits)
+                    }
                     None => {
                         // Where did it go wrong?
                         let mut driver = bot::Bot::new(&track, style);
                         let mut race = Race::new(&track);
                         let mut trace = Vec::new();
-                        while race.ticks < 180 * HZ && !race.events.contains(&tenths_sim::Event::Respawn) {
+                        while race.ticks < 180 * HZ
+                            && !race.events.contains(&tenths_sim::Event::Respawn)
+                        {
                             let input = driver.drive(&race);
-                            race.step(Input { gas: input.gas || !race.started, ..input }, &track);
+                            race.step(
+                                Input {
+                                    gas: input.gas || !race.started,
+                                    ..input
+                                },
+                                &track,
+                            );
                             if race.ticks % 60 == 0 {
                                 let near = (0..track.nodes.len())
                                     .min_by(|&a, &b| {
-                                        let d = |i: usize| track.nodes[i].pos.distance(race.car.pos);
+                                        let d =
+                                            |i: usize| track.nodes[i].pos.distance(race.car.pos);
                                         d(a).total_cmp(&d(b))
                                     })
                                     .unwrap();

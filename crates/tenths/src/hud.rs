@@ -38,16 +38,34 @@ type Words = (Text, TextFont, TextColor, TextLayout, TextShadow);
 fn write(font: &Handle<Font>, text: String, size: f32, color: Color) -> Words {
     (
         Text(text),
-        TextFont { font: font.clone().into(), font_size: FontSize::Px(size), ..default() },
+        TextFont {
+            font: font.clone().into(),
+            font_size: FontSize::Px(size),
+            ..default()
+        },
         TextColor(color),
         TextLayout::no_wrap(),
-        TextShadow { offset: Vec2::new(0.0, 1.5), color: Color::srgba(0.0, 0.05, 0.1, 0.45) },
+        TextShadow {
+            offset: Vec2::new(0.0, 1.5),
+            color: Color::srgba(0.0, 0.05, 0.1, 0.45),
+        },
     )
+}
+
+/// The dark blue that sits behind text.
+pub fn night(alpha: f32) -> Color {
+    Color::srgba(0.03, 0.08, 0.12, alpha)
 }
 
 pub fn dot(color: Color, size: f32) -> impl Bundle {
     (
-        Node { width: px(size), height: px(size), border: px(2).all(), border_radius: BorderRadius::MAX, ..default() },
+        Node {
+            width: px(size),
+            height: px(size),
+            border: px(2).all(),
+            border_radius: BorderRadius::MAX,
+            ..default()
+        },
         BackgroundColor(color),
         BorderColor::all(Color::srgba(0.0, 0.05, 0.1, 0.35)),
     )
@@ -60,7 +78,13 @@ impl Plugin for HudPlugin {
         app.init_resource::<Fonts>()
             .add_systems(OnEnter(Screen::Race), spawn)
             .add_systems(OnExit(Screen::Race), despawn)
-            .add_systems(Update, (scale, (tick, splits, ghost_line, result).run_if(in_state(Screen::Race))))
+            .add_systems(
+                Update,
+                (
+                    scale,
+                    (tick, splits, ghost_line, result).run_if(in_state(Screen::Race)),
+                ),
+            )
             .add_systems(PreUpdate, renew.after(Moved).run_if(in_state(Screen::Race)));
     }
 }
@@ -117,7 +141,11 @@ fn despawn(mut commands: Commands, hud: Query<Entity, With<Hud>>) {
 }
 
 /// "Next track" keeps the screen but not the track name.
-fn renew(mut changed: MessageReader<TrackChanged>, mut commands: Commands, hud: Query<Entity, With<Hud>>) {
+fn renew(
+    mut changed: MessageReader<TrackChanged>,
+    mut commands: Commands,
+    hud: Query<Entity, With<Hud>>,
+) {
     if changed.read().last().is_some() && !hud.is_empty() {
         for e in &hud {
             commands.entity(e).despawn();
@@ -127,7 +155,9 @@ fn renew(mut changed: MessageReader<TrackChanged>, mut commands: Commands, hud: 
 }
 
 fn spawn(mut commands: Commands, fonts: Res<Fonts>, library: Res<Library>) {
-    let Some(entry) = library.current() else { return };
+    let Some(entry) = library.current() else {
+        return;
+    };
     let corner = |left: Val, right: Val, top: Val, bottom: Val, align: AlignItems| Node {
         position_type: PositionType::Absolute,
         left,
@@ -139,34 +169,89 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, library: Res<Library>) {
         row_gap: px(4),
         ..default()
     };
-    commands.spawn((Hud, corner(px(32), auto(), px(26), auto(), AlignItems::Start))).with_children(|p| {
-        p.spawn(fonts.strong(&entry.track.name, 26.0, INK));
-        p.spawn((GhostText, fonts.label("", 17.0, DIM)));
-    });
-    commands.spawn((Hud, corner(auto(), px(36), auto(), px(28), AlignItems::End))).with_children(|p| {
-        p.spawn(Node { align_items: AlignItems::Baseline, column_gap: px(8), ..default() }).with_children(|p| {
-            p.spawn((SpeedText, fonts.number("0", 52.0, INK)));
-            p.spawn(fonts.label("km/h", 18.0, DIM));
+    commands
+        .spawn((
+            Hud,
+            corner(px(32), auto(), px(26), auto(), AlignItems::Start),
+        ))
+        .with_children(|p| {
+            p.spawn(fonts.strong(&entry.track.name, 26.0, INK));
+            p.spawn((GhostText, fonts.label("", 17.0, DIM)));
         });
-    });
-    commands.spawn((Hud, corner(px(0), px(0), auto(), px(26), AlignItems::Center))).with_children(|p| {
-        p.spawn((ClockText, fonts.number("0.000", 58.0, INK)));
-    });
-    commands.spawn((Hud, corner(px(0), px(0), percent(17), auto(), AlignItems::Center))).with_children(|p| {
-        p.spawn((SplitText { left: 0.0 }, fonts.number("", 34.0, INK)));
-    });
-    commands.spawn((Hud, StartHint, corner(px(0), px(0), percent(26), auto(), AlignItems::Center))).with_children(|p| {
-        p.spawn(fonts.strong("Hold W or Up to go", 34.0, INK));
-        p.spawn(fonts.label("The clock starts when you do", 19.0, DIM));
-        p.spawn(Node { height: px(10), ..default() });
-        p.spawn(keys(&fonts, &[("A D", "steer"), ("S", "brake, tap it in a corner to slide")]));
-        p.spawn(keys(&fonts, &[("R", "restart"), ("Enter", "last checkpoint"), ("G", "ghost"), ("M", "sound"), ("Esc", "tracks")]));
-    });
+    commands
+        .spawn((Hud, corner(auto(), px(36), auto(), px(28), AlignItems::End)))
+        .with_children(|p| {
+            p.spawn(Node {
+                align_items: AlignItems::Baseline,
+                column_gap: px(8),
+                ..default()
+            })
+            .with_children(|p| {
+                p.spawn((SpeedText, fonts.number("0", 52.0, INK)));
+                p.spawn(fonts.label("km/h", 18.0, DIM));
+            });
+        });
+    commands
+        .spawn((
+            Hud,
+            corner(px(0), px(0), auto(), px(26), AlignItems::Center),
+        ))
+        .with_children(|p| {
+            p.spawn((ClockText, fonts.number("0.000", 58.0, INK)));
+        });
+    commands
+        .spawn((
+            Hud,
+            corner(px(0), px(0), percent(17), auto(), AlignItems::Center),
+        ))
+        .with_children(|p| {
+            p.spawn((SplitText { left: 0.0 }, fonts.number("", 34.0, INK)));
+        });
+    commands
+        .spawn((
+            Hud,
+            StartHint,
+            corner(px(0), px(0), percent(10), auto(), AlignItems::Center),
+        ))
+        .with_children(|p| {
+            p.spawn(fonts.strong("Hold W or Up to go", 34.0, INK));
+            p.spawn(fonts.label("The clock starts when you do", 19.0, DIM));
+            p.spawn(Node {
+                height: px(10),
+                ..default()
+            });
+            p.spawn(keys(
+                &fonts,
+                &[
+                    ("A D", "steer"),
+                    ("S", "brake, tap it in a corner to slide"),
+                ],
+            ));
+            p.spawn(keys(
+                &fonts,
+                &[
+                    ("R", "restart"),
+                    ("Enter", "last checkpoint"),
+                    ("G", "ghost"),
+                    ("M", "sound"),
+                    ("Esc", "tracks"),
+                ],
+            ));
+        });
     commands.spawn((
         Hud,
         ResultPanel,
         Visibility::Hidden,
-        corner(px(0), px(0), percent(15), auto(), AlignItems::Center),
+        Node {
+            padding: UiRect::vertical(px(56)),
+            ..corner(px(0), px(0), percent(6), auto(), AlignItems::Center)
+        },
+        BackgroundGradient::from(LinearGradient::to_bottom(vec![
+            ColorStop::percent(night(0.0), 0),
+            ColorStop::percent(night(0.62), 30),
+            ColorStop::percent(night(0.62), 70),
+            ColorStop::percent(night(0.0), 100),
+        ])),
     ));
 }
 
@@ -174,10 +259,18 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, library: Res<Library>) {
 pub fn keys(fonts: &Fonts, list: &'static [(&'static str, &'static str)]) -> impl Bundle + use<> {
     let fonts = fonts.clone();
     (
-        Node { column_gap: px(22), ..default() },
+        Node {
+            column_gap: px(22),
+            ..default()
+        },
         Children::spawn(SpawnWith(move |p: &mut ChildSpawner| {
             for (key, does) in list {
-                p.spawn(Node { column_gap: px(7), align_items: AlignItems::Baseline, ..default() }).with_children(|p| {
+                p.spawn(Node {
+                    column_gap: px(7),
+                    align_items: AlignItems::Baseline,
+                    ..default()
+                })
+                .with_children(|p| {
                     p.spawn(fonts.number(*key, 17.0, INK));
                     p.spawn(fonts.label(*does, 17.0, DIM));
                 });
@@ -189,14 +282,27 @@ pub fn keys(fonts: &Fonts, list: &'static [(&'static str, &'static str)]) -> imp
 fn tick(
     drive: Option<Res<Drive>>,
     seen: Res<crate::game::Seen>,
-    mut texts: ParamSet<(Single<&mut Text, With<ClockText>>, Single<&mut Text, With<SpeedText>>)>,
+    mut texts: ParamSet<(
+        Single<&mut Text, With<ClockText>>,
+        Single<&mut Text, With<SpeedText>>,
+    )>,
     mut hint: Single<&mut Visibility, With<StartHint>>,
 ) {
     let Some(drive) = drive else { return };
-    let time = if drive.race.started { clock(drive.race.time()) } else { "0.000".into() };
+    let time = match drive.race.finished {
+        // The result shows it big.
+        Some(_) => String::new(),
+        None => clock(drive.race.time()),
+    };
     texts.p0().set_if_neq(Text(time));
-    texts.p1().set_if_neq(Text(format!("{:.0}", seen.speed * 3.6)));
-    hint.set_if_neq(if drive.race.started { Visibility::Hidden } else { Visibility::Inherited });
+    texts
+        .p1()
+        .set_if_neq(Text(format!("{:.0}", seen.speed * 3.6)));
+    hint.set_if_neq(if drive.race.started {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    });
 }
 
 fn splits(
@@ -218,7 +324,10 @@ fn splits(
             Event::Checkpoint(i, at) => match ghost_run(&drive, &library) {
                 Some((ghost, _)) => {
                     let gap = at as i64 - ghost.splits[i] as i64;
-                    show(format!("{}   {}", clock(at), delta(gap)), if gap <= 0 { FASTER } else { SLOWER });
+                    show(
+                        format!("{}   {}", clock(at), delta(gap)),
+                        if gap <= 0 { FASTER } else { SLOWER },
+                    );
                 }
                 None => show(clock(at), INK),
             },
@@ -227,12 +336,18 @@ fn splits(
         }
     }
     split.left -= time.delta_secs();
-    if (split.left < 0.0 || !drive.race.started || drive.race.finished.is_some()) && !text.0.is_empty() {
+    if (split.left < 0.0 || !drive.race.started || drive.race.finished.is_some())
+        && !text.0.is_empty()
+    {
         text.0.clear();
     }
 }
 
-fn ghost_line(drive: Option<Res<Drive>>, library: Res<Library>, mut text: Single<&mut Text, With<GhostText>>) {
+fn ghost_line(
+    drive: Option<Res<Drive>>,
+    library: Res<Library>,
+    mut text: Single<&mut Text, With<GhostText>>,
+) {
     let Some(drive) = drive else { return };
     let words = match ghost_run(&drive, &library) {
         Some((ghost, true)) => format!("Ghost: your best, {}", clock(ghost.run.time)),
@@ -251,13 +366,20 @@ fn result(
 ) {
     let Some(drive) = drive else { return };
     let (panel, mut visible) = panel.into_inner();
-    let want = if drive.outcome.is_some() { Visibility::Inherited } else { Visibility::Hidden };
+    let want = if drive.outcome.is_some() {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
     if *visible == want {
         return;
     }
     *visible = want;
     commands.entity(panel).despawn_children();
-    let (Some(outcome), Some(entry)) = (drive.outcome, library.entries[drive.index].as_ref()) else { return };
+    let (Some(outcome), Some(entry)) = (drive.outcome, library.entries[drive.index].as_ref())
+    else {
+        return;
+    };
     commands.entity(panel).with_children(|p| {
         p.spawn(fonts.number(clock(outcome.time), 104.0, INK));
         let (words, ink) = match outcome.delta {
@@ -266,10 +388,19 @@ fn result(
             Some(gap) => (format!("{} to your best", delta(gap)), SLOWER),
         };
         p.spawn(fonts.strong(words, 28.0, ink));
-        p.spawn(Node { height: px(14), ..default() });
+        p.spawn(Node {
+            height: px(14),
+            ..default()
+        });
         p.spawn(medals(&fonts, entry, outcome.medal));
-        p.spawn(Node { height: px(14), ..default() });
-        p.spawn(keys(&fonts, &[("R", "again"), ("N", "next track"), ("Esc", "tracks")]));
+        p.spawn(Node {
+            height: px(14),
+            ..default()
+        });
+        p.spawn(keys(
+            &fonts,
+            &[("R", "again"), ("N", "next track"), ("Esc", "tracks")],
+        ));
     });
 }
 
@@ -278,12 +409,27 @@ pub fn medals(fonts: &Fonts, entry: &Entry, have: Option<Medal>) -> impl Bundle 
     let fonts = fonts.clone();
     let times = Medal::ALL.map(|m| (m, entry.medal_time(m)));
     (
-        Node { column_gap: px(26), ..default() },
+        Node {
+            column_gap: px(26),
+            ..default()
+        },
         Children::spawn(SpawnWith(move |p: &mut ChildSpawner| {
             for (medal, time) in times {
                 let lit = have.is_some_and(|h| h as u8 >= medal as u8);
-                p.spawn(Node { column_gap: px(8), align_items: AlignItems::Center, ..default() }).with_children(|p| {
-                    p.spawn(dot(if lit { medal.color() } else { medal.color().with_alpha(0.22) }, 18.0));
+                p.spawn(Node {
+                    column_gap: px(8),
+                    align_items: AlignItems::Center,
+                    ..default()
+                })
+                .with_children(|p| {
+                    p.spawn(dot(
+                        if lit {
+                            medal.color()
+                        } else {
+                            medal.color().with_alpha(0.22)
+                        },
+                        18.0,
+                    ));
                     p.spawn(fonts.label(format!("{medal:?}"), 18.0, if lit { INK } else { DIM }));
                     p.spawn(fonts.number(clock(time), 18.0, if lit { INK } else { DIM }));
                 });

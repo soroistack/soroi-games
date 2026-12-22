@@ -130,7 +130,11 @@ impl Car {
     pub fn slip(&self) -> f64 {
         let right = self.rot * DVec3::X;
         let ahead = self.vel.dot(self.fwd());
-        if ahead < 4.0 { 0.0 } else { atan2(-self.vel.dot(right), ahead) }
+        if ahead < 4.0 {
+            0.0
+        } else {
+            atan2(-self.vel.dot(right), ahead)
+        }
     }
 
     fn at(&self, local: DVec3) -> (DVec3, DVec3) {
@@ -162,7 +166,10 @@ impl Car {
             let (arm, speed) = self.at(mount);
             let hit = ray(&near, self.pos + arm + up * RAY_UP, -up, RAY_LEN);
             let Some(hit) = hit else {
-                self.wheels[i] = Wheel { squeeze: RIDE - (RAY_LEN - RAY_UP), touching: false };
+                self.wheels[i] = Wheel {
+                    squeeze: RIDE - (RAY_LEN - RAY_UP),
+                    touching: false,
+                };
                 continue;
             };
             let squeeze = RAY_LEN - hit.dist;
@@ -172,7 +179,10 @@ impl Car {
             twist += self.twist(arm, hit.n * force);
             ground += hit.n;
             load += force;
-            self.wheels[i] = Wheel { squeeze, touching: true };
+            self.wheels[i] = Wheel {
+                squeeze,
+                touching: true,
+            };
         }
 
         if track.pads.iter().any(|p| p.on_pad(self.pos)) {
@@ -207,7 +217,11 @@ impl Car {
         let right = fwd.cross(n);
         let ahead = self.vel.dot(fwd);
         let aside = self.vel.dot(right);
-        let slip = if ahead > 4.0 { atan2(-aside, ahead) } else { 0.0 };
+        let slip = if ahead > 4.0 {
+            atan2(-aside, ahead)
+        } else {
+            0.0
+        };
 
         if self.sliding {
             self.sliding = ahead > SLIDE_MIN_SPEED * 0.7 && (input.brake || slip.abs() > 0.09);
@@ -238,7 +252,11 @@ impl Car {
         along -= (ahead / DT).clamp(-1.0, 1.0) * if still { 4.0 } else { 0.5 };
 
         // Across the car.
-        let (stiff, grip) = if self.sliding { (9.0, SLIDE_GRIP) } else { (15.0, GRIP) };
+        let (stiff, grip) = if self.sliding {
+            (9.0, SLIDE_GRIP)
+        } else {
+            (15.0, GRIP)
+        };
         let across = (-aside * stiff).clamp(-grip, grip);
         if !self.sliding {
             along -= across.abs() * SCRUB * ahead.signum() * (ahead.abs() / 10.0).min(1.0);
@@ -247,7 +265,11 @@ impl Car {
         // Yaw, counter-clockwise. The spin follows the wanted rate instead of tyre forces.
         let yaw = self.spin.dot(n);
         let want = if self.sliding {
-            let limit = if input.brake { SLIDE_ANGLE_BRAKE } else { SLIDE_ANGLE };
+            let limit = if input.brake {
+                SLIDE_ANGLE_BRAKE
+            } else {
+                SLIDE_ANGLE
+            };
             -across / ahead.max(10.0) - 5.5 * (self.steer * limit - slip)
         } else {
             -self.steer * ahead / (TIGHTEST + ahead * ahead / STEER_GRIP)
@@ -270,7 +292,11 @@ impl Car {
         if speed > 5.0 {
             let dir = self.vel / speed;
             let level = DVec3::Y - dir * dir.y;
-            let aim = if level.length_squared() > 0.05 { level.normalize() } else { up };
+            let aim = if level.length_squared() > 0.05 {
+                level.normalize()
+            } else {
+                up
+            };
             self.spin += up.cross(aim) * 22.0 * DT;
         }
         let yaw = self.spin.dot(up);
@@ -285,7 +311,9 @@ impl Car {
     fn collide(&mut self, near: &[&Tri]) {
         for (local, r) in BODY {
             let (arm, speed) = self.at(local);
-            let Some(hit) = ball(near, self.pos + arm, r) else { continue };
+            let Some(hit) = ball(near, self.pos + arm, r) else {
+                continue;
+            };
             self.pos += hit.n * hit.dist;
             let into = speed.dot(hit.n);
             if into >= 0.0 {
@@ -296,7 +324,11 @@ impl Car {
             let bounce = hit.n * (-into * 1.12 / give);
             let slide = speed - hit.n * into;
             let len = slide.length();
-            let rub = if len > 0.1 { slide / len * (-into * 0.12 / give).min(len) } else { DVec3::ZERO };
+            let rub = if len > 0.1 {
+                slide / len * (-into * 0.25 / give).min(len)
+            } else {
+                DVec3::ZERO
+            };
             let hit_push = bounce - rub;
             self.vel += hit_push;
             // A wall straightens the car a bit, but never throws it around.
