@@ -133,12 +133,12 @@ fn main() {
                 }
             }
             println!(
-                "{entry:>4} {name:<10} {:.2} s, exit {:.1}, {:.0} m across, slip {:.0} deg, sliding {}",
+                "{entry:>4} {name:<10} {:.2} s, exit {:.1}, {:.0} m across, slip {:.0} deg, drift {:.2}",
                 ticks as f64 * DT,
                 car.vel.length(),
                 path.x.max(-path.z),
                 worst.to_degrees(),
-                car.sliding
+                car.drift
             );
         }
     }
@@ -264,7 +264,7 @@ fn main() {
                                     off.dot(n.up),
                                     race.car.vel.length(),
                                     race.car.grounded(),
-                                    race.car.sliding,
+                                    race.car.drift,
                                     race.car.hit,
                                 ));
                             }

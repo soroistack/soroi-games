@@ -46,6 +46,7 @@ pub struct Drive {
     rest: f32,
     /// Counts restarts, so the camera and the smoke know when to jump.
     pub starts: u32,
+    gates: usize,
 }
 
 /// The car this frame, between its last two steps.
@@ -129,6 +130,7 @@ fn load(
         auto: false,
         rest: 0.0,
         starts: 0,
+        gates: entry.track.gates.len(),
     });
     changed.write(TrackChanged);
 }
@@ -154,6 +156,10 @@ impl Drive {
             (self.race.ticks as usize).saturating_sub(1),
             (self.left_over / DT) as f32,
         )
+    }
+
+    pub fn gates(&self) -> usize {
+        self.gates
     }
 
     pub fn restart(&mut self) {

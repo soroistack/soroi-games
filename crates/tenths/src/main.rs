@@ -2,21 +2,33 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod camera;
+mod car_model;
 mod car_view;
 mod fx;
 mod game;
 mod hud;
+mod land;
 mod library;
 mod menu;
+mod motor;
+mod noise;
+mod road;
 mod shape;
 mod shot;
+mod sky;
 mod sound;
+mod synth;
+mod textures;
 mod world;
 
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode};
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--bake") {
+        sky::bake(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets")));
+        return;
+    }
     let shot = shot::Shot::from_args();
     let mut app = App::new();
     shot::add_default_plugins(&mut app, shot.as_ref());
@@ -26,9 +38,12 @@ fn main() {
     ))
     .add_plugins((
         game::GamePlugin,
+        sky::SkyPlugin,
         world::WorldPlugin,
         car_view::CarViewPlugin,
         camera::CameraPlugin,
+        motor::MotorPlugin,
+        sound::SoundPlugin,
         fx::FxPlugin,
         hud::HudPlugin,
         menu::MenuPlugin,
@@ -39,10 +54,8 @@ fn main() {
                 app.insert_state(game::Screen::Race);
             }
         }
-        // Pictures and checks never make a sound.
         None => {
-            app.add_plugins(sound::SoundPlugin)
-                .add_systems(Update, full_screen);
+            app.add_systems(Update, full_screen);
         }
     }
     app.run();

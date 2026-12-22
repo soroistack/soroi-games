@@ -7,6 +7,7 @@
 //! - `--orbit turn,height,distance`: look at the car from the side
 //! - `--size 1920x1080`
 //! - `--film dir`: every other frame up to the last `--at` as a numbered picture
+//! - `--sound out.wav`: what you would hear up to the last `--at`
 //! - `--bench`: no pictures, prints how long the frames took
 
 use std::time::{Duration, Instant};
@@ -14,8 +15,11 @@ use std::time::{Duration, Instant};
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::audio::AudioPlugin;
 use bevy::camera::RenderTarget;
+use bevy::diagnostic::DiagnosticsStore;
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
+use bevy::render::diagnostic::RenderDiagnosticsPlugin;
+use bevy::render::settings::{RenderCreation, WgpuFeatures, WgpuSettings};
 use bevy::render::render_resource::TextureFormat;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 use bevy::time::TimeUpdateStrategy;
@@ -28,6 +32,7 @@ pub struct Shot {
     at: Vec<f32>,
     size: UVec2,
     film: Option<String>,
+    pub sound: Option<String>,
     bench: bool,
     pub menu: bool,
     pub track: usize,
@@ -50,7 +55,7 @@ impl Shot {
         let numbers = |s: String, by: char| -> Vec<f32> {
             s.split(by).map(|n| n.parse().expect("a number")).collect()
         };
-        if !has("--shot") && !has("--film") && !has("--bench") {
+        if !["--shot", "--film", "--sound", "--bench"].into_iter().any(has) {
             return None;
         }
         let size = value("--size").map_or(vec![1600.0, 900.0], |s| numbers(s, 'x'));
@@ -59,6 +64,7 @@ impl Shot {
             at: value("--at").map_or(vec![3.0], |s| numbers(s, ',')),
             size: UVec2::new(size[0] as u32, size[1] as u32),
             film: value("--film"),
+            sound: value("--sound"),
             bench: has("--bench"),
             menu: has("--menu"),
             track: value("--track").map_or(1, |s| s.parse().expect("a track number")),
@@ -67,9 +73,25 @@ impl Shot {
     }
 }
 
+impl Shot {
+    /// The last frame.
+    pub fn end(&self) -> u32 {
+        (self.at.iter().fold(0.0f32, |a, b| a.max(*b)) * 60.0) as u32 + 2
+    }
+}
+
 pub fn add_default_plugins(app: &mut App, shot: Option<&Shot>) {
+    // With shared material tables, Intel chips now and then paint a few pixels in the colour of another material.
+    let render = RenderPlugin {
+        render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
+            disabled_features: Some(WgpuFeatures::TEXTURE_BINDING_ARRAY),
+            ..default()
+        })),
+        synchronous_pipeline_compilation: shot.is_some(),
+        ..default()
+    };
     let Some(shot) = shot else {
-        app.add_plugins(DefaultPlugins.set(WindowPlugin {
+        app.add_plugins(DefaultPlugins.set(render).set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Tenths".into(),
                 name: Some("tenths".into()),
@@ -87,14 +109,12 @@ pub fn add_default_plugins(app: &mut App, shot: Option<&Shot>) {
                 exit_condition: ExitCondition::DontExit,
                 ..default()
             })
-            .set(RenderPlugin {
-                synchronous_pipeline_compilation: true,
-                ..default()
-            })
+            .set(render)
             .disable::<WinitPlugin>()
             .disable::<AudioPlugin>(),
         ScheduleRunnerPlugin::run_loop(Duration::ZERO),
     ))
+    .add_plugins(RenderDiagnosticsPlugin)
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
         1.0 / 60.0,
     )))
@@ -129,10 +149,10 @@ fn take(
     mut frame: Local<u32>,
     mut times: Local<Vec<Instant>>,
     mut exit: MessageWriter<AppExit>,
+    diagnostics: Res<DiagnosticsStore>,
 ) {
     *frame += 1;
-    let last = shot.at.iter().fold(0.0f32, |a, b| a.max(*b));
-    let end = (last * 60.0) as u32 + 2;
+    let end = shot.end();
     if shot.bench {
         times.push(Instant::now());
         if *frame == end.max(120) {
@@ -152,6 +172,14 @@ fn take(
                 at(0.5),
                 at(0.9)
             );
+            for d in diagnostics.iter() {
+                if let Some(v) = d.smoothed()
+                    && d.path().as_str().ends_with("elapsed_gpu")
+                    && v > 0.05
+                {
+                    println!("{:6.2} ms  {}", v, d.path());
+                }
+            }
             exit.write(AppExit::Success);
         }
         return;
@@ -165,7 +193,7 @@ fn take(
         if *frame % 2 == 0 && *frame <= end {
             save(format!("{folder}/{:05}.png", *frame / 2));
         }
-    } else {
+    } else if !shot.path.is_empty() {
         for (i, at) in shot.at.iter().enumerate() {
             if *frame == (at * 60.0) as u32 + 2 {
                 save(if shot.at.len() == 1 {

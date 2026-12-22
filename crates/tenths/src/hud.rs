@@ -6,6 +6,7 @@ use tenths_sim::Event;
 use crate::car_view::ghost_run;
 use crate::game::{Drive, Happened, Moved, Screen, TrackChanged};
 use crate::library::{Entry, Library, Medal, clock, delta};
+use crate::motor::{LIMIT, Motor};
 
 pub const INK: Color = Color::srgb(0.98, 0.97, 0.94);
 pub const DIM: Color = Color::srgba(0.98, 0.97, 0.94, 0.72);
@@ -82,7 +83,7 @@ impl Plugin for HudPlugin {
                 Update,
                 (
                     scale,
-                    (tick, splits, ghost_line, result).run_if(in_state(Screen::Race)),
+                    (tick, revs, splits, ghost_line, result).run_if(in_state(Screen::Race)),
                 ),
             )
             .add_systems(PreUpdate, renew.after(Moved).run_if(in_state(Screen::Race)));
@@ -119,6 +120,12 @@ struct ClockText;
 
 #[derive(Component)]
 struct SpeedText;
+
+#[derive(Component)]
+struct GearText;
+
+#[derive(Component)]
+struct RevBar;
 
 #[derive(Component)]
 struct SplitText {
@@ -187,9 +194,20 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, library: Res<Library>) {
                 ..default()
             })
             .with_children(|p| {
+                p.spawn((GearText, fonts.number("1", 26.0, DIM)));
+                p.spawn(Node { width: px(10), ..default() });
                 p.spawn((SpeedText, fonts.number("0", 52.0, INK)));
                 p.spawn(fonts.label("km/h", 18.0, DIM));
             });
+            p.spawn((
+                Node { width: px(210), height: px(6), border_radius: BorderRadius::MAX, overflow: Overflow::clip(), ..default() },
+                BackgroundColor(night(0.45)),
+            ))
+            .with_child((
+                RevBar,
+                Node { width: percent(0), height: percent(100), border_radius: BorderRadius::MAX, ..default() },
+                BackgroundColor(INK),
+            ));
         });
     commands
         .spawn((
@@ -303,6 +321,14 @@ fn tick(
     } else {
         Visibility::Inherited
     });
+}
+
+fn revs(motor: Res<Motor>, mut gear: Single<&mut Text, With<GearText>>, bar: Single<(&mut Node, &mut BackgroundColor), With<RevBar>>) {
+    gear.set_if_neq(Text(motor.gear.to_string()));
+    let (mut node, mut color) = bar.into_inner();
+    let share = (motor.rpm / LIMIT).min(1.0);
+    node.width = percent(share * 100.0);
+    color.set_if_neq(BackgroundColor(if share > 0.93 { SLOWER } else { INK }));
 }
 
 fn splits(

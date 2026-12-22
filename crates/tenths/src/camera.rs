@@ -1,8 +1,8 @@
 //! The camera behind the car, and the slow circle around it in the menu.
 
 use bevy::camera::{Exposure, Hdr};
-use bevy::pbr::DistanceFog;
 use bevy::post_process::bloom::Bloom;
+use bevy::post_process::effect_stack::Vignette;
 use bevy::prelude::*;
 use bevy::render::view::Tonemapping;
 
@@ -20,6 +20,8 @@ impl Plugin for CameraPlugin {
 /// Where the view points, following the car with some lag.
 #[derive(Default)]
 struct View {
+    /// Follows the car. `dir` follows this, so the view starts and stops turning softly.
+    aim: Vec3,
     dir: Vec3,
     up: Vec3,
     fov: f32,
@@ -39,13 +41,13 @@ fn spawn(mut commands: Commands) {
         }),
         Hdr,
         Msaa::Sample4,
-        Tonemapping::KhronosPbrNeutral,
+        Tonemapping::TonyMcMapface,
         Exposure { ev100: 10.9 },
+        Vignette { intensity: 0.28, radius: 0.85, smoothness: 1.6, ..default() },
         Bloom {
             intensity: 0.10,
             ..Bloom::NATURAL
         },
-        DistanceFog::default(),
         Transform::from_xyz(0.0, 20.0, 20.0).looking_at(Vec3::new(0.0, 12.0, 0.0), Vec3::Y),
     ));
 }
@@ -97,17 +99,16 @@ fn follow(
         want_dir = want_dir.normalize_or(fwd);
     }
     if jump {
+        view.aim = want_dir;
         view.dir = want_dir;
         view.up = want_up;
         view.shake = 0.0;
         view.fov = 64.0;
     }
     // The tighter the road turns over the car, the quicker the view has to keep up.
-    let quick = if up.y < 0.6 { 13.0 } else { 9.0 };
-    view.dir = view
-        .dir
-        .lerp(want_dir, 1.0 - (-quick * dt).exp())
-        .normalize_or(want_dir);
+    let quick = 1.0 - (-if up.y < 0.6 { 26.0f32 } else { 17.0 } * dt).exp();
+    view.aim = view.aim.lerp(want_dir, quick).normalize_or(want_dir);
+    view.dir = view.dir.lerp(view.aim, quick).normalize_or(want_dir);
     view.up = view
         .up
         .lerp(

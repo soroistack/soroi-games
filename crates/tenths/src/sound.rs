@@ -1,7 +1,6 @@
-//! All sound is made here, sample by sample: motor, tyres, wind, knocks and chimes. The game only turns the dials.
+//! Listens to the game and turns the dials of the synth.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bevy::audio::{AddAudioSource, ChannelCount, Decodable, SampleRate, Source};
@@ -9,60 +8,25 @@ use bevy::prelude::*;
 use tenths_sim::Event;
 
 use crate::car_view::ghost_run;
-use crate::game::{Drive, Happened, Screen, Seen};
+use crate::game::{Drive, Happened, Screen, Seen, TrackChanged};
 use crate::library::Library;
+use crate::motor::Motor;
+use crate::shot::Shot;
+use crate::synth::{Kind, Panel, Player, RATE, Strike};
+use crate::world::Now;
 
-const RATE: u32 = 44_100;
-
+/// Plays the sound, or writes it to a file when there is a `Shot`.
 pub struct SoundPlugin;
 
 impl Plugin for SoundPlugin {
     fn build(&self, app: &mut App) {
-        app.add_audio_source::<Synth>()
-            .init_resource::<Dials>()
-            .add_systems(Startup, start)
-            .add_systems(Update, turn_dials);
+        app.init_resource::<Dials>().add_systems(Update, turn_dials);
+        if app.world().contains_resource::<Shot>() {
+            app.add_systems(PostUpdate, record);
+        } else {
+            app.add_audio_source::<Synth>().add_systems(Startup, start);
+        }
     }
-}
-
-#[derive(Default)]
-struct Dial(AtomicU32);
-
-impl Dial {
-    fn set(&self, v: f32) {
-        self.0.store(v.to_bits(), Relaxed);
-    }
-
-    fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(Relaxed))
-    }
-}
-
-#[derive(Default)]
-struct Panel {
-    volume: Dial,
-    /// Motor turns per second.
-    motor: Dial,
-    load: Dial,
-    skid: Dial,
-    wind: Dial,
-    boost: Dial,
-    /// Chimes and knocks that wait to start.
-    strikes: Mutex<Vec<Strike>>,
-}
-
-/// A short tone or thud.
-#[derive(Clone, Copy)]
-struct Strike {
-    /// Hertz.
-    pitch: f32,
-    /// Seconds until it is almost gone.
-    fade: f32,
-    loud: f32,
-    /// Seconds to wait before it starts.
-    wait: f32,
-    /// 0 is a clean chime, 1 is all noise.
-    rough: f32,
 }
 
 #[derive(Resource, Default)]
@@ -75,27 +39,20 @@ fn start(mut commands: Commands, dials: Res<Dials>, mut synths: ResMut<Assets<Sy
     commands.spawn(AudioPlayer(synths.add(Synth(dials.0.clone()))));
 }
 
-fn chime(pitch: f32, wait: f32) -> Strike {
-    Strike {
-        pitch,
-        fade: 0.5,
-        loud: 0.16,
-        wait,
-        rough: 0.0,
-    }
-}
-
 fn turn_dials(
     keys: Res<ButtonInput<KeyCode>>,
-    time: Res<Time>,
     screen: Res<State<Screen>>,
     drive: Option<Res<Drive>>,
     library: Res<Library>,
     seen: Res<Seen>,
+    motor: Res<Motor>,
+    now: Res<Now>,
     dials: Res<Dials>,
     mut happened: MessageReader<Happened>,
+    mut changed: MessageReader<TrackChanged>,
     mut muted: Local<bool>,
-    mut revs: Local<f32>,
+    mut flown: Local<f32>,
+    mut was: Local<Screen>,
 ) {
     let Some(drive) = drive else { return };
     if keys.just_pressed(KeyCode::KeyM) {
@@ -103,54 +60,48 @@ fn turn_dials(
     }
     let car = &drive.race.car;
     let p = &dials.0;
+    let menu = *screen.get() == Screen::Menu;
     // The auto driver in the menu is quieter.
-    let volume = if *screen.get() == Screen::Menu {
-        0.18
-    } else {
-        0.55
-    };
-    p.volume.set(if *muted { 0.0 } else { volume });
-
-    // Five gears, each from about 60 percent of the revs to the top.
-    let gears = [0.0, 17.0, 29.0, 42.0, 56.0, 100.0];
-    let gear = (1..6).find(|&g| seen.speed < gears[g]).unwrap_or(5);
-    let floor = if gear == 1 { 0.22 } else { 0.58 };
-    let mut want =
-        floor + (1.0 - floor) * (seen.speed - gears[gear - 1]) / (gears[gear] - gears[gear - 1]);
-    if car.grounded() == 0 && seen.gas {
-        want += 0.15;
-    }
-    *revs += (want - *revs) * (1.0 - (-14.0 * time.delta_secs()).exp());
-    p.motor.set(28.0 + 105.0 * *revs);
-    p.load.set(if seen.gas { 1.0 } else { 0.25 });
-    let slide = if car.sliding {
-        (car.slip().abs() as f32 * 2.2).min(1.0)
-    } else {
-        0.0
-    };
-    let brake = if seen.brake && seen.speed > 6.0 && car.grounded() > 2 {
-        0.45
-    } else {
-        0.0
-    };
-    p.skid.set(slide.max(brake));
-    p.wind.set((seen.speed / 80.0).powi(2).min(1.3));
+    p.volume.set(if *muted { 0.0 } else if menu { 0.30 } else { 0.95 });
+    p.rpm.set(motor.rpm);
+    p.gas.set(motor.gas);
+    p.shifts.set(motor.shifts as f32);
+    p.speed.set(seen.speed);
+    p.slide.set(car.drift as f32 * (0.45 + car.slip().abs() as f32 * 1.2).min(1.0));
+    p.brake.set(if seen.brake && seen.speed > 4.0 { 1.0 } else { 0.0 });
     p.boost.set((car.boost as f32 * 3.0).min(1.0));
+    p.road.set(car.grounded() as f32 / 4.0);
+    p.scrape.set((seen.hit * 0.45).min(1.0));
+    p.wet.set(now.wet);
 
-    let Ok(mut strikes) = p.strikes.lock() else {
-        return;
-    };
-    if seen.hit > 1.5 {
-        let loud = (seen.hit * 0.03).min(0.5);
-        strikes.push(Strike {
-            pitch: 70.0,
-            fade: 0.18,
-            loud,
-            wait: 0.0,
-            rough: 0.7,
-        });
+    if let Some(entry) = &library.entries[drive.index] {
+        let nodes = &entry.track.nodes;
+        let near = nodes.iter().min_by(|a, b| a.pos.distance_squared(car.pos).total_cmp(&b.pos.distance_squared(car.pos)));
+        // The kerb is the outer 0.62 metres and the wheels stand 0.82 to the side.
+        let on = near.is_some_and(|n| (car.pos - n.pos).dot(n.right()).abs() + 0.82 > n.half - 0.62);
+        p.kerb.set(if on { 1.0 } else { 0.0 });
     }
-    if *screen.get() == Screen::Menu {
+
+    let Ok(mut strikes) = p.strikes.lock() else { return };
+    let mut strike = |kind: Kind, loud: f32, wait: f32, pan: f32| strikes.push(Strike { kind, loud, wait, pan });
+    if seen.hit > 1.5 {
+        let side = (seen.rot.inverse() * (seen.hit_at - seen.pos)).x.clamp(-1.0, 1.0);
+        strike(Kind::Knock, (0.10 + seen.hit * 0.045).min(0.75), 0.0, side);
+    }
+    if car.grounded() == 0 {
+        *flown = car.air_time as f32;
+    } else if *flown > 0.0 {
+        if *flown > 0.22 {
+            strike(Kind::Landing, (*flown * 0.85).min(0.9), 0.0, 0.0);
+        }
+        *flown = 0.0;
+    }
+    if changed.read().last().is_some() || *was != *screen.get() {
+        *was = *screen.get();
+        // Loud enough under the quieter menu.
+        strike(Kind::Tick, if menu { 0.7 } else { 0.25 }, 0.0, 0.0);
+    }
+    if menu {
         happened.clear();
         return;
     }
@@ -158,155 +109,65 @@ fn turn_dials(
         match *event {
             Event::Checkpoint(i, at) => {
                 let ahead = ghost_run(&drive, &library).is_none_or(|(g, _)| at <= g.splits[i]);
-                strikes.push(chime(659.3, 0.0));
-                strikes.push(chime(if ahead { 987.8 } else { 523.3 }, 0.09));
+                strike(Kind::Whoosh, 0.5, 0.0, 0.0);
+                strike(Kind::Bell(659.3), 0.32, 0.0, -0.3);
+                strike(Kind::Bell(if ahead { 987.8 } else { 523.3 }), 0.32, 0.10, 0.3);
             }
             Event::Finish(_) => {
-                for (i, pitch) in [523.3, 659.3, 784.0, 1046.5].into_iter().enumerate() {
-                    strikes.push(Strike {
-                        fade: 0.9,
-                        ..chime(pitch, i as f32 * 0.09)
-                    });
+                strike(Kind::Whoosh, 0.7, 0.0, 0.0);
+                for (i, pitch) in [523.3, 659.3, 784.0, 1046.5, 1318.5].into_iter().enumerate() {
+                    strike(Kind::Bell(pitch), 0.34, i as f32 * 0.085, i as f32 * 0.3 - 0.6);
+                }
+                for pitch in [261.6, 392.0] {
+                    strike(Kind::Bell(pitch), 0.42, 0.42, 0.0);
                 }
             }
-            Event::Missed => strikes.push(chime(220.0, 0.0)),
-            Event::Splash => strikes.push(Strike {
-                pitch: 90.0,
-                fade: 0.8,
-                loud: 0.5,
-                wait: 0.0,
-                rough: 1.0,
-            }),
-            Event::Start | Event::Respawn => strikes.push(Strike {
-                fade: 0.15,
-                ..chime(784.0, 0.0)
-            }),
+            Event::Missed => {
+                strike(Kind::Bell(233.1), 0.45, 0.0, 0.0);
+                strike(Kind::Bell(185.0), 0.45, 0.16, 0.0);
+            }
+            Event::Splash => strike(Kind::Splash, 0.9, 0.0, 0.0),
+            Event::Start => strike(Kind::Bell(784.0), 0.30, 0.0, 0.0),
+            Event::Respawn => strike(Kind::Whoosh, 0.6, 0.0, 0.0),
         }
     }
 }
 
-struct Voice {
-    strike: Strike,
-    age: f32,
-    phase: f32,
-}
-
-struct Player {
-    panel: Arc<Panel>,
-    voices: Vec<Voice>,
-    count: u32,
-    noise: u32,
-    phase: f32,
-    /// Smoothed dials: volume, motor, load, skid, wind, boost.
-    now: [f32; 6],
-    low: [f32; 6],
+/// Makes the sound of each frame of a film and writes it as a wav at the end.
+fn record(
+    shot: Res<Shot>,
+    dials: Res<Dials>,
+    mut player: Local<Option<Player>>,
+    mut heard: Local<Vec<u8>>,
+    mut frame: Local<u32>,
+) {
+    let Some(path) = &shot.sound else { return };
+    let player = player.get_or_insert_with(|| Player::new(dials.0.clone()));
+    let samples = RATE as usize / 60 * 2;
+    heard.extend(player.take(samples).flat_map(|v| ((v * 32000.0) as i16).to_le_bytes()));
+    *frame += 1;
+    if *frame == shot.end() {
+        let size = heard.len() as u32;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + size).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1u16, 2].map(u16::to_le_bytes).concat());
+        wav.extend([RATE, RATE * 4].map(u32::to_le_bytes).concat());
+        wav.extend([4u16, 16].map(u16::to_le_bytes).concat());
+        wav.extend(b"data");
+        wav.extend(size.to_le_bytes());
+        wav.extend(&*heard);
+        std::fs::write(path, wav).expect("can write the sound");
+    }
 }
 
 impl Decodable for Synth {
     type Decoder = Player;
 
     fn decoder(&self) -> Player {
-        Player {
-            panel: self.0.clone(),
-            voices: Vec::new(),
-            count: 0,
-            noise: 0x2545_f491,
-            phase: 0.0,
-            now: [0.0, 40.0, 0.0, 0.0, 0.0, 0.0],
-            low: [0.0; 6],
-        }
-    }
-}
-
-impl Player {
-    fn hiss(&mut self) -> f32 {
-        self.noise ^= self.noise << 13;
-        self.noise ^= self.noise >> 17;
-        self.noise ^= self.noise << 5;
-        self.noise as f32 / u32::MAX as f32 * 2.0 - 1.0
-    }
-
-    /// Keeps what is under the cutoff, in the given memory slot.
-    fn soften(&mut self, slot: usize, v: f32, cutoff: f32) -> f32 {
-        let k = 1.0 - (-std::f32::consts::TAU * cutoff / RATE as f32).exp();
-        self.low[slot] += (v - self.low[slot]) * k;
-        self.low[slot]
-    }
-}
-
-impl Iterator for Player {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
-        const STEP: f32 = 1.0 / RATE as f32;
-        if self.count % 128 == 0
-            && let Ok(mut new) = self.panel.strikes.try_lock()
-        {
-            self.voices.extend(new.drain(..).map(|strike| Voice {
-                strike,
-                age: -strike.wait,
-                phase: 0.0,
-            }));
-        }
-        self.count = self.count.wrapping_add(1);
-        let p = &self.panel;
-        let want = [
-            p.volume.get(),
-            p.motor.get(),
-            p.load.get(),
-            p.skid.get(),
-            p.wind.get(),
-            p.boost.get(),
-        ];
-        for (now, want) in self.now.iter_mut().zip(want) {
-            *now += (want - *now) * 0.0009;
-        }
-        let [volume, motor, load, skid, wind, boost] = self.now;
-
-        // Motor: a few harmonics with an uneven firing order, rounder off the gas.
-        self.phase = (self.phase + motor * STEP) % 2.0;
-        let a = self.phase * std::f32::consts::TAU;
-        let raw = a.sin() * 0.9
-            + (a * 0.5).sin() * 0.55
-            + (a * 1.5 + 0.7).sin() * 0.4
-            + (a * 2.0 + 0.3).sin() * 0.45
-            + (a * 3.0).sin() * 0.25 * load
-            + (a * 4.0 + 1.1).sin() * 0.16 * load;
-        let grit = self.hiss() * 0.12 * load;
-        let growl = ((raw + grit) * (0.9 + load * 0.8)).tanh();
-        let motor_out =
-            self.soften(0, growl, 500.0 + motor * 9.0 * (0.4 + load)) * (0.15 + 0.11 * load);
-
-        let hiss = self.hiss();
-        let air = self.soften(1, hiss, 300.0 + 900.0 * wind);
-        let wind_out = air * wind * 0.32;
-        // Tyres: noise squeezed around one pitch, wobbling a little.
-        let hiss = self.hiss();
-        let high = self.soften(2, hiss, 1500.0);
-        let bottom = self.soften(3, high, 700.0);
-        let skid_out = (high - bottom) * skid * 0.75;
-        let hiss = self.hiss();
-        let rush = self.soften(4, hiss, 2600.0);
-        let boost_out = rush * boost * 0.22;
-
-        let mut out = motor_out + wind_out + skid_out + boost_out;
-        let noise = self.hiss();
-        let thud = self.soften(5, noise, 900.0);
-        for voice in &mut self.voices {
-            voice.age += STEP;
-            if voice.age < 0.0 {
-                continue;
-            }
-            let s = voice.strike;
-            voice.phase = (voice.phase + s.pitch * STEP) % 1.0;
-            let t = voice.age / s.fade;
-            let shape = (voice.age * 300.0).min(1.0) * (-5.0 * t).exp();
-            let tone = (voice.phase * std::f32::consts::TAU).sin()
-                + 0.2 * (voice.phase * 2.0 * std::f32::consts::TAU).sin();
-            out += (tone * (1.0 - s.rough) + thud * 2.5 * s.rough) * shape * s.loud;
-        }
-        self.voices.retain(|v| v.age < v.strike.fade * 1.4);
-        Some((out * volume).tanh())
+        Player::new(self.0.clone())
     }
 }
 
@@ -316,7 +177,7 @@ impl Source for Player {
     }
 
     fn channels(&self) -> ChannelCount {
-        ChannelCount::new(1).unwrap()
+        ChannelCount::new(2).unwrap()
     }
 
     fn sample_rate(&self) -> SampleRate {

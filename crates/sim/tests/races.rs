@@ -107,7 +107,7 @@ fn the_rules_have_not_changed() {
     });
     assert_eq!(
         (times, today.time),
-        (vec![18_457, 29_635, 29_550, 28_012, 28_609], 28_437)
+        (vec![18_442, 29_877, 29_450, 27_344, 28_689], 28_837)
     );
 }
 
@@ -159,6 +159,7 @@ fn falling_off_brings_the_car_back_to_the_last_checkpoint() {
         );
     }
     let blind = Input {
+        steer: 127,
         gas: true,
         ..Input::default()
     };

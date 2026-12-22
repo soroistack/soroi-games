@@ -54,9 +54,11 @@ const SCRUB: f64 = 0.09;
 
 const SLIDE_GRIP: f64 = 54.0;
 /// Nose-in angle a slide settles at with full steering, and with the brake held as well.
-const SLIDE_ANGLE: f64 = 0.36;
-const SLIDE_ANGLE_BRAKE: f64 = 0.62;
+const SLIDE_ANGLE: f64 = 0.50;
+const SLIDE_ANGLE_BRAKE: f64 = 0.80;
 const SLIDE_MIN_SPEED: f64 = 18.0;
+/// How much a slide slows the car, times its angle squared.
+const SLIDE_DRAG: f64 = 60.0;
 
 /// Balls that stand in for the body when it touches a wall or lands on its roof.
 const BODY: [(DVec3, f64); 7] = [
@@ -87,7 +89,10 @@ pub struct Car {
     pub spin: DVec3,
     /// -1 left to 1 right, after the steering has moved.
     pub steer: f64,
-    pub sliding: bool,
+    /// Whether the tyres have let go.
+    loose: bool,
+    /// 0 grips, 1 slides. It follows `loose` with a delay, so a slide builds up and lets go bit by bit.
+    pub drift: f64,
     pub wheels: [Wheel; 4],
     pub boost: f64,
     pub air_time: f64,
@@ -105,7 +110,8 @@ impl Car {
             vel: DVec3::ZERO,
             spin: DVec3::ZERO,
             steer: 0.0,
-            sliding: false,
+            loose: false,
+            drift: 0.0,
             wheels: [Wheel::default(); 4],
             boost: 0.0,
             air_time: 0.0,
@@ -152,7 +158,8 @@ impl Car {
         self.hit = 0.0;
         let want = input.steer as f64 / 127.0;
         let turning_in = want.abs() > self.steer.abs() && want * self.steer >= 0.0;
-        self.steer = approach(self.steer, want, if turning_in { 6.5 } else { 11.0 } * DT);
+        let quick = if turning_in { 6.5 } else { 11.0 - 5.0 * self.drift };
+        self.steer = approach(self.steer, want, quick * DT);
 
         let reach = DVec3::splat(3.0);
         let near = track.collider.near(self.pos - reach, self.pos + reach);
@@ -197,7 +204,8 @@ impl Car {
             push += self.drive(input, ground.normalize(), hold);
         } else {
             self.air_time += DT;
-            self.sliding = false;
+            self.loose = false;
+            self.drift = approach(self.drift, 0.0, 2.0 * DT);
             self.fly(input);
         }
 
@@ -223,12 +231,16 @@ impl Car {
             0.0
         };
 
-        if self.sliding {
-            self.sliding = ahead > SLIDE_MIN_SPEED * 0.7 && (input.brake || slip.abs() > 0.09);
+        if self.loose {
+            let held = input.brake || self.steer.abs() > 0.3 || slip.abs() > 0.05;
+            self.loose = ahead > SLIDE_MIN_SPEED * 0.7 && held;
         } else if ahead > SLIDE_MIN_SPEED && hold > 0.9 {
-            let kicked = input.brake && self.steer.abs() > 0.35;
-            self.sliding = kicked || slip.abs() > 0.3;
+            let kicked = input.brake && self.steer.abs() > 0.3;
+            self.loose = kicked || slip.abs() > 0.35;
         }
+        let (goal, quick) = if self.loose { (1.0, 11.0) } else { (0.0, 5.0) };
+        self.drift += (goal - self.drift) * (1.0 - exp(-quick * DT));
+        let drift = self.drift;
 
         // Along the car.
         let mut along = 0.0;
@@ -240,7 +252,7 @@ impl Car {
         }
         if input.brake {
             if ahead > 0.5 {
-                along -= if self.sliding { BRAKE * 0.3 } else { BRAKE };
+                along -= BRAKE * (1.0 - 0.7 * drift);
             } else if !input.gas {
                 along -= if ahead > -REVERSE_SPEED { 12.0 } else { 0.0 };
             }
@@ -252,37 +264,41 @@ impl Car {
         along -= (ahead / DT).clamp(-1.0, 1.0) * if still { 4.0 } else { 0.5 };
 
         // Across the car.
-        let (stiff, grip) = if self.sliding {
-            (9.0, SLIDE_GRIP)
-        } else {
-            (15.0, GRIP)
-        };
-        let across = (-aside * stiff).clamp(-grip, grip);
-        if !self.sliding {
-            along -= across.abs() * SCRUB * ahead.signum() * (ahead.abs() / 10.0).min(1.0);
-        }
+        let hold_line = (-aside * 15.0).clamp(-GRIP, GRIP);
+        let scrub = hold_line.abs() * SCRUB * ahead.signum() * (ahead.abs() / 10.0).min(1.0);
+        along -= scrub * (1.0 - drift);
+        // A sliding tyre pulls hardest at one angle and less on both sides of it. That bends the path by as much as
+        // the car is turned in, and it works across the path, so the slide itself does not brake.
+        let speed = ahead.hypot(aside).max(1.0);
+        let path = (fwd * ahead + right * aside) / speed;
+        let turned = slip / SLIDE_ANGLE;
+        let bend = SLIDE_GRIP * (1.7 * turned / (1.0 + turned * turned) + 0.15 * self.steer);
+        let slow = SLIDE_DRAG * slip * slip;
 
         // Yaw, counter-clockwise. The spin follows the wanted rate instead of tyre forces.
         let yaw = self.spin.dot(n);
-        let want = if self.sliding {
-            let limit = if input.brake {
-                SLIDE_ANGLE_BRAKE
-            } else {
-                SLIDE_ANGLE
-            };
-            -across / ahead.max(10.0) - 5.5 * (self.steer * limit - slip)
+        let grip_yaw = -self.steer * ahead / (TIGHTEST + ahead * ahead / STEER_GRIP);
+        let settle = (grip_yaw - yaw) * (1.0 - exp(-14.0 * hold * DT));
+        // In a slide the angle is a weight on a soft spring: it swings in, stays and comes back without a jerk.
+        let limit = if input.brake {
+            SLIDE_ANGLE_BRAKE
         } else {
-            -self.steer * ahead / (TIGHTEST + ahead * ahead / STEER_GRIP)
+            SLIDE_ANGLE
         };
-        let quick = if self.sliding { 9.0 } else { 14.0 };
-        self.spin += n * (want - yaw) * (1.0 - exp(-quick * hold * DT));
+        let catching = self.steer * slip < 0.0 && slip.abs() > 0.12;
+        let goal = self.steer * limit * if catching { 0.3 } else { 1.0 };
+        let spring = if self.steer.abs() > 0.1 { 9.0 } else { 6.0 };
+        let swing = -yaw - bend / speed;
+        let push = spring * spring * (goal - slip) - 2.0 * spring * swing;
+        self.spin += n * (settle * (1.0 - drift) - push * hold * DT * drift);
         // The springs alone leave the body bobbing.
         let lean = self.spin - n * self.spin.dot(n);
         self.spin -= lean * (1.0 - exp(-4.0 * hold * DT));
 
         // Air over the car presses it down, which keeps it on crests at speed.
         let press = -n * 0.0022 * ahead * ahead;
-        (fwd * along + right * across) * hold + press
+        let tyres = right * hold_line * (1.0 - drift) + (path.cross(n) * bend - path * slow) * drift;
+        (fwd * along + tyres) * hold + press
     }
 
     /// In the air the nose follows the flight path, so a clean jump lands clean. Steering still turns a little.
