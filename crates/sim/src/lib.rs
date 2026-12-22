@@ -84,6 +84,11 @@ impl Race {
         }
     }
 
+    /// Whether the nth gate is behind the car.
+    pub fn taken(&self, gate: usize) -> bool {
+        self.taken[gate] || self.finished.is_some()
+    }
+
     pub fn time(&self) -> u32 {
         self.finished.unwrap_or(millis(self.ticks as f64))
     }

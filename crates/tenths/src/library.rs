@@ -115,11 +115,15 @@ impl Library {
                     let run = bot::best(&track).expect("the auto driver finishes every track");
                     (track, run)
                 };
-                let best = from
-                    .as_ref()
-                    .and_then(|f| std::fs::read_to_string(f.join(file_name(&track))).ok())
-                    .and_then(|text| Trace::new(Run::from_text(&text)?, &track))
-                    .map(Arc::new);
+                let best = if offline {
+                    bot::attempt(&track, bot::Style { nerve: 38.0, cut: 0.6 }).and_then(|(r, _)| Trace::new(r, &track))
+                } else {
+                    from
+                        .as_ref()
+                        .and_then(|f| std::fs::read_to_string(f.join(file_name(&track))).ok())
+                        .and_then(|text| Trace::new(Run::from_text(&text)?, &track))
+                };
+                let best = best.map(Arc::new);
                 let pilot = Arc::new(Trace::new(run, &track).expect("a fresh run replays"));
                 if send.send((i, Entry { track: Arc::new(track), pilot, best })).is_err() {
                     return;

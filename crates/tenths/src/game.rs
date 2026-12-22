@@ -90,6 +90,7 @@ fn load(
     mut commands: Commands,
     mut library: ResMut<Library>,
     drive: Option<ResMut<Drive>>,
+    shot: Option<Res<crate::shot::Shot>>,
     mut changed: MessageWriter<TrackChanged>,
 ) {
     if !library.bypass_change_detection().receive() && !library.is_changed() {
@@ -108,7 +109,7 @@ fn load(
         before: race.car.clone(),
         race,
         left_over: 0.0,
-        ghost: drive.map_or(GhostOf::Best, |d| d.ghost),
+        ghost: drive.map_or(if shot.is_some() { GhostOf::Pilot } else { GhostOf::Best }, |d| d.ghost),
         outcome: None,
         auto: false,
         rest: 0.0,
@@ -118,9 +119,9 @@ fn load(
 }
 
 /// Hands the car over when the screen changes.
-fn take_wheel(screen: Res<State<Screen>>, drive: Option<ResMut<Drive>>, showing: Option<Res<crate::shot::Shot>>) {
+fn take_wheel(screen: Res<State<Screen>>, drive: Option<ResMut<Drive>>, shot: Option<Res<crate::shot::Shot>>) {
     let Some(mut drive) = drive else { return };
-    let auto = *screen.get() == Screen::Menu || showing.is_some();
+    let auto = *screen.get() == Screen::Menu || shot.is_some();
     if drive.auto != auto {
         drive.auto = auto;
         drive.restart();
@@ -128,6 +129,11 @@ fn take_wheel(screen: Res<State<Screen>>, drive: Option<ResMut<Drive>>, showing:
 }
 
 impl Drive {
+    /// The ghost's step for this frame and how far it is to the next one.
+    pub fn ghost_step(&self) -> (usize, f32) {
+        ((self.race.ticks as usize).saturating_sub(1), (self.left_over / DT) as f32)
+    }
+
     pub fn restart(&mut self) {
         self.race = self.fresh.clone();
         self.before = self.race.car.clone();
@@ -201,6 +207,7 @@ fn step(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     pads: Query<&Gamepad>,
+    shot: Option<Res<crate::shot::Shot>>,
     mut library: ResMut<Library>,
     drive: Option<ResMut<Drive>>,
     mut seen: ResMut<Seen>,
@@ -216,7 +223,9 @@ fn step(
     while drive.left_over >= DT {
         drive.left_over -= DT;
         if drive.auto {
-            let run = &entry.pilot.run.inputs;
+            // In pictures a slower run is at the wheel, so the auto driver's ghost is there to see.
+            let run = if shot.is_some() { entry.best.as_ref().unwrap_or(&entry.pilot) } else { &entry.pilot };
+            let run = &run.run.inputs;
             input = run.get(drive.race.ticks as usize).copied().unwrap_or_default();
         }
         drive.before.clone_from(&drive.race.car);
