@@ -1,0 +1,310 @@
+//! The car: a rigid box on four sprung wheels. The wheels hold it on any surface; steering and grip work on the car
+//! as a whole, because that gives a car that always does what the keys say. Mass is 1, so forces are accelerations.
+
+use glam::{DQuat, DVec3};
+
+use crate::Input;
+use crate::collide::{Tri, ball, ray};
+use crate::math::{approach, atan2, exp, turn};
+use crate::track::Track;
+
+/// Steps per second. A step is short enough that the fastest car moves less than its own collision balls.
+pub const HZ: u32 = 240;
+pub const DT: f64 = 1.0 / HZ as f64;
+
+pub const GRAVITY: f64 = 22.0;
+/// Rest height of the body centre over the road.
+pub const RIDE: f64 = 0.5;
+pub const WHEEL_X: f64 = 0.82;
+pub const WHEEL_Z: f64 = 1.3;
+pub const WHEEL_R: f64 = 0.36;
+
+/// Front left, front right, rear left, rear right. Forward is -Z.
+pub const WHEELS: [DVec3; 4] = [
+    DVec3::new(-WHEEL_X, 0.0, -WHEEL_Z),
+    DVec3::new(WHEEL_X, 0.0, -WHEEL_Z),
+    DVec3::new(-WHEEL_X, 0.0, WHEEL_Z),
+    DVec3::new(WHEEL_X, 0.0, WHEEL_Z),
+];
+
+const SPRING: f64 = 62.0;
+const DAMPER: f64 = 5.6;
+/// The last part of the travel is this much stiffer, for landings and loops.
+const STOP_AT: f64 = 0.15;
+const STOP_SPRING: f64 = 700.0;
+/// The ray starts this far above the wheel mount, so a hard landing cannot push the road past it.
+const RAY_UP: f64 = 0.35;
+const RAY_LEN: f64 = RAY_UP + RIDE + GRAVITY / (4.0 * SPRING);
+
+const TOP_SPEED: f64 = 72.0;
+const POWER: f64 = 440.0;
+const PULL: f64 = 19.0;
+const BRAKE: f64 = 27.0;
+const REVERSE_SPEED: f64 = 14.0;
+const BOOST_PULL: f64 = 34.0;
+const BOOST_SPEED: f64 = 98.0;
+const BOOST_TIME: f64 = 0.55;
+
+/// Sideways acceleration at full lock and high speed, and the most the tyres can hold.
+const STEER_GRIP: f64 = 46.0;
+const GRIP: f64 = 62.0;
+const TIGHTEST: f64 = 9.0;
+/// Share of the cornering force that slows the car: a smooth line is a fast line.
+const SCRUB: f64 = 0.09;
+
+const SLIDE_GRIP: f64 = 54.0;
+/// Nose-in angle a slide settles at with full steering, and with the brake held as well.
+const SLIDE_ANGLE: f64 = 0.36;
+const SLIDE_ANGLE_BRAKE: f64 = 0.62;
+const SLIDE_MIN_SPEED: f64 = 18.0;
+
+/// Balls that stand in for the body when it touches a wall or lands on its roof.
+const BODY: [(DVec3, f64); 7] = [
+    (DVec3::new(-0.78, 0.0, -1.75), 0.32),
+    (DVec3::new(0.78, 0.0, -1.75), 0.32),
+    (DVec3::new(-0.78, 0.0, 0.0), 0.32),
+    (DVec3::new(0.78, 0.0, 0.0), 0.32),
+    (DVec3::new(-0.78, 0.0, 1.75), 0.32),
+    (DVec3::new(0.78, 0.0, 1.75), 0.32),
+    (DVec3::new(0.0, 0.45, 0.2), 0.45),
+];
+/// Moments of inertia about the car's own axes.
+const INERTIA: DVec3 = DVec3::new(1.9, 2.1, 0.75);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Wheel {
+    /// Metres the spring is pushed in; negative hangs free.
+    pub squeeze: f64,
+    pub touching: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Car {
+    pub pos: DVec3,
+    pub rot: DQuat,
+    pub vel: DVec3,
+    /// Radians per second about the world axes.
+    pub spin: DVec3,
+    /// -1 left to 1 right, after the steering has moved.
+    pub steer: f64,
+    pub sliding: bool,
+    pub wheels: [Wheel; 4],
+    pub boost: f64,
+    pub air_time: f64,
+    /// How hard the car hit something this step, in metres per second.
+    pub hit: f64,
+    /// Where that was.
+    pub hit_at: DVec3,
+}
+
+impl Car {
+    pub fn new(pos: DVec3, rot: DQuat) -> Car {
+        Car {
+            pos,
+            rot,
+            vel: DVec3::ZERO,
+            spin: DVec3::ZERO,
+            steer: 0.0,
+            sliding: false,
+            wheels: [Wheel::default(); 4],
+            boost: 0.0,
+            air_time: 0.0,
+            hit: 0.0,
+            hit_at: DVec3::ZERO,
+        }
+    }
+
+    pub fn fwd(&self) -> DVec3 {
+        self.rot * DVec3::NEG_Z
+    }
+
+    pub fn up(&self) -> DVec3 {
+        self.rot * DVec3::Y
+    }
+
+    pub fn grounded(&self) -> usize {
+        self.wheels.iter().filter(|w| w.touching).count()
+    }
+
+    /// Angle from where the car goes to where the nose points, positive to the right.
+    pub fn slip(&self) -> f64 {
+        let right = self.rot * DVec3::X;
+        let ahead = self.vel.dot(self.fwd());
+        if ahead < 4.0 { 0.0 } else { atan2(-self.vel.dot(right), ahead) }
+    }
+
+    fn at(&self, local: DVec3) -> (DVec3, DVec3) {
+        let arm = self.rot * local;
+        (arm, self.vel + self.spin.cross(arm))
+    }
+
+    /// What a push at `arm` does to the spin.
+    fn twist(&self, arm: DVec3, push: DVec3) -> DVec3 {
+        let local = self.rot.conjugate() * arm.cross(push);
+        self.rot * (local / INERTIA)
+    }
+
+    pub fn step(&mut self, input: Input, track: &Track) {
+        self.hit = 0.0;
+        let want = input.steer as f64 / 127.0;
+        let turning_in = want.abs() > self.steer.abs() && want * self.steer >= 0.0;
+        self.steer = approach(self.steer, want, if turning_in { 6.5 } else { 11.0 } * DT);
+
+        let reach = DVec3::splat(3.0);
+        let near = track.collider.near(self.pos - reach, self.pos + reach);
+
+        let mut push = DVec3::NEG_Y * GRAVITY;
+        let mut twist = DVec3::ZERO;
+        let up = self.up();
+        let mut ground = DVec3::ZERO;
+        let mut load = 0.0;
+        for (i, mount) in WHEELS.into_iter().enumerate() {
+            let (arm, speed) = self.at(mount);
+            let hit = ray(&near, self.pos + arm + up * RAY_UP, -up, RAY_LEN);
+            let Some(hit) = hit else {
+                self.wheels[i] = Wheel { squeeze: RIDE - (RAY_LEN - RAY_UP), touching: false };
+                continue;
+            };
+            let squeeze = RAY_LEN - hit.dist;
+            let spring = SPRING * squeeze + STOP_SPRING * (squeeze - STOP_AT).max(0.0);
+            let force = (spring - DAMPER * speed.dot(hit.n)).max(0.0);
+            push += hit.n * force;
+            twist += self.twist(arm, hit.n * force);
+            ground += hit.n;
+            load += force;
+            self.wheels[i] = Wheel { squeeze, touching: true };
+        }
+
+        if track.pads.iter().any(|p| p.on_pad(self.pos)) {
+            self.boost = BOOST_TIME;
+        }
+        self.boost = (self.boost - DT).max(0.0);
+
+        let touching = self.grounded();
+        if touching > 0 {
+            self.air_time = 0.0;
+            let hold = [0.0, 0.3, 0.7, 1.0, 1.0][touching] * (load / (GRAVITY * 0.5)).min(1.0);
+            push += self.drive(input, ground.normalize(), hold);
+        } else {
+            self.air_time += DT;
+            self.sliding = false;
+            self.fly(input);
+        }
+
+        self.vel += push * DT;
+        self.spin += twist * DT;
+        self.pos += self.vel * DT;
+        let angle = self.spin.length();
+        if angle > 1e-9 {
+            self.rot = (turn(self.spin / angle, angle * DT) * self.rot).normalize();
+        }
+        self.collide(&near);
+    }
+
+    /// Engine, brakes, steering and tyres, all in the plane of the ground. Returns the push and sets the yaw.
+    fn drive(&mut self, input: Input, n: DVec3, hold: f64) -> DVec3 {
+        let fwd = (self.fwd() - n * self.fwd().dot(n)).normalize();
+        let right = fwd.cross(n);
+        let ahead = self.vel.dot(fwd);
+        let aside = self.vel.dot(right);
+        let slip = if ahead > 4.0 { atan2(-aside, ahead) } else { 0.0 };
+
+        if self.sliding {
+            self.sliding = ahead > SLIDE_MIN_SPEED * 0.7 && (input.brake || slip.abs() > 0.09);
+        } else if ahead > SLIDE_MIN_SPEED && hold > 0.9 {
+            let kicked = input.brake && self.steer.abs() > 0.35;
+            self.sliding = kicked || slip.abs() > 0.3;
+        }
+
+        // Along the car.
+        let mut along = 0.0;
+        if input.gas && self.boost <= 0.0 {
+            along += PULL.min(POWER / ahead.max(1.0));
+        }
+        if self.boost > 0.0 {
+            along += BOOST_PULL.min((BOOST_SPEED - ahead).max(0.0) * 4.0);
+        }
+        if input.brake {
+            if ahead > 0.5 {
+                along -= if self.sliding { BRAKE * 0.3 } else { BRAKE };
+            } else if !input.gas {
+                along -= if ahead > -REVERSE_SPEED { 12.0 } else { 0.0 };
+            }
+        }
+        let still = !input.gas && !input.brake;
+        let drag = POWER / (TOP_SPEED * TOP_SPEED * TOP_SPEED);
+        along -= drag * ahead * ahead.abs();
+        // Rolling resistance, which also stops a slow car for good.
+        along -= (ahead / DT).clamp(-1.0, 1.0) * if still { 4.0 } else { 0.5 };
+
+        // Across the car.
+        let (stiff, grip) = if self.sliding { (9.0, SLIDE_GRIP) } else { (15.0, GRIP) };
+        let across = (-aside * stiff).clamp(-grip, grip);
+        if !self.sliding {
+            along -= across.abs() * SCRUB * ahead.signum() * (ahead.abs() / 10.0).min(1.0);
+        }
+
+        // Yaw, counter-clockwise. The spin follows the wanted rate instead of tyre forces.
+        let yaw = self.spin.dot(n);
+        let want = if self.sliding {
+            let limit = if input.brake { SLIDE_ANGLE_BRAKE } else { SLIDE_ANGLE };
+            -across / ahead.max(10.0) - 5.5 * (self.steer * limit - slip)
+        } else {
+            -self.steer * ahead / (TIGHTEST + ahead * ahead / STEER_GRIP)
+        };
+        let quick = if self.sliding { 9.0 } else { 14.0 };
+        self.spin += n * (want - yaw) * (1.0 - exp(-quick * hold * DT));
+        // The springs alone leave the body bobbing.
+        let lean = self.spin - n * self.spin.dot(n);
+        self.spin -= lean * (1.0 - exp(-4.0 * hold * DT));
+
+        // Air over the car presses it down, which keeps it on crests at speed.
+        let press = -n * 0.0022 * ahead * ahead;
+        (fwd * along + right * across) * hold + press
+    }
+
+    /// In the air the nose follows the flight path, so a clean jump lands clean. Steering still turns a little.
+    fn fly(&mut self, input: Input) {
+        let up = self.up();
+        let speed = self.vel.length();
+        if speed > 5.0 {
+            let dir = self.vel / speed;
+            let level = DVec3::Y - dir * dir.y;
+            let aim = if level.length_squared() > 0.05 { level.normalize() } else { up };
+            self.spin += up.cross(aim) * 22.0 * DT;
+        }
+        let yaw = self.spin.dot(up);
+        let want = -self.steer * 0.9;
+        self.spin += up * (want - yaw) * (1.0 - exp(-3.0 * DT));
+        let lean = self.spin - up * self.spin.dot(up);
+        // The brake in the air stops the tumbling.
+        self.spin -= lean * (1.0 - exp(if input.brake { -12.0 } else { -5.0 } * DT));
+        self.vel -= self.vel * speed * 0.0004 * DT;
+    }
+
+    fn collide(&mut self, near: &[&Tri]) {
+        for (local, r) in BODY {
+            let (arm, speed) = self.at(local);
+            let Some(hit) = ball(near, self.pos + arm, r) else { continue };
+            self.pos += hit.n * hit.dist;
+            let into = speed.dot(hit.n);
+            if into >= 0.0 {
+                continue;
+            }
+            let arm = arm - hit.n * r;
+            let give = 1.0 + arm.cross(hit.n).dot(self.twist(arm, hit.n));
+            let bounce = hit.n * (-into * 1.12 / give);
+            let slide = speed - hit.n * into;
+            let len = slide.length();
+            let rub = if len > 0.1 { slide / len * (-into * 0.12 / give).min(len) } else { DVec3::ZERO };
+            let hit_push = bounce - rub;
+            self.vel += hit_push;
+            // A wall straightens the car a bit, but never throws it around.
+            self.spin += self.twist(arm, hit_push) * 0.4;
+            if -into > self.hit {
+                self.hit = -into;
+                self.hit_at = self.pos + arm;
+            }
+        }
+    }
+}

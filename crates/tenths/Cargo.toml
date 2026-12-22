@@ -1,0 +1,9 @@
+[package]
+name = "tenths"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tenths-sim = { path = "../sim" }
+bevy = "0.20.1"
+fastrand = "2"
