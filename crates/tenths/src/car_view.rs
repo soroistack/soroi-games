@@ -232,8 +232,8 @@ fn build(
                 for (mesh, material) in [(paint, &kit.gloss), (carbon, &kit.carbon), (glass, &kit.glass), (front, &head), (back, &tail)] {
                     p.spawn(part(mesh, material));
                 }
-                for x in [-0.17, 0.17] {
-                    p.spawn((part(&kit.cone, &kit.flame), Flame, Transform::from_xyz(x, 0.065, 2.26), NotShadowCaster));
+                for side in [-1.0, 1.0] {
+                    p.spawn((part(&kit.cone, &kit.flame), Flame, Transform::from_translation(car_model::EXHAUST * Vec3::new(side, 1.0, 1.0)), NotShadowCaster));
                 }
             });
             for index in 0..4 {

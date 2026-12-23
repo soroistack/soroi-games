@@ -46,9 +46,11 @@ fn curve<const N: usize>(keys: &[[f32; N]], z: f32) -> [f32; N] {
     })
 }
 
-/// A piece of a bent surface, `lift` metres above it. `mirror` makes the same piece on the other side of the car.
+/// A piece of a bent surface, `lift` metres above it. It is made on both sides of the car.
 struct Patch<'a> {
     form: &'a dyn Fn(f32, f32) -> Vec3,
+    /// Where the light falls as if the surface had this form.
+    shade: &'a dyn Fn(f32, f32) -> Vec3,
     u: (f32, f32),
     v: (f32, f32),
     steps: (usize, usize),
@@ -57,7 +59,7 @@ struct Patch<'a> {
 }
 
 fn patch(shape: &mut Shape, piece: Patch, color: LinearRgba) {
-    let Patch { form, u, v, steps: (nu, nv), lift, inside } = piece;
+    let Patch { form, shade, u, v, steps: (nu, nv), lift, inside } = piece;
     for mirror in [false, true] {
         let mut points = Vec::with_capacity((nu + 1) * (nv + 1));
         for j in 0..=nv {
@@ -65,8 +67,8 @@ fn patch(shape: &mut Shape, piece: Patch, color: LinearRgba) {
                 let i = if mirror != inside { nu - i } else { i };
                 let (a, b) = (u.0 + (u.1 - u.0) * i as f32 / nu as f32, v.0 + (v.1 - v.0) * j as f32 / nv as f32);
                 let e = 0.004;
-                let du = form(a + e, b) - form(a - e, b);
-                let dv = form(a, b + e) - form(a, b - e);
+                let du = shade(a + e, b) - shade(a - e, b);
+                let dv = shade(a, b + e) - shade(a, b - e);
                 let mut n = du.cross(dv).normalize_or(Vec3::Y);
                 let mut p = form(a, b) + n * lift;
                 if inside {
@@ -84,269 +86,271 @@ fn patch(shape: &mut Shape, piece: Patch, color: LinearRgba) {
 }
 
 fn whole<'a>(form: &'a dyn Fn(f32, f32) -> Vec3, steps: (usize, usize)) -> Patch<'a> {
-    Patch { form, u: (0.0, 1.0), v: (0.0, 1.0), steps, lift: 0.0, inside: false }
+    Patch { form, shade: form, u: (0.0, 1.0), v: (0.0, 1.0), steps, lift: 0.0, inside: false }
 }
 
-/// Half of a rounded box from its lowest to its highest point: `round` 2 is an ellipse, more is boxier.
-fn rib(t: f32, wide: f32, low: f32, high: f32, round: f32) -> (f32, f32) {
-    let a = (t.clamp(-0.1, 1.1) - 0.5) * std::f32::consts::PI;
-    let power = 2.0 / round;
-    let bend = |v: f32| v.signum() * v.abs().powf(power);
-    (bend(a.cos().max(0.0)) * wide, (low + high) / 2.0 + bend(a.sin()) * (high - low) / 2.0)
+const NOSE: f32 = -2.24;
+const TAIL: f32 = 2.14;
+/// Radius of the openings for the wheels.
+const ARCH: f32 = 0.405;
+
+// Cross-sections of the body: the place along the car, then the way from the sill over the waist, the outer shoulder
+// (4) and its ridge (5) down to the bonnet and to the middle of the car.
+const HULL: [[f32; 17]; 14] = [
+    [-2.24, 0.80, -0.37, 0.83, -0.33, 0.84, -0.28, 0.82, -0.20, 0.70, -0.150, 0.50, -0.135, 0.26, -0.130, 0.0, -0.125],
+    [-2.14, 0.86, -0.37, 0.89, -0.29, 0.90, -0.18, 0.87, -0.090, 0.75, -0.035, 0.52, -0.065, 0.27, -0.080, 0.0, -0.075],
+    [-1.90, 0.90, -0.37, 0.93, -0.24, 0.955, -0.07, 0.935, 0.085, 0.81, 0.140, 0.55, 0.020, 0.28, -0.015, 0.0, -0.005],
+    [-1.62, 0.93, -0.37, 0.97, -0.20, 0.99, 0.04, 0.970, 0.215, 0.83, 0.275, 0.57, 0.140, 0.29, 0.065, 0.0, 0.075],
+    [-1.30, 0.94, -0.37, 0.98, -0.18, 1.00, 0.10, 0.980, 0.265, 0.84, 0.325, 0.58, 0.215, 0.30, 0.130, 0.0, 0.140],
+    [-0.95, 0.93, -0.37, 0.96, -0.20, 0.985, 0.05, 0.965, 0.225, 0.83, 0.285, 0.59, 0.210, 0.30, 0.185, 0.0, 0.195],
+    [-0.50, 0.89, -0.37, 0.88, -0.22, 0.925, 0.00, 0.950, 0.165, 0.83, 0.225, 0.60, 0.230, 0.30, 0.240, 0.0, 0.240],
+    [0.10, 0.87, -0.37, 0.85, -0.22, 0.905, 0.02, 0.955, 0.185, 0.85, 0.240, 0.62, 0.250, 0.30, 0.260, 0.0, 0.260],
+    [0.60, 0.90, -0.37, 0.90, -0.20, 0.965, 0.06, 1.005, 0.255, 0.87, 0.325, 0.64, 0.280, 0.30, 0.280, 0.0, 0.280],
+    [1.00, 0.93, -0.37, 0.97, -0.18, 1.010, 0.12, 1.025, 0.315, 0.88, 0.380, 0.65, 0.300, 0.30, 0.290, 0.0, 0.290],
+    [1.35, 0.94, -0.36, 0.98, -0.16, 1.020, 0.14, 1.025, 0.335, 0.88, 0.395, 0.65, 0.310, 0.30, 0.290, 0.0, 0.290],
+    [1.75, 0.93, -0.28, 0.97, -0.10, 1.010, 0.15, 1.005, 0.320, 0.87, 0.380, 0.64, 0.310, 0.30, 0.290, 0.0, 0.290],
+    [2.05, 0.90, -0.16, 0.94, -0.02, 0.975, 0.16, 0.970, 0.310, 0.85, 0.370, 0.62, 0.345, 0.30, 0.335, 0.0, 0.335],
+    [2.14, 0.885, -0.12, 0.92, 0.00, 0.955, 0.16, 0.955, 0.305, 0.84, 0.368, 0.61, 0.360, 0.30, 0.355, 0.0, 0.355],
+];
+// The cabin and the engine cover behind it, from the foot of the window over the edge of the roof (3) to the middle.
+const CABIN: [[f32; 11]; 9] = [
+    [-0.98, 0.50, 0.150, 0.46, 0.170, 0.36, 0.185, 0.20, 0.190, 0.0, 0.192],
+    [-0.75, 0.56, 0.190, 0.50, 0.240, 0.41, 0.290, 0.22, 0.312, 0.0, 0.318],
+    [-0.35, 0.615, 0.210, 0.56, 0.355, 0.46, 0.475, 0.25, 0.512, 0.0, 0.522],
+    [0.00, 0.63, 0.220, 0.575, 0.400, 0.475, 0.550, 0.26, 0.592, 0.0, 0.602],
+    [0.35, 0.63, 0.230, 0.57, 0.410, 0.465, 0.565, 0.25, 0.608, 0.0, 0.618],
+    [0.80, 0.60, 0.250, 0.54, 0.390, 0.43, 0.515, 0.24, 0.560, 0.0, 0.572],
+    [1.30, 0.52, 0.260, 0.45, 0.345, 0.35, 0.425, 0.20, 0.462, 0.0, 0.472],
+    [1.75, 0.42, 0.270, 0.35, 0.310, 0.27, 0.345, 0.15, 0.362, 0.0, 0.368],
+    [2.05, 0.34, 0.310, 0.28, 0.325, 0.20, 0.340, 0.10, 0.346, 0.0, 0.348],
+];
+
+/// The point at `u` on the smooth line through a cross-section. It arrives level in the middle of the car.
+fn ring<const N: usize>(row: &[f32; N], u: f32) -> Vec2 {
+    let count = (N - 1) / 2;
+    let p = |i: i32| {
+        let k = if i >= count as i32 { 2 * count as i32 - 2 - i } else { i.max(0) } as usize;
+        let side = if i >= count as i32 { -1.0 } else { 1.0 };
+        Vec2::new(row[1 + 2 * k] * side, row[2 + 2 * k])
+    };
+    let t = u * (count - 1) as f32;
+    let i = (t.floor() as i32).clamp(0, count as i32 - 2);
+    let t = t - i as f32;
+    let (a, b) = (p(i), p(i + 1));
+    let (m0, m1) = ((b - p(i - 1)) / 2.0, (p(i + 2) - a) / 2.0);
+    let (t2, t3) = (t * t, t * t * t);
+    a * (2.0 * t3 - 3.0 * t2 + 1.0) + m0 * (t3 - 2.0 * t2 + t) + b * (3.0 * t2 - 2.0 * t3) + m1 * (t3 - t2)
 }
 
-fn span(keys: &[[f32; 5]], v: f32) -> [f32; 5] {
-    let (from, to) = (keys[0][0], keys[keys.len() - 1][0]);
-    curve(keys, from + (to - from) * v)
+/// Seen from above, the nose and the tail are round.
+fn bow(x: f32, z: f32) -> f32 {
+    x * x * (0.30 * (1.0 - smoothstep(NOSE, -1.72, z)) - 0.15 * smoothstep(1.72, TAIL, z))
 }
 
-// Along the car, half width, lowest, highest, how boxy.
-const TUB: [[f32; 5]; 11] = [
-    [-2.30, 0.10, -0.29, -0.21, 2.0],
-    [-2.20, 0.34, -0.33, -0.15, 2.3],
-    [-1.95, 0.46, -0.35, -0.06, 2.6],
-    [-1.45, 0.50, -0.36, 0.05, 2.8],
-    [-0.90, 0.56, -0.37, 0.15, 3.0],
-    [-0.20, 0.64, -0.37, 0.22, 3.2],
-    [0.50, 0.67, -0.37, 0.25, 3.2],
-    [1.10, 0.60, -0.36, 0.28, 3.0],
-    [1.65, 0.48, -0.30, 0.28, 2.8],
-    [2.05, 0.38, -0.20, 0.24, 2.6],
-    [2.16, 0.33, -0.14, 0.20, 2.5],
-];
-const CANOPY: [[f32; 5]; 7] = [
-    [-1.00, 0.20, 0.02, 0.135, 2.2],
-    [-0.75, 0.36, 0.02, 0.27, 2.2],
-    [-0.40, 0.44, 0.02, 0.43, 2.3],
-    [-0.05, 0.47, 0.02, 0.525, 2.4],
-    [0.30, 0.46, 0.02, 0.555, 2.4],
-    [0.62, 0.42, 0.02, 0.545, 2.3],
-    [0.80, 0.38, 0.02, 0.530, 2.3],
-];
-const SPINE: [[f32; 5]; 6] = [
-    [0.40, 0.468, 0.02, 0.572, 2.4],
-    [0.75, 0.42, 0.02, 0.560, 2.3],
-    [1.10, 0.34, 0.05, 0.505, 2.2],
-    [1.50, 0.24, 0.10, 0.425, 2.1],
-    [1.90, 0.13, 0.15, 0.345, 2.0],
-    [2.14, 0.05, 0.18, 0.260, 2.0],
-];
-const POD: [[f32; 5]; 6] = [
-    [-0.66, 0.16, -0.30, 0.05, 3.4],
-    [-0.45, 0.20, -0.36, 0.10, 3.4],
-    [0.00, 0.235, -0.37, 0.145, 3.4],
-    [0.50, 0.24, -0.37, 0.165, 3.4],
-    [0.90, 0.21, -0.37, 0.17, 3.2],
-    [1.15, 0.16, -0.35, 0.16, 3.0],
-];
-
-// Along the car, height of the ridge, half width, lowest point of the skirt.
-const FRONT: [[f32; 4]; 9] = [
-    [-2.24, -0.235, 0.115, -0.33],
-    [-2.12, -0.105, 0.165, -0.35],
-    [-1.90, 0.055, 0.19, -0.36],
-    [-1.62, 0.215, 0.20, -0.36],
-    [-1.32, 0.285, 0.205, -0.36],
-    [-1.05, 0.255, 0.205, -0.36],
-    [-0.80, 0.165, 0.195, -0.36],
-    [-0.55, 0.035, 0.17, -0.36],
-    [-0.36, -0.09, 0.13, -0.34],
-];
-const REAR: [[f32; 4]; 9] = [
-    [0.40, 0.00, 0.12, -0.34],
-    [0.60, 0.13, 0.17, -0.36],
-    [0.88, 0.255, 0.20, -0.36],
-    [1.18, 0.325, 0.215, -0.36],
-    [1.45, 0.335, 0.215, -0.34],
-    [1.75, 0.315, 0.21, -0.28],
-    [1.98, 0.280, 0.20, -0.22],
-    [2.12, 0.240, 0.19, -0.18],
-    [2.17, 0.215, 0.18, -0.15],
-];
-
-/// A guard over a wheel, from the bottom of its outer side, where the wheel has its opening, over the ridge to the
-/// bottom of its inner side.
-fn guard(keys: &[[f32; 4]], wheel: f32, u: f32, v: f32) -> Vec3 {
-    let (from, to) = (keys[0][0], keys[keys.len() - 1][0]);
-    let z = from + (to - from) * v;
-    let [_, ridge, wide, skirt] = curve(keys, z);
-    let gap: f32 = 0.415;
-    let open = (gap * gap - (z - wheel) * (z - wheel)).max(0.0).sqrt();
-    let low = if open > 0.0 { skirt.max(HUB + open - 0.02) } else { skirt };
-    let a = (0.5 - u.clamp(-0.05, 1.05)) * std::f32::consts::PI;
-    let bend = |v: f32, p: f32| v.signum() * v.abs().powf(p);
-    let x = bend(a.sin(), 0.62) * wide;
-    let bottom = if u < 0.5 { low } else { skirt };
-    let y = bottom + (ridge - bottom) * bend(a.cos().max(0.0), 0.50);
-    // The outer side leans in a little towards its foot, and the ridge sits a bit outwards.
-    let lean = 0.03 * (1.0 - smoothstep(-0.35, 0.2, y)) * a.sin();
-    Vec3::new(0.835 + x - lean + 0.02 * a.cos(), y, z)
+fn hull(u: f32, z: f32) -> Vec3 {
+    let p = ring(&curve(&HULL, z), u);
+    Vec3::new(p.x, p.y, z + bow(p.x, z))
 }
+
+const RIDGE: f32 = 4.0 / 7.0;
+
+/// The body with the wheels cut out: over a wheel the side starts at the opening.
+fn cut_hull(u: f32, z: f32) -> Vec3 {
+    let mut p = hull(u, z);
+    let row = curve(&HULL, z);
+    let off = (z.abs() - WHEEL_Z as f32).abs();
+    if u < RIDGE && off < ARCH {
+        let (sill, ridge) = (row[2], row[10]);
+        let low = HUB + (ARCH * ARCH - off * off).sqrt();
+        p.y = low + (p.y - sill) / (ridge - sill) * (ridge - low);
+    }
+    p
+}
+
+/// Places along the car, close together where the openings for the wheels start and end. Every fifth is one part.
+fn along(v: f32) -> f32 {
+    let w = WHEEL_Z as f32;
+    let part = ((v * 5.0).floor()).clamp(0.0, 4.0);
+    let t = v * 5.0 - part;
+    let round = -(t * std::f32::consts::PI).cos() * (ARCH - 1e-4);
+    match part as i32 {
+        0 => NOSE + (-w - ARCH - NOSE) * t,
+        1 => -w + round,
+        2 => -w + ARCH + 2.0 * (w - ARCH) * t,
+        3 => w + round,
+        _ => w + ARCH + (TAIL - w - ARCH) * t,
+    }
+}
+
+fn cabin(u: f32, z: f32) -> Vec3 {
+    let p = ring(&curve(&CABIN, z), u);
+    Vec3::new(p.x, p.y, z)
+}
+
+/// Where the exhausts end.
+pub const EXHAUST: Vec3 = Vec3::new(0.12, 0.045, 2.20);
 
 pub fn car(color: LinearRgba) -> Model {
     let mut m = Model::default();
-    let cream = LinearRgba::rgb(0.78, 0.74, 0.66);
-    let black = LinearRgba::rgb(0.012, 0.013, 0.015);
+    let cream = LinearRgba::rgb(0.80, 0.77, 0.70);
+    let black = LinearRgba::rgb(0.010, 0.011, 0.013);
     let carbon = LinearRgba::rgb(0.020, 0.021, 0.024);
-    let grey = LinearRgba::rgb(0.10, 0.105, 0.11);
+    let steel = LinearRgba::rgb(0.30, 0.29, 0.28);
 
-    let round = |keys: &'static [[f32; 5]], middle: f32| {
-        move |u: f32, v: f32| {
-            let [z, wide, low, high, box_] = span(keys, v);
-            let (x, y) = rib(u, wide, low, high, box_);
-            Vec3::new(middle + x, y, z)
-        }
-    };
-    let tub = round(&TUB, 0.0);
-    let canopy = round(&CANOPY, 0.0);
-    let spine = round(&SPINE, 0.0);
-
-    // The lower third is bare carbon, the rest is painted.
-    patch(&mut m.paint, Patch { u: (0.36, 1.0), ..whole(&tub, (18, 60)) }, color);
-    patch(&mut m.carbon, Patch { u: (0.0, 0.36), ..whole(&tub, (8, 60)) }, carbon);
-    patch(&mut m.paint, Patch { u: (0.875, 1.0), v: (0.04, 0.34), lift: 0.003, ..whole(&tub, (5, 30)) }, cream);
-    patch(&mut m.glass, whole(&canopy, (22, 34)), black);
-    patch(&mut m.paint, whole(&spine, (18, 30)), color);
-    patch(&mut m.paint, Patch { u: (0.885, 1.0), v: (0.02, 0.9), lift: 0.003, ..whole(&spine, (5, 24)) }, cream);
-    // A frame around the glass, and an opening for air behind it.
-    patch(&mut m.carbon, Patch { u: (0.0, 1.0), v: (0.785, 0.80), lift: 0.004, ..whole(&canopy, (22, 2)) }, carbon);
-
-    for (keys, side) in [(&POD, 1.0f32)] {
-        // A full rounded box beside the tub: its outer half, then its inner one.
-        let outer = move |u: f32, v: f32| {
-            let [z, wide, low, high, box_] = span(keys, v);
-            let (x, y) = rib(u, wide, low, high, box_);
-            Vec3::new(side * 0.70 + x, y, z)
+    // The body in one piece, on a sill of bare carbon.
+    let form = |u: f32, v: f32| cut_hull(u, along(v));
+    let shade = |u: f32, v: f32| hull(u, along(v));
+    let sill = 0.12;
+    patch(&mut m.paint, Patch { shade: &shade, u: (sill, 1.0), ..whole(&form, (44, 100)) }, color);
+    patch(&mut m.carbon, Patch { shade: &shade, u: (0.0, sill), ..whole(&form, (4, 100)) }, carbon);
+    let on_hull = |u: (f32, f32), v: (f32, f32), steps, lift| Patch { u, v, lift, ..whole(&hull, steps) };
+    // The wheel houses.
+    for w in [-WHEEL_Z as f32, WHEEL_Z as f32] {
+        let house = move |u: f32, v: f32| {
+            let a = (v * 1.3 - 0.15) * std::f32::consts::PI;
+            Vec3::new(0.74 + 0.235 * u, HUB + a.sin() * (ARCH + 0.004), w - a.cos() * (ARCH + 0.004))
         };
-        patch(&mut m.paint, Patch { u: (0.42, 1.0), ..whole(&outer, (14, 30)) }, color);
-        patch(&mut m.carbon, Patch { u: (0.0, 0.42), ..whole(&outer, (8, 30)) }, carbon);
-        patch(&mut m.paint, Patch { u: (0.45, 0.50), v: (0.05, 1.0), lift: 0.003, ..whole(&outer, (3, 26)) }, cream);
-        for s in [-1.0f32, 1.0] {
-            let x = s * 0.70;
-            m.carbon.quad(
-                [Vec3::new(x - 0.13, -0.27, -0.665), Vec3::new(x - 0.13, 0.03, -0.665), Vec3::new(x + 0.13, 0.03, -0.665), Vec3::new(x + 0.13, -0.27, -0.665)],
-                LinearRgba::rgb(0.002, 0.002, 0.002),
-            );
-            // The top of the pod runs on to the tub.
-            m.paint.cuboid(Transform::from_xyz(s * 0.62, 0.05, 0.25), Vec3::new(0.24, 0.17, 1.6), color);
-        }
+        patch(&mut m.carbon, Patch { inside: true, ..whole(&house, (1, 28)) }, black);
+        let lip = move |u: f32, v: f32| {
+            let a = v * std::f32::consts::PI;
+            let z = w - a.cos() * ARCH;
+            let edge = cut_hull(0.0, z.clamp(w - ARCH + 1e-3, w + ARCH - 1e-3));
+            Vec3::new(edge.x + 0.006, HUB + a.sin() * (ARCH + 0.022 * u), z)
+        };
+        patch(&mut m.carbon, Patch { lift: 0.004, ..whole(&lip, (1, 28)) }, carbon);
     }
 
-    for (keys, wheel, front) in [(&FRONT, -WHEEL_Z as f32, true), (&REAR, WHEEL_Z as f32, false)] {
-        let form = move |u: f32, v: f32| guard(keys, wheel, u, v);
-        patch(&mut m.paint, whole(&form, (22, 64)), color);
-        patch(&mut m.carbon, Patch { lift: -0.012, inside: true, ..whole(&form, (16, 64)) }, black);
-        // A cream line along the ridge.
-        patch(&mut m.paint, Patch { u: (0.345, 0.40), v: (0.30, 1.0), lift: 0.003, ..whole(&form, (3, 40)) }, if front { cream } else { color });
-        // Slots that let the air out over the wheel.
-        for i in 0..4 {
-            let v = (if front { 0.52 } else { 0.44 }) + i as f32 * 0.026;
-            patch(&mut m.carbon, Patch { u: (0.44, 0.64), v: (v, v + 0.013), lift: 0.003, ..whole(&form, (6, 1)) }, black);
-        }
-        if front {
-            patch(&mut m.glass, Patch { u: (0.20, 0.67), v: (0.075, 0.235), lift: 0.004, ..whole(&form, (12, 8)) }, black);
-            for i in 0..3 {
-                let v = 0.105 + i as f32 * 0.042;
-                patch(&mut m.head, Patch { u: (0.26, 0.60), v: (v, v + 0.013), lift: 0.008, ..whole(&form, (10, 1)) }, LinearRgba::WHITE);
-            }
-        }
+    // The nose and the tail are closed by dark panels with a painted rim.
+    let mouth = |u: f32, v: f32| {
+        let p = hull(1.0 - u, NOSE);
+        let to = Vec3::new(p.x.min(0.60) * 0.9, -0.275, NOSE + 0.05);
+        let mid = p.lerp(to, v);
+        Vec3::new(mid.x, mid.y, NOSE + bow(mid.x, NOSE) + if v > 0.2 { 0.05 } else { -0.012 * (v * 5.0 * std::f32::consts::PI).sin() + 0.05 * (v * 5.0) })
+    };
+    patch(&mut m.paint, Patch { v: (0.0, 0.22), ..whole(&mouth, (40, 6)) }, color);
+    patch(&mut m.carbon, Patch { v: (0.2, 1.0), ..whole(&mouth, (40, 5)) }, black);
+    for y in [-0.315, -0.265, -0.215] {
+        let slat = |u: f32, v: f32| {
+            let x = 0.76 * (1.0 - u);
+            Vec3::new(x, y + 0.010 * v, NOSE + 0.030 + bow(x, NOSE) + 0.02 * v)
+        };
+        patch(&mut m.carbon, Patch { lift: 0.0, inside: true, ..whole(&slat, (16, 1)) }, LinearRgba::rgb(0.05, 0.052, 0.056));
+    }
+    let back = |u: f32, v: f32| {
+        let p = hull(u, TAIL);
+        let to = Vec3::new(p.x.min(0.80), 0.10, 0.0);
+        let mid = p.lerp(to, v);
+        let t = (v / 0.16).min(1.0);
+        Vec3::new(mid.x, mid.y, TAIL + bow(mid.x, TAIL) + 0.022 * (t * std::f32::consts::PI).sin() - 0.05 * t * t)
+    };
+    patch(&mut m.paint, Patch { v: (0.0, 0.16), ..whole(&back, (44, 6)) }, color);
+    patch(&mut m.carbon, Patch { v: (0.16, 1.0), ..whole(&back, (44, 5)) }, black);
+
+    // Glass all around, then the roof, its long arch and the engine cover over it.
+    let on_cabin = |u: (f32, f32), v: (f32, f32), steps, lift| Patch { u, v, lift, ..whole(&cabin, steps) };
+    patch(&mut m.glass, on_cabin((0.0, 1.0), (-0.98, 0.86), (20, 40), 0.0), black);
+    patch(&mut m.paint, on_cabin((0.0, 1.0), (0.84, 2.05), (20, 26), 0.003), color);
+    patch(&mut m.paint, on_cabin((0.42, 0.53), (-0.96, 0.86), (4, 40), 0.005), color);
+    patch(&mut m.paint, on_cabin((0.53, 1.0), (0.02, 0.86), (12, 20), 0.005), color);
+    for i in 0..6 {
+        let z = 0.96 + i as f32 * 0.095;
+        patch(&mut m.carbon, on_cabin((0.60, 1.0), (z, z + 0.050), (8, 2), 0.006), black);
     }
 
-    // Nose plate with its small fins.
+    // A stripe from nose to tail with a thin line beside it.
+    for (from, to) in [(0.955, 1.0), (0.915, 0.93)] {
+        patch(&mut m.paint, on_hull((from, to), (NOSE + 0.02, -0.96), (3, 30), 0.003), cream);
+    }
+    for (from, to) in [(0.885, 1.0), (0.79, 0.825)] {
+        patch(&mut m.paint, on_cabin((from, to), (0.05, 0.93), (4, 20), 0.008), cream);
+    }
+
+    // Joints of the doors and the bonnet.
+    for z in [-0.72, 0.36] {
+        patch(&mut m.carbon, on_hull((0.14, 0.60), (z, z + 0.007), (20, 1), 0.002), black);
+    }
+    patch(&mut m.carbon, on_hull((0.725, 0.732), (-2.0, -0.95), (1, 24), 0.002), black);
+    // Air for the engine goes in behind the doors, and out behind the front wheels.
+    let intake = |u: f32, v: f32| hull(0.20 + 0.27 * u, (0.40 + 0.16 * u) + (0.27 - 0.13 * u) * v);
+    patch(&mut m.carbon, Patch { lift: 0.004, ..whole(&intake, (10, 8)) }, black);
+    let gill = |u: f32, v: f32| hull(0.17 + 0.20 * u, (-0.80 - 0.05 * u) + 0.10 * v - 0.02);
+    patch(&mut m.carbon, Patch { lift: 0.004, ..whole(&gill, (8, 3)) }, black);
+    for i in 0..4 {
+        let z = -1.42 + i as f32 * 0.075;
+        patch(&mut m.carbon, on_hull((0.545, 0.66), (z, z + 0.038), (6, 2), 0.004), black);
+    }
+
+    // Slim lamps that run back along the shoulders.
+    let lamp = |u: f32, v: f32| hull(0.44 + 0.20 * u, -2.10 + 0.10 * u + (0.30 - 0.14 * u) * v);
+    patch(&mut m.glass, Patch { lift: 0.004, ..whole(&lamp, (10, 10)) }, black);
+    let blade = |u: f32, v: f32| lamp(0.10 + 0.78 * u, 0.12 + 0.16 * v);
+    patch(&mut m.head, Patch { lift: 0.008, ..whole(&blade, (10, 2)) }, LinearRgba::WHITE);
+    let hook = |u: f32, v: f32| lamp(0.10 + 0.12 * u, 0.12 + 0.70 * v);
+    patch(&mut m.head, Patch { lift: 0.008, ..whole(&hook, (2, 8)) }, LinearRgba::WHITE);
+
+    // One line of light across the tail, with hooks at its ends.
+    let tail = |x: f32, y: f32| Vec3::new(x, y, TAIL + bow(x, TAIL) - 0.018);
+    let bar = |u: f32, v: f32| tail(0.90 * (1.0 - v), 0.232 + 0.026 * u);
+    patch(&mut m.tail, whole(&bar, (1, 24)), LinearRgba::WHITE);
+    let hooks = |u: f32, v: f32| tail(0.90 - 0.026 * v, 0.095 + 0.14 * u);
+    patch(&mut m.tail, whole(&hooks, (4, 1)), LinearRgba::WHITE);
+
+    // The lip under the nose and the floor.
     let plate = |u: f32, v: f32| {
-        let x = 1.0 - u;
-        let front = -2.40 + 0.20 * x.abs().powf(2.6);
-        Vec3::new(x, -0.375 + 0.012 * (1.0 - v), front + v * (0.62 - 0.2 * x.abs().powf(2.6)))
+        let x = 0.93 * (1.0 - u);
+        Vec3::new(x, -0.385 + 0.010 * (1.0 - v), -2.27 + 0.30 * x * x + v * (0.53 - 0.30 * x * x))
     };
     patch(&mut m.carbon, whole(&plate, (18, 4)), carbon);
     patch(&mut m.carbon, Patch { lift: -0.022, inside: true, ..whole(&plate, (18, 4)) }, carbon);
-    let rim = |u: f32, v: f32| plate(u, 0.0) + Vec3::Y * (v - 0.5) * 0.026;
+    let rim = |u: f32, v: f32| plate(u, 0.0) + Vec3::Y * (v - 0.5) * 0.024;
     patch(&mut m.paint, Patch { lift: 0.002, ..whole(&rim, (18, 1)) }, cream);
-    m.carbon.cuboid(Transform::from_xyz(0.0, -0.385, 0.0), Vec3::new(1.72, 0.03, 3.4), carbon);
-
+    m.carbon.cuboid(Transform::from_xyz(0.0, -0.385, 0.0), Vec3::new(1.70, 0.03, 3.4), carbon);
     for s in [-1.0f32, 1.0] {
-        let tilt = Quat::from_rotation_z(s * 0.12) * Quat::from_rotation_x(0.30);
-        m.carbon.cuboid(Transform::from_xyz(s * 1.03, -0.16, -1.98).with_rotation(tilt), Vec3::new(0.16, 0.012, 0.30), carbon);
-        m.carbon.cuboid(Transform::from_xyz(s * 1.01, -0.345, 0.25), Vec3::new(0.10, 0.05, 1.7), carbon);
-        // Mirrors.
-        m.carbon.tube(Vec3::new(s * 0.40, 0.30, -0.52), Vec3::new(s * 0.70, 0.40, -0.60), 0.013, carbon);
-        m.paint.lathe(Vec3::new(s * 0.72, 0.41, -0.70), Vec3::new(s * 0.72, 0.41, -0.54), &[(0.0, 0.01), (0.25, 0.055), (0.75, 0.075), (1.0, 0.07)], 14, |_| color);
-        m.glass.lathe(Vec3::new(s * 0.72, 0.41, -0.545), Vec3::new(s * 0.72, 0.41, -0.535), &[(0.0, 0.066), (1.0, 0.0)], 14, |_| grey);
-        // Exhausts.
-        let pipe = Vec3::new(s * 0.17, 0.065, 2.11);
-        m.carbon.lathe(pipe, pipe + Vec3::Z * 0.17, &[(0.0, 0.075), (1.0, 0.075), (0.98, 0.058), (0.2, 0.055)], 18, |k| if k < 2 { LinearRgba::rgb(0.30, 0.29, 0.28) } else { LinearRgba::rgb(0.004, 0.004, 0.004) });
-        // The outer end of each rear light turns down along the guard.
-        m.tail.cuboid(Transform::from_xyz(s * 0.985, 0.075, 2.205), Vec3::new(0.034, 0.17, 0.03), LinearRgba::WHITE);
+        m.carbon.cuboid(Transform::from_xyz(s * 0.915, -0.375, 0.0), Vec3::new(0.10, 0.022, 1.74), carbon);
+        // Mirrors on thin arms.
+        m.carbon.tube(Vec3::new(s * 0.56, 0.30, -0.52), Vec3::new(s * 0.80, 0.375, -0.58), 0.012, carbon);
+        m.paint.lathe(Vec3::new(s * 0.84, 0.385, -0.70), Vec3::new(s * 0.84, 0.385, -0.55), &[(0.0, 0.008), (0.25, 0.042), (0.75, 0.060), (1.0, 0.056)], 14, |_| color);
+        m.glass.lathe(Vec3::new(s * 0.84, 0.385, -0.552), Vec3::new(s * 0.84, 0.385, -0.545), &[(0.0, 0.053), (1.0, 0.0)], 14, |_| black);
+        let end = EXHAUST * Vec3::new(s, 1.0, 1.0);
+        m.carbon.lathe(end - Vec3::Z * 0.16, end, &[(0.0, 0.078), (1.0, 0.078), (0.98, 0.062), (0.2, 0.058), (0.21, 0.0)], 22, |k| if k < 2 { steel } else { LinearRgba::rgb(0.003, 0.003, 0.003) });
     }
 
-    // The back: a dark panel, the light bar and the fins of the diffuser.
-    m.carbon.cuboid(Transform::from_xyz(0.0, 0.065, 2.14), Vec3::new(2.05, 0.23, 0.10), black);
-    for i in 0..9 {
-        // Ribs of the grille between the lights.
-        let y = -0.020 + i as f32 * 0.0165;
-        m.carbon.cuboid(Transform::from_xyz(0.0, y, 2.192), Vec3::new(1.86, 0.005, 0.016), grey);
-    }
-    m.carbon.cuboid(Transform::from_xyz(0.0, 0.192, 2.13), Vec3::new(2.06, 0.034, 0.21), carbon);
-    m.tail.cuboid(Transform::from_xyz(0.0, 0.150, 2.215), Vec3::new(1.90, 0.030, 0.03), LinearRgba::WHITE);
-    let ramp = [Vec3::new(-0.70, -0.37, 1.45), Vec3::new(0.70, -0.37, 1.45), Vec3::new(0.90, -0.055, 2.20), Vec3::new(-0.90, -0.055, 2.20)];
+    // The diffuser rises to the tail.
+    let ramp = [Vec3::new(-0.62, -0.38, 1.45), Vec3::new(0.62, -0.38, 1.45), Vec3::new(0.62, -0.115, 2.10), Vec3::new(-0.62, -0.115, 2.10)];
     m.carbon.quad(ramp, carbon);
     m.carbon.quad([ramp[3], ramp[2], ramp[1], ramp[0]], carbon);
     for i in 0..6 {
-        let x = -0.60 + i as f32 * 0.24;
-        let end = if i == 0 || i == 5 { 0.05 } else { 0.0 };
+        let x = -0.61 + i as f32 * 0.244;
         m.carbon.hexa(
             [
-                Vec3::new(x - 0.008, -0.30 - end, 2.10), Vec3::new(x + 0.008, -0.30 - end, 2.10), Vec3::new(x + 0.008, -0.38, 1.50), Vec3::new(x - 0.008, -0.38, 1.50),
-                Vec3::new(x - 0.008, -0.05, 2.20), Vec3::new(x + 0.008, -0.05, 2.20), Vec3::new(x + 0.008, -0.33, 1.50), Vec3::new(x - 0.008, -0.33, 1.50),
+                Vec3::new(x - 0.008, -0.235, 2.06), Vec3::new(x + 0.008, -0.235, 2.06), Vec3::new(x + 0.008, -0.385, 1.50), Vec3::new(x - 0.008, -0.385, 1.50),
+                Vec3::new(x - 0.008, -0.10, 2.14), Vec3::new(x + 0.008, -0.10, 2.14), Vec3::new(x + 0.008, -0.34, 1.50), Vec3::new(x - 0.008, -0.34, 1.50),
             ],
             carbon,
         );
     }
 
-    // Fin from the roof to the wing.
-    {
-        let fin = [(0.75, 0.53), (1.15, 0.665), (1.90, 0.70), (2.10, 0.66), (2.05, 0.24), (1.2, 0.30)];
-        let v = |i: usize, x: f32| Vec3::new(x, fin[i].1, fin[i].0);
-        for i in 1..5 {
-            m.paint.triangle([v(0, 0.010), v(i, 0.010), v(i + 1, 0.010)], color);
-            m.paint.triangle([v(0, -0.010), v(i + 1, -0.010), v(i, -0.010)], color);
-        }
-        m.paint.quad([v(0, -0.010), v(0, 0.010), v(1, 0.010), v(1, -0.010)], color);
-        m.paint.quad([v(1, -0.010), v(1, 0.010), v(2, 0.010), v(2, -0.010)], color);
-    }
-    // The wing hangs from two necks. Its outline is round in front and thin behind.
-    let foil = |z: f32, y: f32, long: f32, tilt: f32| {
-        move |u: f32, v: f32| {
-            let a = v * std::f32::consts::TAU;
-            let along = 0.5 - 0.5 * a.cos();
-            let thick = 0.055 * along.sqrt() * (1.0 - along) * a.sin().signum();
-            let camber = -0.07 * (1.0 - (2.0 * along - 1.0).powi(2));
-            let (z0, y0) = ((along - 0.5) * long, (thick * 1.4 + camber) * long / 0.4);
-            Vec3::new((1.0 - u) * 0.97, y + y0 * tilt.cos() + z0 * tilt.sin(), z + z0 * tilt.cos() - y0 * tilt.sin())
-        }
+    // A slim blade over the tail on two fins. It stays below the roof, so it hides nothing from behind.
+    let wing = |u: f32, v: f32| {
+        let x = 0.90 * (1.0 - u);
+        let a = v * std::f32::consts::TAU;
+        let back = 0.5 - 0.5 * a.cos();
+        let y = 0.040 * back.sqrt() * (1.0 - back) * a.sin().signum() - 0.018 * (1.0 - (2.0 * back - 1.0).powi(2)) + 0.035 * back;
+        let drop = 0.10 * smoothstep(0.70, 0.90, x);
+        Vec3::new(x, 0.545 + y - drop, 1.86 + 0.25 * back - 0.13 * x * x)
     };
-    let (main, flap) = (foil(1.92, 0.74, 0.40, 0.12), foil(2.17, 0.825, 0.17, 0.55));
-    patch(&mut m.paint, whole(&main, (6, 28)), cream);
-    patch(&mut m.carbon, whole(&flap, (6, 20)), carbon);
+    patch(&mut m.carbon, whole(&wing, (24, 28)), carbon);
+    let edge = |u: f32, v: f32| wing(u, 0.5) + Vec3::Y * (0.5 - v) * 0.014 + Vec3::Z * 0.004;
+    patch(&mut m.paint, whole(&edge, (24, 1)), cream);
     for s in [-1.0f32, 1.0] {
-        let end = [(1.66, 0.60), (1.70, 0.86), (2.02, 0.92), (2.30, 0.92), (2.30, 0.74), (2.16, 0.56), (1.80, 0.54)];
-        let v = |i: usize, x: f32| Vec3::new(s * x, end[i].1, end[i].0);
-        for i in 1..6 {
-            let (a, b) = if s > 0.0 { (i, i + 1) } else { (i + 1, i) };
-            m.paint.triangle([v(0, 0.985), v(a, 0.985), v(b, 0.985)], color);
-            m.paint.triangle([v(0, 0.967), v(b, 0.967), v(a, 0.967)], cream);
-        }
-        for i in 0..7 {
-            let j = (i + 1) % 7;
-            let q = [v(i, 0.967), v(i, 0.985), v(j, 0.985), v(j, 0.967)];
-            m.paint.quad(if s < 0.0 { q } else { [q[3], q[2], q[1], q[0]] }, color);
-        }
-        let neck = [Vec3::new(s * 0.30, 0.20, 1.78), Vec3::new(s * 0.30, 0.58, 1.70), Vec3::new(s * 0.30, 0.84, 1.76), Vec3::new(s * 0.30, 0.83, 1.90)];
-        for pair in neck.windows(2) {
-            let at = (pair[0] + pair[1]) / 2.0;
-            let turn = Quat::from_rotation_arc(Vec3::Y, (pair[1] - pair[0]).normalize());
-            m.carbon.cuboid(Transform::from_translation(at).with_rotation(turn), Vec3::new(0.022, pair[0].distance(pair[1]) + 0.02, 0.10), carbon);
-        }
+        let x = s * 0.56;
+        m.carbon.hexa(
+            [
+                Vec3::new(x - 0.009, 0.30, 2.05), Vec3::new(x + 0.009, 0.30, 2.05), Vec3::new(x + 0.009, 0.30, 1.72), Vec3::new(x - 0.009, 0.30, 1.72),
+                Vec3::new(x - 0.009, 0.545, 2.02), Vec3::new(x + 0.009, 0.545, 2.02), Vec3::new(x + 0.009, 0.545, 1.86), Vec3::new(x - 0.009, 0.545, 1.86),
+            ],
+            carbon,
+        );
     }
     m
 }
