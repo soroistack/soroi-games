@@ -8,6 +8,7 @@ use bevy::render::render_resource::AsBindGroup;
 use bevy::shader::ShaderRef;
 use tenths_sim::car::{GRAVITY, RIDE, WHEEL_R, WHEELS};
 
+use crate::boost::{self, Glow};
 use crate::car_model::{self, Model};
 use crate::game::{Drive, GhostOf, Screen, Seat, Seen};
 use crate::library::{Library, Trace};
@@ -79,8 +80,12 @@ struct Spinning {
     turned: f32,
 }
 
+/// Behind an exhaust, or the shine of both on the road.
 #[derive(Component)]
-struct Flame;
+enum Flame {
+    Fire,
+    Shine,
+}
 
 /// The dark under the car, where no light from the sky gets.
 #[derive(Component)]
@@ -100,14 +105,14 @@ struct Kit {
     body: [Handle<Mesh>; 4],
     /// Tyre, rim, disc and caliper.
     wheel: [Handle<Mesh>; 4],
-    cone: Handle<Mesh>,
+    fire: Handle<Mesh>,
+    pool: Handle<Mesh>,
     dark: Handle<Mesh>,
     gloss: Handle<StandardMaterial>,
     carbon: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
     rubber: Handle<StandardMaterial>,
     metal: Handle<StandardMaterial>,
-    flame: Handle<StandardMaterial>,
     shade: Handle<StandardMaterial>,
     ghost: Handle<Hologram>,
 }
@@ -118,6 +123,9 @@ struct Looks {
     head: Handle<StandardMaterial>,
     tail: Handle<StandardMaterial>,
     disc: Handle<StandardMaterial>,
+    flame: Handle<Glow>,
+    /// How strong the fire burns, 0 to 1.
+    fire: f32,
     last_vel: Vec3,
     heat: f32,
     steer: f32,
@@ -149,11 +157,6 @@ fn spawn(
     let glass = materials.add(StandardMaterial { perceptual_roughness: 0.05, reflectance: 0.7, ..default() });
     let rubber = materials.add(StandardMaterial { perceptual_roughness: 0.86, reflectance: 0.3, ..default() });
     let metal = materials.add(StandardMaterial { perceptual_roughness: 0.28, metallic: 0.9, ..default() });
-    let flame = materials.add(StandardMaterial {
-        base_color: Color::BLACK,
-        emissive: LinearRgba::rgb(0.35, 0.75, 1.0) * 22.0,
-        ..default()
-    });
     let ghost = holograms.add(Hologram { color: LinearRgba::WHITE });
 
     let paint = PAINT.map(|color| meshes.add(car_model::car(color).paint.mesh()));
@@ -161,7 +164,7 @@ fn spawn(
     let body = [b, c, d, e].map(|s| meshes.add(s.mesh()));
     let wheel = car_model::wheel();
     let wheel = [wheel.tyre, wheel.rim, wheel.disc, wheel.caliper].map(|s| meshes.add(s.mesh()));
-    let cone = meshes.add(Cone { radius: 0.05, height: 1.0 }.mesh().resolution(12).build().rotated_by(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)).translated_by(Vec3::Z * 0.5));
+    let (fire, pool) = (meshes.add(boost::fire()), meshes.add(boost::pool()));
 
     let mut dark = Shape::default();
     let points: Vec<(Vec3, Vec3, LinearRgba, Vec2)> = (0..21 * 13)
@@ -179,7 +182,7 @@ fn spawn(
     commands.spawn((GhostRoot, Transform::default(), Visibility::Hidden)).with_children(|p| {
         light_car(p, &paint[0], &body, &wheel[0], &ghost, GhostWheel);
     });
-    commands.insert_resource(Kit { paint, body, wheel, cone, dark, gloss, carbon, glass, rubber, metal, flame, shade, ghost });
+    commands.insert_resource(Kit { paint, body, wheel, fire, pool, dark, gloss, carbon, glass, rubber, metal, shade, ghost });
 }
 
 /// The shape of a car as a hologram. `mark` gets 0 to 3 for the wheels and 4 for the rest.
@@ -212,6 +215,7 @@ fn build(
     kit: Res<Kit>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut holograms: ResMut<Assets<Hologram>>,
+    mut glows: ResMut<Assets<Glow>>,
 ) {
     for (entity, seat) in &seats {
         let no = seat.no;
@@ -220,6 +224,7 @@ fn build(
         let tail = materials.add(lamp(0.4, 0.01, 0.01));
         let disc = materials.add(StandardMaterial { perceptual_roughness: 0.35, metallic: 0.8, ..default() });
         let light = holograms.add(Hologram { color: (PAINT[seat.paint] * 2.2).with_alpha(0.7) });
+        let flame = glows.add(Glow { color: LinearRgba::NONE });
         let paint = &kit.paint[seat.paint];
         let [carbon, glass, front, back] = &kit.body;
         let [tyre, rim, plate, caliper] = &kit.wheel;
@@ -228,12 +233,14 @@ fn build(
         };
         commands.entity(entity).with_children(|p| {
             p.spawn((part(&kit.dark, &kit.shade), Underside, NotShadowCaster));
+            let burning = |mesh: &Handle<Mesh>| (Of(no), Skin::Solid, Mesh3d(mesh.clone()), MeshMaterial3d(flame.clone()), RenderLayers::layer(no + 1), NotShadowCaster);
+            p.spawn((burning(&kit.pool), Flame::Shine, Transform::from_xyz(0.0, 0.05 - RIDE as f32, 3.1).with_scale(Vec3::new(1.5, 1.0, 2.2))));
             p.spawn((Of(no), Body::default())).with_children(|p| {
                 for (mesh, material) in [(paint, &kit.gloss), (carbon, &kit.carbon), (glass, &kit.glass), (front, &head), (back, &tail)] {
                     p.spawn(part(mesh, material));
                 }
                 for side in [-1.0, 1.0] {
-                    p.spawn((part(&kit.cone, &kit.flame), Flame, Transform::from_translation(car_model::EXHAUST * Vec3::new(side, 1.0, 1.0)), NotShadowCaster));
+                    p.spawn((burning(&kit.fire), Flame::Fire, Transform::from_translation(car_model::EXHAUST * Vec3::new(side, 1.0, 1.0) - Vec3::Z * 0.05)));
                 }
             });
             for index in 0..4 {
@@ -254,7 +261,7 @@ fn build(
                 light_car(p, paint, &kit.body, tyre, &light, |_| (Of(no), Skin::Light, RenderLayers::none()));
             });
         });
-        commands.entity(entity).insert(Looks { head, tail, disc, last_vel: Vec3::ZERO, heat: 0.0, steer: 0.0 });
+        commands.entity(entity).insert(Looks { head, tail, disc, flame, fire: 0.0, last_vel: Vec3::ZERO, heat: 0.0, steer: 0.0 });
     }
 }
 
@@ -290,12 +297,13 @@ fn place_car(
     time: Res<Time>,
     now: Res<Now>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut glows: ResMut<Assets<Glow>>,
     mut seats: Query<(&Seat, &Seen, &mut Looks, &mut Transform), (Without<Body>, Without<Mount>, Without<Spinning>, Without<Flame>, Without<Underside>)>,
     mut unders: Query<(&Of, &mut Transform, &mut Visibility), (With<Underside>, Without<Body>, Without<Mount>, Without<Spinning>, Without<Flame>)>,
     mut bodies: Query<(&Of, &mut Body, &mut Transform), (Without<Mount>, Without<Spinning>, Without<Flame>)>,
     mut mounts: Query<(&Of, &Mount, &mut Transform), (Without<Spinning>, Without<Flame>)>,
     mut spinning: Query<(&Of, &mut Spinning, &mut Transform), Without<Flame>>,
-    mut flames: Query<(&Of, &mut Transform, &mut Visibility), With<Flame>>,
+    mut flames: Query<(&Of, &Flame, &mut Transform, &mut Visibility)>,
 ) {
     let dt = time.delta_secs().max(1e-4);
     for (seat, seen, mut looks, mut root) in &mut seats {
@@ -307,7 +315,7 @@ fn place_car(
         let push = seen.rot.inverse() * ((seen.vel - looks.last_vel) / dt).clamp_length_max(60.0);
         looks.last_vel = seen.vel;
         let grounded = car.grounded() >= 3;
-        let want = if grounded { Vec2::new(-push.x * 0.0019, -push.z * 0.0017) } else { Vec2::ZERO };
+        let want = if grounded { Vec2::new(-push.x * 0.0025, -push.z * 0.0021) } else { Vec2::ZERO };
         // The body hangs on soft springs, so it leans in, comes back and settles.
         let Some((_, mut body, mut transform)) = bodies.iter_mut().find(|(of, ..)| of.0 == seat.no) else { continue };
         let pull = (want - body.lean) * 190.0 - body.speed * 17.0;
@@ -360,11 +368,22 @@ fn place_car(
         glow(&looks.tail, LinearRgba::rgb(1.0, 0.030, 0.015) * if seen.brake { 16.0 } else { 1.6 });
         glow(&looks.head, LinearRgba::rgb(1.0, 0.95, 0.85) * (2.5 + now.lamps));
         glow(&looks.disc, LinearRgba::rgb(1.0, 0.16, 0.02) * looks.heat.powi(2) * 9.0);
-        for (i, (_, mut transform, mut visible)) in flames.iter_mut().filter(|(of, ..)| of.0 == seat.no).enumerate() {
-            *visible = if car.boost > 0.0 { Visibility::Inherited } else { Visibility::Hidden };
-            let flicker = 0.75 + 0.5 * fastrand::f32();
-            let long = (0.35 + car.boost as f32 * 1.9) * flicker;
-            transform.scale = Vec3::new(1.2, 1.2, long + i as f32 * 0.02);
+
+        // Blue fire from a boost pad, a smaller orange one from the shove after a slide.
+        let want = if car.boost > 0.0 { 1.0 } else { car.shove as f32 * 0.6 };
+        looks.fire += (want - looks.fire) * (1.0 - (-dt * if want > looks.fire { 26.0 } else { 7.0 }).exp());
+        let fire = looks.fire;
+        if let Some(mut glow) = glows.get_mut(&looks.flame) {
+            let color = if car.boost > 0.0 { rgb(0.02, 0.74, 1.0) } else if car.shove > 0.0 { rgb(1.0, 0.45, 0.10) } else { glow.color };
+            glow.color = color.with_alpha(fire * (1.5 + now.lamps * 0.1));
+        }
+        for (_, flame, mut transform, mut visible) in flames.iter_mut().filter(|(of, ..)| of.0 == seat.no) {
+            let on = fire > 0.03 && (matches!(flame, Flame::Fire) || car.grounded() == 4);
+            *visible = if on { Visibility::Inherited } else { Visibility::Hidden };
+            if matches!(flame, Flame::Fire) {
+                let wide = 0.75 + 0.55 * fire;
+                transform.scale = Vec3::new(wide, wide, (0.35 + 1.25 * fire) * (0.90 + 0.2 * fastrand::f32()));
+            }
         }
     }
 }

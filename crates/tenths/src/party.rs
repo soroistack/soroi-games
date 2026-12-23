@@ -348,7 +348,7 @@ fn race(
         for _ in 0..steps {
             if let Some(player) = &mut party.players[who] {
                 if let Hand::Auto(bot) = &mut player.hand {
-                    let style = Style { nerve: 37.0 - who as f64 * 2.5, cut: 0.6 - who as f64 * 0.15 };
+                    let style = Style { nerve: 37.0 - who as f64 * 2.5, cut: 0.6 - who as f64 * 0.15, slide: 1.3 };
                     player.input = bot.get_or_insert_with(|| Box::new(Bot::new(&entry.track, style))).drive(&seat.race);
                 }
                 input = player.input;
@@ -505,7 +505,7 @@ mod tests {
         phones[0].say("tap\t0");
         wait(&mut app, "start", |w| w.resource::<Party>().phase == Phase::Racing(None));
         let track = app.world().resource::<Library>().current().unwrap().track.clone();
-        let mut bots = [38.0, 26.0].map(|nerve| Bot::new(&track, Style { nerve, cut: 0.0 }));
+        let mut bots = [38.0, 26.0].map(|nerve| Bot::new(&track, Style { nerve, cut: 0.0, slide: 0.0 }));
         let mut dropped = false;
         for _ in 0..60 * 90 {
             let races: Vec<_> = {

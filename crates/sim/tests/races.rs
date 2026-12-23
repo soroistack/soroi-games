@@ -35,7 +35,7 @@ fn keys_are_enough_for_every_track() {
 }
 
 fn finishes_on_keys(track: &Track, nerve: f64, cut: f64) -> bool {
-    let mut bot = Bot::new(track, Style { nerve, cut });
+    let mut bot = Bot::new(track, Style { nerve, cut, slide: 0.0 });
     let mut race = Race::new(track);
     let mut steer = 0;
     while race.finished.is_none() && race.ticks < 90 * HZ && !race.events.contains(&Event::Respawn)
@@ -62,8 +62,9 @@ fn a_run_replays_exactly_after_saving() {
         let (run, race) = bot::attempt(
             &track,
             Style {
-                nerve: 35.0,
+                nerve: 40.0,
                 cut: 0.6,
+                slide: 1.3,
             },
         )
         .expect("finishes");
@@ -91,8 +92,9 @@ fn the_rules_have_not_changed() {
             bot::attempt(
                 &t,
                 Style {
-                    nerve: 35.0,
+                    nerve: 40.0,
                     cut: 0.6,
+                    slide: 1.3,
                 },
             )
             .expect("finishes")
@@ -107,7 +109,7 @@ fn the_rules_have_not_changed() {
     });
     assert_eq!(
         (times, today.time),
-        (vec![18_489, 30_813, 29_568, 28_013, 29_318], 27_667)
+        (vec![17_862, 27_249, 28_205, 26_967, 27_187], 27_703)
     );
 }
 
@@ -145,6 +147,7 @@ fn falling_off_brings_the_car_back_to_the_last_checkpoint() {
         Style {
             nerve: 28.0,
             cut: 0.0,
+            slide: 0.0,
         },
     );
     let mut race = Race::new(&track);

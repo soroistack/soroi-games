@@ -85,7 +85,7 @@ impl Entry {
         let share = match medal {
             Medal::Bronze => 1.35,
             Medal::Silver => 1.15,
-            Medal::Gold => 1.05,
+            Medal::Gold => 1.07,
             Medal::Apex => 0.99,
         };
         (self.pilot.run.time as f64 * share) as u32
@@ -138,8 +138,9 @@ impl Library {
                     bot::attempt(
                         &track,
                         bot::Style {
-                            nerve: 38.0,
+                            nerve: 47.0,
                             cut: 0.6,
+                            slide: 1.3,
                         },
                     )
                     .and_then(|(r, _)| Trace::new(r, &track))

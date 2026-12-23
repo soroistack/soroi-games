@@ -30,8 +30,9 @@ impl Plugin for FxPlugin {
         app.add_plugins(MaterialPlugin::<Smoke>::default())
             .init_resource::<Marks>()
             .init_resource::<Bits>()
+            .init_resource::<Trails>()
             .add_systems(Startup, setup)
-            .add_systems(Update, ((emit, fly, draw).chain(), mark_road, wipe_marks, match_light));
+            .add_systems(Update, ((emit, fly, trail, draw).chain(), mark_road, wipe_marks, match_light));
     }
 }
 
@@ -87,6 +88,12 @@ struct Bit {
 
 #[derive(Resource, Default)]
 struct Bits(Vec<Bit>);
+
+/// Lines of light that the ends of the tail lamps leave when something pushes the car: place of both, age, strength.
+#[derive(Resource, Default)]
+struct Trails([VecDeque<([Vec3; 2], f32, f32)>; SEATS]);
+
+const TRAIL: f32 = 0.34;
 
 /// Bits face the eye that looks at them, so every view has its own.
 #[derive(Component)]
@@ -222,7 +229,7 @@ fn emit_one(
     let white = |a: f32| LinearRgba::new(0.80, 0.80, 0.82, a);
 
     // Smoke grows with how far the car slides and how hard the tyres rub.
-    let rub = car.drift as f32 * smoothstep(6.0, 22.0, seen.speed) * (0.55 + (car.slip() as f32).abs() * 1.3).min(1.25);
+    let rub = car.drift as f32 * smoothstep(6.0, 22.0, seen.speed) * (0.45 + (car.slip() as f32).abs() * 2.2).min(1.4);
     for _ in 0..rounds {
         for i in [2, 3] {
             if !car.wheels[i].touching {
@@ -230,9 +237,10 @@ fn emit_one(
             }
             // Spread over the way since the last one, or fast smoke turns into a string of beads.
             let at = wheel_contact(seen, seat, i) - seen.vel * fastrand::f32() / 60.0 + scatter(0.25);
-            if fastrand::f32() < rub * 1.1 {
-                let vel = seen.vel * between(0.10, 0.45) + up * between(0.4, 1.8) + scatter(2.6);
-                let mut one = puff(at + up * 0.15, vel, (0.45, between(1.7, 3.4)), between(0.7, 1.5), white(0.30 * rub.min(1.0)));
+            if fastrand::f32() < rub * 1.7 {
+                // The car drags its smoke along, or it would be past the eye before you see it.
+                let vel = seen.vel * between(0.45, 0.85) + up * between(0.3, 1.6) + scatter(2.6);
+                let mut one = puff(at + up * 0.15, vel, (0.55, between(1.9, 3.6)), between(0.7, 1.4), white(0.44 * rub.min(1.0)));
                 one.fall = -0.5;
                 bits.push(one);
             }
@@ -243,11 +251,11 @@ fn emit_one(
                 bits.push(one);
             }
         }
-        let quick = seen.speed > 58.0 || car.boost > 0.0;
+        let quick = car.boost > 0.0 || seen.speed > 62.0 && fastrand::f32() < 0.4;
         if quick && racing {
             let ahead = seen.vel.normalize_or(seen.rot * Vec3::NEG_Z);
             let a = fastrand::f32() * std::f32::consts::TAU;
-            let out = seen.rot * Vec3::new(a.cos(), a.sin().abs(), 0.0) * between(3.8, 8.0);
+            let out = seen.rot * Vec3::new(a.cos(), a.sin().abs(), 0.0) * between(5.0, 10.0);
             let light = 0.6 + now.lamps * 0.06;
             bits.push(Bit {
                 look: Look::Line(0.055),
@@ -255,11 +263,11 @@ fn emit_one(
                 vel: -ahead * 2.0,
                 age: 0.0,
                 life: 0.5,
-                size: (0.022, 0.022),
+                size: (0.014, 0.014),
                 turn: 0.0,
                 fall: 0.0,
                 drag: 0.0,
-                color: LinearRgba::new(light, light, light, 0.28),
+                color: LinearRgba::new(light, light, light, 0.20),
                 only: Some(seat.no),
             });
         }
@@ -323,31 +331,77 @@ fn fly(time: Res<Time>, mut bits: ResMut<Bits>) {
     });
 }
 
+fn trail(time: Res<Time>, seats: Query<(&Seat, &Seen)>, mut trails: ResMut<Trails>) {
+    let dt = time.delta_secs();
+    for (no, line) in trails.0.iter_mut().enumerate() {
+        for point in line.iter_mut() {
+            point.1 += dt;
+        }
+        line.retain(|point| point.1 < TRAIL);
+        let Some((seat, seen)) = seats.iter().find(|(s, _)| s.no == no) else {
+            line.clear();
+            continue;
+        };
+        let car = &seat.race.car;
+        let strong = (car.boost as f32 * 3.0).min(1.0).max(car.shove as f32 * 0.5);
+        if strong <= 0.0 && line.is_empty() {
+            continue;
+        }
+        let ends = [-0.89, 0.89].map(|x| seen.pos + seen.rot * Vec3::new(x, 0.21, 2.02));
+        // A respawn is no line.
+        if line.back().is_some_and(|last| last.0[0].distance(ends[0]) > 8.0) {
+            line.clear();
+        }
+        line.push_back((ends, 0.0, strong));
+    }
+}
+
 fn draw(
     eyes: Query<(&Eye, &GlobalTransform)>,
     now: Res<Now>,
     seats: Query<(&Seat, &Seen)>,
     mut bits: ResMut<Bits>,
+    trails: Res<Trails>,
     views: Query<(&BitsView, &Mesh3d)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut empty: Local<bool>,
 ) {
-    if bits.0.is_empty() && *empty {
+    let nothing = bits.0.is_empty() && trails.0.iter().all(VecDeque::is_empty);
+    if nothing && *empty {
         return;
     }
-    *empty = bits.0.is_empty();
+    *empty = nothing;
     for (eye, camera) in &eyes {
         let Some((_, seen)) = seats.iter().find(|(s, _)| s.no == eye.0) else { continue };
         let Some((_, view)) = views.iter().find(|(v, _)| v.0 == eye.0) else { continue };
         if let Some(mut mesh) = meshes.get_mut(&view.0) {
-            *mesh = bits_mesh(&mut bits, eye.0, camera.translation(), seen, &now);
+            *mesh = bits_mesh(&mut bits, &trails, eye.0, camera.translation(), seen, &now);
         }
     }
 }
 
-fn bits_mesh(bits: &mut Bits, no: usize, eye: Vec3, seen: &Seen, now: &Now) -> Mesh {
+fn bits_mesh(bits: &mut Bits, trails: &Trails, no: usize, eye: Vec3, seen: &Seen, now: &Now) -> Mesh {
     bits.0.sort_by(|a, b| b.pos.distance_squared(eye).total_cmp(&a.pos.distance_squared(eye)));
     let mut net = Net::default();
+    let red = LinearRgba::rgb(3.2, 0.26, 0.10) * (0.6 + now.lamps * 0.08);
+    for line in &trails.0 {
+        for (a, b) in line.iter().zip(line.iter().skip(1)) {
+            for side in 0..2 {
+                let row = |p: &([Vec3; 2], f32, f32)| {
+                    let old = p.1 / TRAIL;
+                    let across = (b.0[side] - a.0[side]).cross(p.0[side] - eye).normalize_or(Vec3::Y) * 0.028 * (1.0 - old * 0.6);
+                    (p.0[side] - across, p.0[side] + across, red.with_alpha((1.0 - old).powi(2) * p.2 * 0.5))
+                };
+                let (from, to) = (row(a), row(b));
+                net.quad(
+                    [to.0, to.1, from.1, from.0],
+                    Vec3::Z,
+                    [to.2, to.2, from.2, from.2],
+                    [Vec2::new(0.0, 0.5), Vec2::new(1.0, 0.5), Vec2::new(1.0, 0.5), Vec2::new(0.0, 0.5)],
+                );
+            }
+        }
+    }
     for b in bits.0.iter().filter(|b| b.only.is_none_or(|only| only == no)) {
         let t = b.age / b.life;
         // Quick to open up, slow to thin out.
@@ -360,7 +414,7 @@ fn bits_mesh(bits: &mut Bits, no: usize, eye: Vec3, seen: &Seen, now: &Now) -> M
                 let (s, c) = b.turn.sin_cos();
                 let (x, y) = (right * c + high * s, high * c - right * s);
                 let light = Vec3::new(now.sun_dir.dot(x), now.sun_dir.dot(y), 0.0);
-                let fade = (t * 9.0).min(1.0) * (1.0 - t) * (1.0 - t * 0.4);
+                let fade = (t * 22.0).min(1.0) * (1.0 - t) * (1.0 - t * 0.4);
                 let color = b.color.with_alpha(b.color.alpha * fade);
                 let (u0, u1) = (kind as f32 / 4.0 + 0.004, (kind + 1) as f32 / 4.0 - 0.004);
                 let h = size / 2.0;

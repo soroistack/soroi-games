@@ -144,9 +144,11 @@ fn turn_car(p: &Panel, seat: &Seat, seen: &Seen, motor: &Motor, track: Option<&T
     p.gas.set(motor.gas);
     p.shifts.set(motor.shifts as f32);
     p.speed.set(seen.speed);
-    p.slide.set(car.drift as f32 * (0.45 + car.slip().abs() as f32 * 1.2).min(1.0));
+    // Tyres that only corner hard whisper, so you hear a slide before it comes.
+    let hard = (car.steer.abs() as f32 - 0.5).max(0.0) * (seen.speed / 45.0).min(1.0) * 0.36;
+    p.slide.set((car.drift as f32 * (0.35 + car.slip().abs() as f32 * 1.6).min(1.0)).max(hard));
     p.brake.set(if seen.brake && seen.speed > 4.0 { 1.0 } else { 0.0 });
-    p.boost.set((car.boost as f32 * 3.0).min(1.0));
+    p.boost.set((car.boost as f32 * 3.0).min(1.0).max(car.shove as f32 * 0.55));
     p.road.set(car.grounded() as f32 / 4.0);
     p.scrape.set((seen.hit * 0.45).min(1.0));
     p.wet.set(wet);

@@ -3,7 +3,7 @@
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{Exposure, Hdr, MsaaWriteback, Viewport};
 use bevy::post_process::bloom::Bloom;
-use bevy::post_process::effect_stack::Vignette;
+use bevy::post_process::effect_stack::{ChromaticAberration, Vignette};
 use bevy::prelude::*;
 use bevy::render::view::{NoIndirectDrawing, Tonemapping};
 
@@ -36,6 +36,10 @@ struct View {
     up: Vec3,
     fov: f32,
     shake: f32,
+    /// Jumps up when something pushes the car and sinks back slowly.
+    kick: f32,
+    /// Leans into the corner.
+    roll: f32,
     starts: u32,
     screen: Screen,
 }
@@ -107,9 +111,12 @@ fn split(
         }
         // The dark corners belong to the whole picture.
         if count > 1 {
-            commands.entity(entity).remove::<Vignette>();
+            commands.entity(entity).remove::<(Vignette, ChromaticAberration)>();
         } else {
-            commands.entity(entity).insert(Vignette { intensity: 0.28, radius: 0.85, smoothness: 1.6, ..default() });
+            commands.entity(entity).insert((
+                Vignette { intensity: 0.28, radius: 0.85, smoothness: 1.6, ..default() },
+                ChromaticAberration { intensity: 0.0, ..default() },
+            ));
         }
     }
     // New ones get their place next frame.
@@ -123,12 +130,15 @@ fn follow(
     screen: Res<State<Screen>>,
     seats: Query<(&Seat, &Seen)>,
     shot: Option<Res<Shot>>,
-    mut eyes: Query<(&Eye, &mut View, &mut Transform, &mut Projection)>,
+    mut eyes: Query<(&Eye, &mut View, &mut Transform, &mut Projection, Option<&mut ChromaticAberration>)>,
 ) {
     let count = seats.iter().len();
-    for (eye, mut view, mut transform, mut projection) in &mut eyes {
+    for (eye, mut view, mut transform, mut projection, split) in &mut eyes {
         if let Some((seat, seen)) = seats.iter().find(|(s, _)| s.no == eye.0) {
             chase(&time, *screen.get(), seat, seen, shot.as_deref(), count, (&mut view, &mut transform, &mut projection));
+        }
+        if let Some(mut split) = split {
+            split.intensity = view.kick * 0.010;
         }
     }
 }
@@ -169,7 +179,7 @@ fn chase(
     } else {
         fwd
     };
-    let mut want_dir = (fwd * 0.45 + going * 0.55).normalize_or(fwd);
+    let mut want_dir = (fwd * 0.38 + going * 0.62).normalize_or(fwd);
     let want_up = if grounded { up } else { Vec3::Y };
     if !grounded {
         // Do not stare into the sea on the way down.
@@ -181,10 +191,12 @@ fn chase(
         view.dir = want_dir;
         view.up = want_up;
         view.shake = 0.0;
+        view.kick = 0.0;
+        view.roll = 0.0;
         view.fov = 64.0;
     }
     // The tighter the road turns over the car, the quicker the view has to keep up.
-    let quick = 1.0 - (-if up.y < 0.6 { 26.0f32 } else { 17.0 } * dt).exp();
+    let quick = 1.0 - (-if up.y < 0.6 { 26.0f32 } else { 14.0 } * dt).exp();
     view.aim = view.aim.lerp(want_dir, quick).normalize_or(want_dir);
     view.dir = view.dir.lerp(view.aim, quick).normalize_or(want_dir);
     view.up = view
@@ -198,12 +210,16 @@ fn chase(
     let high = side.cross(view.dir);
 
     let fast = (speed / 75.0).clamp(0.0, 1.3);
-    let boost = (car.boost as f32 * 4.0).min(1.0);
-    let want_fov = 64.0 + 17.0 * fast * fast + 6.0 * boost;
+    let push = (car.boost as f32 * 4.0).min(1.0).max(car.shove as f32 * 0.45);
+    let quick = if push > view.kick { 14.0 } else { 2.4 };
+    view.kick += (push - view.kick) * (1.0 - (-quick * dt).exp());
+    let want_fov = 64.0 + 17.0 * fast * fast;
     view.fov += (want_fov - view.fov) * (1.0 - (-5.0 * dt).exp());
-    let back = 5.9 + 0.5 * fast + 0.5 * boost;
+    let back = 5.8 + 0.5 * fast + 0.7 * view.kick;
+    let turn = (seen.rot.inverse() * ((going - fwd) * car.drift as f32)).x * 0.10 - car.steer as f32 * 0.022 * fast.min(1.0);
+    view.roll += (turn - view.roll) * (1.0 - (-6.0 * dt).exp());
     view.shake = (view.shake + seen.hit * 0.018).min(0.5) * (-7.0 * dt).exp();
-    let rumble = view.shake + fast.powi(3) * 0.008;
+    let rumble = view.shake + fast.powi(3) * 0.008 + push * 0.02;
     let shake = Vec3::new(fastrand::f32() - 0.5, fastrand::f32() - 0.5, 0.0) * rumble;
 
     let mut eye = seen.pos - view.dir * back + high * 2.15;
@@ -211,10 +227,12 @@ fn chase(
     eye.y = eye.y.max(1.2);
     let target = seen.pos + view.dir * 6.0 + high * 0.75;
     *transform = Transform::from_translation(eye).looking_at(target, view.up);
+    transform.rotate_local_z(view.roll);
     let shake = transform.rotation * shake;
     transform.translation += shake;
     // Two views are twice as wide as they are high.
-    set_fov(projection, if count == 2 { view.fov * 0.8 } else { view.fov });
+    let fov = view.fov + 10.0 * view.kick;
+    set_fov(projection, if count == 2 { fov * 0.8 } else { fov });
 
     if let Some(orbit) = shot.and_then(|s| s.orbit) {
         let out = Quat::from_rotation_y(orbit.x.to_radians()) * Vec3::Z;

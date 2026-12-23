@@ -209,9 +209,9 @@ fn main() {
         let track = tracks::build(i);
         let pilot = bot::best(&track).unwrap().time;
         let mut best = u32::MAX;
-        for nerve in [44.0, 40.0, 35.0, 28.0] {
-            for cut in [0.9, 0.6, 0.3, 0.0] {
-                let mut bot = bot::Bot::new(&track, bot::Style { nerve, cut });
+        for nerve in [50.0, 44.0, 40.0, 35.0] {
+            for (cut, slide) in [(0.9, 0.0), (0.6, 0.0), (0.3, 0.0), (0.6, 1.2), (0.3, 1.2)] {
+                let mut bot = bot::Bot::new(&track, bot::Style { nerve, cut, slide });
                 let mut race = Race::new(&track);
                 let mut steer = 0;
                 while race.finished.is_none()
@@ -261,9 +261,9 @@ fn main() {
                 n.fly.unwrap()
             );
         }
-        for nerve in [44.0, 40.0, 35.0, 28.0] {
-            for cut in [0.9, 0.0] {
-                let style = bot::Style { nerve, cut };
+        for nerve in [50.0, 42.0, 32.0] {
+            for (cut, slide) in [(0.6, 0.0), (0.0, 0.0), (0.6, 1.3)] {
+                let style = bot::Style { nerve, cut, slide };
                 match bot::attempt(&track, style) {
                     Some((run, race)) => {
                         println!("  {style:?}: {} splits {:?}", run.time, race.splits)

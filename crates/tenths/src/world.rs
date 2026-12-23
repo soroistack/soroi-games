@@ -15,12 +15,13 @@ use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
 use bevy::shader::ShaderRef;
 use tenths_sim::track::Track;
 
+use crate::boost::Glow;
 use crate::camera::Eye;
 use crate::game::{Drive, Moved, Seat};
 use crate::land::{self, CHART};
 use crate::library::Library;
 use crate::road;
-use crate::shape::{Shape, rgb};
+use crate::shape::rgb;
 use crate::shot::Shot;
 use crate::sky::{EXPOSURE, MOODS, Sky, SkyLook, add_shader, picture, wrap_around};
 use crate::textures;
@@ -39,7 +40,7 @@ impl Plugin for WorldPlugin {
             .init_resource::<Now>()
             .add_systems(Startup, prepare)
             .add_systems(PreUpdate, (receive, show).chain().after(Moved))
-            .add_systems(Update, (light_gates, run_pads, float_along, turn_rotors, tint, shadows));
+            .add_systems(Update, (light_gates, float_along, turn_rotors, tint, shadows));
     }
 }
 
@@ -151,7 +152,7 @@ struct Set {
     lamps: Handle<Mesh>,
     arrows: Option<Handle<Mesh>>,
     gates: Vec<Handle<Mesh>>,
-    pads: Vec<Handle<Mesh>>,
+    pads: Option<Handle<Mesh>>,
     trees: Vec<(Vec3, f32, f32)>,
     rotors: Vec<(Vec3, f32)>,
     chart: Handle<Image>,
@@ -212,7 +213,7 @@ struct Kit {
     taken: Handle<StandardMaterial>,
     lamps: Handle<StandardMaterial>,
     arrows: Handle<StandardMaterial>,
-    pads: [Handle<StandardMaterial>; 4],
+    pads: Handle<Glow>,
 }
 
 fn mood_of(track: &Track) -> usize {
@@ -223,6 +224,7 @@ fn prepare(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
+    mut glows: ResMut<Assets<Glow>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let mut glow = |color: LinearRgba| {
@@ -239,7 +241,7 @@ fn prepare(
         taken: glow(LinearRgba::WHITE),
         lamps: glow(LinearRgba::WHITE),
         arrows: glow(LinearRgba::WHITE),
-        pads: std::array::from_fn(|_| glow(LinearRgba::WHITE)),
+        pads: glows.add(Glow { color: rgb(0.02, 0.80, 1.0).with_alpha(1.4) }),
     });
 }
 
@@ -302,7 +304,7 @@ fn receive(
                         lamps: meshes.add(road.lamps.mesh()),
                         arrows: road.arrows.some_mesh().map(|m| meshes.add(m)),
                         gates: road.gates.into_iter().map(|g| meshes.add(g.mesh())).collect(),
-                        pads: road.pads.into_iter().filter_map(Shape::some_mesh).map(|m| meshes.add(m)).collect(),
+                        pads: road.pads.some_mesh().map(|m| meshes.add(m)),
                         trees: land.trees,
                         rotors: land.rotors,
                         chart: images.add(chart),
@@ -431,8 +433,8 @@ fn show(
     if let Some(arrows) = &set.arrows {
         glowing(arrows, &kit.arrows);
     }
-    for (mesh, material) in set.pads.iter().zip(&kit.pads) {
-        glowing(mesh, material);
+    if let Some(pads) = &set.pads {
+        commands.spawn((Scenery, Mesh3d(pads.clone()), MeshMaterial3d(kit.pads.clone()), NotShadowCaster));
     }
     for (gate, mesh) in set.gates.iter().enumerate() {
         for seat in 0..SEATS {
@@ -540,16 +542,6 @@ fn light_gates(
         let want = if taken { &kit.taken } else { &kit.open };
         if material.0 != *want {
             material.0 = want.clone();
-        }
-    }
-}
-
-/// Light that runs along the arrows of the boost pads.
-fn run_pads(time: Res<Time>, now: Res<Now>, kit: Res<Kit>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    for (i, handle) in kit.pads.iter().enumerate() {
-        let wave = (time.elapsed_secs() * 9.0 - i as f32 * std::f32::consts::FRAC_PI_2).sin() * 0.5 + 0.5;
-        if let Some(mut material) = materials.get_mut(handle) {
-            material.emissive = rgb(0.72, 1.0, 0.16) * (0.5 + wave.powi(2) * 2.2) * now.lamps;
         }
     }
 }

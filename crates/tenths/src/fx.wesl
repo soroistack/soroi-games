@@ -29,6 +29,6 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let lit = up * (0.75 + t.g * 0.5) + sun.rgb * max(side, 0.05) * 0.40;
     let to = in.world_position.xyz - view.world_position;
     // Close to the eye it thins out, so it never hides the clock or the road.
-    let near = smoothstep(1.6, 5.0, length(to));
+    let near = smoothstep(1.2, 3.6, length(to));
     return vec4<f32>(tint.rgb * lit, t.a * tint.a * near);
 }

@@ -1,6 +1,7 @@
 // No console window next to the game on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod boost;
 mod camera;
 mod car_model;
 mod car_view;
@@ -44,6 +45,7 @@ fn main() {
         game::GamePlugin,
         sky::SkyPlugin,
         world::WorldPlugin,
+        boost::BoostPlugin,
         car_view::CarViewPlugin,
         camera::CameraPlugin,
         motor::MotorPlugin,

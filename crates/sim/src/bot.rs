@@ -14,22 +14,26 @@ pub struct Style {
     pub nerve: f64,
     /// How far it cuts to the edge of the road, 0 to 1.
     pub cut: f64,
+    /// How much faster it goes into tight corners to slide through them. 0 never slides.
+    pub slide: f64,
 }
 
 pub struct Bot {
     line: Vec<DVec3>,
     speed: Vec<f64>,
     at: usize,
+    slides: bool,
 }
 
 impl Bot {
     pub fn new(track: &Track, style: Style) -> Bot {
         let line = racing_line(track, style.cut);
-        let speed = speeds(track, &line, style.nerve);
+        let speed = speeds(track, &line, style);
         Bot {
             line,
             speed,
             at: track.start.node,
+            slides: style.slide > 0.0,
         }
     }
 
@@ -53,11 +57,13 @@ impl Bot {
         let bend = 2.0 * to.x / to.length_squared().max(1.0);
         let lock = 1.0 / (TIGHTEST + speed * speed / STEER_GRIP);
         let steer = (bend / lock).clamp(-1.0, 1.0);
+        // The tyres alone do not get it around: the brake lets the tail out until they do.
+        let slide = self.slides && (bend / lock).abs() > 1.05 && speed > 20.0 && car.slip().abs() < 0.38 && car.up().y > 0.8;
         let want = self.speed[(self.at + 2).min(self.speed.len() - 1)];
         Input {
             steer: (steer * 127.0).round() as i8,
-            gas: speed < want,
-            brake: speed > want + 1.5 && car.grounded() == 4,
+            gas: speed < want || slide,
+            brake: (speed > want + 1.5 || slide) && car.grounded() == 4,
             respawn: false,
         }
     }
@@ -98,7 +104,7 @@ fn racing_line(track: &Track, cut: f64) -> Vec<DVec3> {
 }
 
 /// The speed to have at each node: corners set it, and braking works backwards from them.
-fn speeds(track: &Track, line: &[DVec3], nerve: f64) -> Vec<f64> {
+fn speeds(track: &Track, line: &[DVec3], style: Style) -> Vec<f64> {
     let nodes = &track.nodes;
     let mut speed = vec![120.0f64; nodes.len()];
     let reach = 5;
@@ -110,6 +116,8 @@ fn speeds(track: &Track, line: &[DVec3], nerve: f64) -> Vec<f64> {
         // On a banked corner gravity pulls towards the inside and helps.
         let help = -GRAVITY * n.right().y * bend.signum();
         if bend.abs() > 1e-4 {
+            let tight = bend.abs() > 1.0 / 45.0 && n.up.y > 0.9;
+            let nerve = style.nerve * if tight { style.slide.max(1.0) } else { 1.0 };
             speed[i] = ((nerve + help).max(5.0) / bend.abs()).sqrt();
         }
     }
@@ -163,13 +171,22 @@ pub fn attempt(track: &Track, style: Style) -> Option<(Run, Race)> {
 /// The best run of a few styles.
 pub fn best(track: &Track) -> Option<Run> {
     let mut best: Option<Run> = None;
-    for cut in [0.9, 0.6, 0.0] {
-        for nerve in [58.0, 50.0, 42.0, 32.0] {
-            if let Some((run, _)) = attempt(track, Style { nerve, cut })
-                && best.as_ref().is_none_or(|b| run.time < b.time)
-            {
-                best = Some(run);
-            }
+    for (nerve, cut, slide) in [
+        (58.0, 0.9, 1.3),
+        (50.0, 0.9, 1.3),
+        (50.0, 0.6, 1.3),
+        (58.0, 0.6, 1.1),
+        (58.0, 0.6, 0.0),
+        (50.0, 0.9, 0.0),
+        (42.0, 0.6, 0.0),
+        (42.0, 0.0, 0.0),
+        (32.0, 0.6, 0.0),
+        (32.0, 0.0, 0.0),
+    ] {
+        if let Some((run, _)) = attempt(track, Style { nerve, cut, slide })
+            && best.as_ref().is_none_or(|b| run.time < b.time)
+        {
+            best = Some(run);
         }
     }
     best

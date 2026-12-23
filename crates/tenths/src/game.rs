@@ -472,7 +472,7 @@ mod tests {
             .unwrap()
             .track
             .clone();
-        let mut bot = Bot::new(&track, Style { nerve, cut: 0.0 });
+        let mut bot = Bot::new(&track, Style { nerve, cut: 0.0, slide: 0.0 });
         for _ in 0..60 * 60 {
             let race = race(app);
             if let Some(time) = race.finished {

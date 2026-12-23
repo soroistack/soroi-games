@@ -3,6 +3,7 @@
 use bevy::prelude::*;
 use tenths_sim::track::{HALF_WIDTH, Node, PAD_HALF, PAD_LEN, Spot, Track, WALL_HEIGHT};
 
+use crate::boost;
 use crate::shape::{Shape, Skin, on, rgb};
 
 const WALL: f32 = tenths_sim::collide::WALL_THICKNESS as f32;
@@ -37,8 +38,8 @@ pub struct Road {
     pub arrows: Shape,
     /// The light boards of each gate.
     pub gates: Vec<Shape>,
-    /// The arrows on the boost pads, by when they flash.
-    pub pads: [Shape; 4],
+    /// The light of the boost pads.
+    pub pads: Shape,
 }
 
 pub fn at(n: &Node, side: f32, high: f32) -> Vec3 {
@@ -441,20 +442,8 @@ fn gantry(solid: &mut Shape, board: &mut Shape, gate: &Spot, words: &str) {
 
 fn boost(road: &mut Road, pad: &Spot) {
     let (p, f, r, u) = (pad.pos.as_vec3(), pad.fwd.as_vec3(), pad.right().as_vec3(), pad.up.as_vec3());
-    let (half, len) = (PAD_HALF as f32, PAD_LEN as f32);
-    let flat = |x: f32, z: f32, high: f32| p + r * x + f * z + u * high;
-    let (w, l) = (half + 0.25, len / 2.0 + 0.3);
-    road.solid.quad([flat(-w, -l, 0.022), flat(w, -l, 0.022), flat(w, l, 0.022), flat(-w, l, 0.022)], dark());
-    for side in [-1.0, 1.0] {
-        let (x0, x1) = (side * w - 0.07, side * w + 0.07);
-        road.pads[0].quad([flat(x0, -l, 0.03), flat(x1, -l, 0.03), flat(x1, l, 0.03), flat(x0, l, 0.03)], LinearRgba::WHITE);
-    }
-    for i in 0..8 {
-        let back = -len / 2.0 + i as f32 * len / 8.0;
-        for side in [-1.0f32, 1.0] {
-            let (outer, inner) = (side * (half - 0.25), 0.0);
-            let q = [flat(outer, back, 0.034), flat(inner, back + 1.35, 0.034), flat(inner, back + 1.95, 0.034), flat(outer, back + 0.6, 0.034)];
-            road.pads[i % 4].quad(if side < 0.0 { q } else { [q[1], q[0], q[3], q[2]] }, LinearRgba::WHITE);
-        }
-    }
+    let (w, l) = (PAD_HALF as f32 + 0.12, PAD_LEN as f32 / 2.0 + 0.12);
+    let flat = |x: f32, z: f32| p + r * x + f * z + u * 0.022;
+    road.solid.quad([flat(-w, -l), flat(w, -l), flat(w, l), flat(-w, l)], dark());
+    boost::pad(&mut road.pads, pad);
 }

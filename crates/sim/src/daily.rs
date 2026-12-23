@@ -82,7 +82,7 @@ pub fn build(date: Date) -> (Track, Run) {
         if track.clash().is_some() {
             continue;
         }
-        if let Some(run) = bot::best(&track).filter(|r| (20_000..42_000).contains(&r.time)) {
+        if let Some(run) = bot::best(&track).filter(|r| (19_000..40_000).contains(&r.time)) {
             return (track, run);
         }
     }
