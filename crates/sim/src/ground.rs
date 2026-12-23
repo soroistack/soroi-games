@@ -352,11 +352,11 @@ impl Ground {
         let (lo, area) = self.area();
         // Kind, tries, room to the road, radius, height, and the noise a place needs, so woods have clearings.
         let list: &[(Kind, usize, f64, (f64, f64), (f64, f64), f64)] = match self.land {
-            Land::Coast => &[(Kind::House, 90, 17.0, (6.0, 6.0), (6.0, 7.5), 0.56), (Kind::Rock, 900, 9.0, (0.7, 2.6), (1.0, 3.0), 0.0), (Kind::Tree, 5200, 8.0, (0.35, 0.35), (6.0, 14.0), 0.53)],
-            Land::Alps => &[(Kind::House, 60, 18.0, (6.5, 6.5), (7.0, 8.5), 0.55), (Kind::Rock, 1500, 8.5, (0.8, 3.4), (1.2, 3.6), 0.0), (Kind::Tree, 9000, 8.0, (0.4, 0.4), (8.0, 19.0), 0.46)],
+            Land::Coast => &[(Kind::House, 420, 14.0, (6.0, 6.0), (6.0, 7.5), 0.50), (Kind::Rock, 900, 9.0, (0.7, 2.6), (1.0, 3.0), 0.0), (Kind::Tree, 5200, 8.0, (0.35, 0.35), (6.0, 14.0), 0.53)],
+            Land::Alps => &[(Kind::House, 500, 14.0, (6.5, 6.5), (7.0, 8.5), 0.49), (Kind::Rock, 1500, 8.5, (0.8, 3.4), (1.2, 3.6), 0.0), (Kind::Tree, 9000, 8.0, (0.4, 0.4), (8.0, 19.0), 0.46)],
             Land::Canyon => &[(Kind::Rock, 2600, 9.0, (0.8, 4.2), (1.2, 5.0), 0.0), (Kind::Tree, 2600, 8.0, (0.3, 0.3), (2.6, 5.5), 0.52)],
-            Land::Autumn => &[(Kind::House, 70, 18.0, (6.5, 6.5), (6.5, 8.0), 0.57), (Kind::Rock, 500, 9.0, (0.6, 1.8), (0.8, 1.8), 0.0), (Kind::Tree, 9000, 8.0, (0.4, 0.4), (7.0, 15.0), 0.45)],
-            Land::Winter => &[(Kind::House, 60, 18.0, (6.5, 6.5), (7.0, 8.5), 0.55), (Kind::Rock, 1000, 9.0, (0.8, 3.0), (1.0, 3.0), 0.0), (Kind::Tree, 8000, 8.0, (0.4, 0.4), (7.0, 17.0), 0.47)],
+            Land::Autumn => &[(Kind::House, 420, 14.0, (6.5, 6.5), (6.5, 8.0), 0.51), (Kind::Rock, 500, 9.0, (0.6, 1.8), (0.8, 1.8), 0.0), (Kind::Tree, 9000, 8.0, (0.4, 0.4), (7.0, 15.0), 0.45)],
+            Land::Winter => &[(Kind::House, 500, 14.0, (6.5, 6.5), (7.0, 8.5), 0.49), (Kind::Rock, 1000, 9.0, (0.8, 3.0), (1.0, 3.0), 0.0), (Kind::Tree, 8000, 8.0, (0.4, 0.4), (7.0, 17.0), 0.47)],
             Land::City => &[(Kind::House, 2600, 15.0, (9.0, 13.0), (12.0, 58.0), 0.0), (Kind::Tree, 2600, 5.0, (0.3, 0.3), (5.0, 8.0), 0.0)],
         };
         for &(kind, tries, room, wide, tall, wood) in list {
@@ -377,7 +377,7 @@ impl Ground {
                 let foot = self.high(x, z);
                 let level = self.normal(x, z).y;
                 let steep = match kind {
-                    Kind::House => 0.965,
+                    Kind::House => 0.95,
                     Kind::Tree => 0.80,
                     Kind::Rock => 0.70,
                 };

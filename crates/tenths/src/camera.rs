@@ -173,12 +173,12 @@ fn chase(
         // Around the auto driver's car, which sits right of the track list.
         let a = time.elapsed_secs() * 0.16 + 0.6;
         let out = Vec3::new(a.sin(), 0.0, a.cos());
-        let mut eye = seen.pos + out * 11.0 + Vec3::Y * 3.6;
+        let mut eye = seen.pos + out * 8.2 + Vec3::Y * 2.9;
         eye.y = eye.y.max(over(ground, eye) + 1.0);
         let side = out.cross(Vec3::Y);
         *transform = Transform::from_translation(eye)
-            .looking_at(seen.pos + side * 3.6 + Vec3::Y * 0.4, Vec3::Y);
-        set_fov(projection, 52.0);
+            .looking_at(seen.pos + side * 3.4 + Vec3::Y * 0.4, Vec3::Y);
+        set_fov(projection, 63.0);
         return;
     }
 

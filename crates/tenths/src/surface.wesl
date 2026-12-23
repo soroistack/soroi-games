@@ -164,7 +164,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         green = mix(green, plants[2], smoothstep(0.5, 0.75, far.tone));
         // Snow is even, grass is not.
         green *= mix(0.45 + g.tone * 1.1, 0.88 + g.tone * 0.22, f32(land == 4));
-        var grown = smoothstep(0.70, 0.84, n.y + (r.tone - 0.5) * 0.30 + (wide.b - 0.5) * 0.15);
+        var grown = smoothstep(0.70, 0.84, n.y + (r.tone - 0.5) * mix(0.30, 0.12, f32(land == 4)) + (wide.b - 0.5) * 0.15);
         if land == 1 {
             // High up it stays white.
             let white = smoothstep(105.0, 135.0, p.y + (wide.b - 0.5) * 60.0) * smoothstep(0.52, 0.74, n.y + (r.tone - 0.5) * 0.25);
