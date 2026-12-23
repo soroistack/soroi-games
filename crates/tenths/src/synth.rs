@@ -41,6 +41,8 @@ pub struct Panel {
     /// 1 with all wheels on the road.
     pub road: Dial,
     pub kerb: Dial,
+    /// 1 with all wheels on grass or gravel.
+    pub soft: Dial,
     pub scrape: Dial,
     pub wet: Dial,
     pub strikes: Mutex<Vec<Strike>>,
@@ -441,6 +443,9 @@ struct Tyres {
     grind: f32,
     judder: Low,
     shake: f32,
+    grit: f32,
+    stones: Ring,
+    earth: Ring,
 }
 
 struct Feel {
@@ -449,6 +454,7 @@ struct Feel {
     brake: f32,
     road: f32,
     kerb: f32,
+    soft: f32,
     scrape: f32,
     wet: f32,
 }
@@ -472,10 +478,11 @@ impl Tyres {
             let a = self.phase[i] * TAU;
             howl += (a.sin() + 0.35 * (a * 2.0).sin()) * [0.20, 0.10][i];
         }
-        let grip = f.slide.powf(1.25) * f.road * quick.min(1.0);
+        // Rubber does not howl on earth.
+        let grip = f.slide.powf(1.25) * f.road * quick.min(1.0) * (1.0 - f.soft);
         let howl = howl * rough * grip * (1.0 - 0.72 * f.wet) * 0.52;
         let (rub, _) = self.rub.run(noise.next(), 640.0 + 500.0 * quick, 0.8);
-        let rub = rub * (grip * 0.30 + f.brake * f.road * quick * 0.26);
+        let rub = rub * (grip * 0.30 + f.brake * f.road * quick * 0.26 * (1.0 - f.soft));
 
         let go = (f.speed / 70.0).min(1.3);
         let roll = self.roll.run(noise.next(), 90.0 + 260.0 * go) * go * f.road * 0.95;
@@ -486,6 +493,15 @@ impl Tyres {
         self.kerb = (self.kerb + f.speed / 0.95 * STEP) % 1.0;
         let stone = (self.kerb * TAU).sin().max(0.0).powi(5);
         let bump = self.deep.run(stone * (1.0 + noise.next() * 0.7), 420.0) * f.kerb * f.road * go.min(1.0) * 0.75;
+
+        // Small stones that jump up under the car, and the thud of the uneven ground.
+        if noise.next() * 0.5 + 0.5 < (60.0 + 1500.0 * go) * STEP {
+            self.grit = noise.next().powi(3) * 6.0;
+        }
+        self.grit *= 1.0 - STEP / 0.0007;
+        let stones = self.stones.run(self.grit, 1700.0, 1.1).0 * 0.55 + self.grit * 0.10;
+        let earth = self.earth.run(hiss, 58.0 + 40.0 * go, 1.6).0 * 1.5;
+        let dirt = (stones + earth) * f.soft * f.road * go.min(1.0).sqrt() * 0.80;
 
         // The side of the car on concrete: it catches and lets go, never a steady hiss.
         if noise.next() * 0.5 + 0.5 < (260.0 + 900.0 * go) * STEP {
@@ -499,7 +515,7 @@ impl Tyres {
             metal += ring.run(rub_on, pitch * (0.90 + 0.14 * go), 3.2).0 * size;
         }
         let metal = (metal * 2.2).tanh() * f.scrape * (0.35 + 0.65 * go.min(1.0)) * 0.50;
-        let both = howl + rub + bump + metal;
+        let both = howl + rub + bump + metal + dirt;
         [both + roll * 0.9 + wash, both + roll + wash * 0.8]
     }
 }
@@ -728,8 +744,8 @@ pub struct Player {
     wind: Wind,
     voices: Vec<Voice>,
     hall: Hall,
-    /// The dials as they are heard: rpm, gas, speed, slide, brake, boost, road, kerb, scrape, wet, volume, cut.
-    now: [f32; 12],
+    /// The dials as they are heard: rpm, gas, speed, slide, brake, boost, road, kerb, scrape, wet, volume, cut, soft.
+    now: [f32; 13],
     shifts: f32,
     peak: f32,
     /// The right side of the pair whose left side went out last.
@@ -752,7 +768,7 @@ impl Player {
                 at: [0; 4],
                 dull: [Low::default(); 4],
             },
-            now: [1300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            now: [1300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             peak: 0.0,
             right: None,
         }
@@ -790,18 +806,19 @@ impl Player {
             (p.wet.get(), 0.2),
             (p.volume.get(), 0.05),
             (p.cut.get(), 0.004),
+            (p.soft.get(), 0.03),
         ];
         for (now, (want, time)) in self.now.iter_mut().zip(want) {
             ease(now, want, time);
         }
-        let [rpm, gas, speed, slide, brake, boost, road, kerb, scrape, wet, volume, cut] = self.now;
+        let [rpm, gas, speed, slide, brake, boost, road, kerb, scrape, wet, volume, cut, soft] = self.now;
         let shifts = p.shifts.get();
         let shift = shifts != self.shifts;
         self.shifts = shifts;
 
         let noise = &mut self.noise;
         let engine = self.engine.run(rpm, gas, cut, speed, shift, noise);
-        let tyres = self.tyres.run(&Feel { speed, slide, brake, road, kerb, scrape, wet }, noise);
+        let tyres = self.tyres.run(&Feel { speed, slide, brake, road, kerb, soft, scrape, wet }, noise);
         let wind = self.wind.run(speed, boost, noise);
         let mut out = [0, 1].map(|s| engine[s] * 0.38 + tyres[s] + wind[s]);
         let mut echo = (engine[0] + engine[1]) * 0.022 + (tyres[0] + tyres[1]) * 0.05;
@@ -848,7 +865,7 @@ mod tests {
         for (dial, v) in [(&panel.volume, 1.0), (&panel.rpm, 9600.0), (&panel.gas, 1.0), (&panel.speed, 100.0), (&panel.boost, 1.0), (&panel.road, 1.0)] {
             dial.set(v);
         }
-        for dial in [&panel.slide, &panel.brake, &panel.kerb, &panel.scrape, &panel.wet] {
+        for dial in [&panel.slide, &panel.brake, &panel.kerb, &panel.soft, &panel.scrape, &panel.wet] {
             dial.set(1.0);
         }
         for kind in [Kind::Bell(1318.5), Kind::Crash(1.0), Kind::Landing { hard: 1.0, quick: 1.0 }, Kind::Gear, Kind::Splash, Kind::Whoosh, Kind::Tick] {

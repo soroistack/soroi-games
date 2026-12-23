@@ -1,6 +1,8 @@
 //! The track of the day: made from the date alone, so everyone gets the same one.
 
 use crate::bot;
+use crate::ground::LANDS;
+use crate::math::Dice;
 use crate::run::Run;
 use crate::track::{Block, Block::*, Plan, Track};
 use crate::tracks::{HOP, LEDGE, hill, left, right};
@@ -54,23 +56,6 @@ impl Date {
     }
 }
 
-/// SplitMix64: small, and the same everywhere.
-struct Dice(u64);
-
-impl Dice {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
-        from[(self.next() % from.len() as u64) as usize]
-    }
-}
-
 /// The day's track and the auto driver's run on it. Tracks that run into themselves, that the auto driver cannot
 /// finish or that are too short or long are thrown away, always in the same order.
 pub fn build(date: Date) -> (Track, Run) {
@@ -78,12 +63,17 @@ pub fn build(date: Date) -> (Track, Run) {
     let mut dice = Dice(seed);
     loop {
         let blocks = draw(&mut dice);
-        let track = lay(date, seed, &blocks);
+        let mut track = lay(date, seed, &blocks);
         if track.clash().is_some() {
             continue;
         }
         if let Some(run) = bot::best(&track).filter(|r| (19_000..40_000).contains(&r.time)) {
-            return (track, run);
+            track.settle();
+            // Over the edge of the road the land may have been in the way.
+            let run = if run.replay(&track).is_some() { Some(run) } else { bot::best(&track) };
+            if let Some(run) = run {
+                return (track, run);
+            }
         }
     }
 }
@@ -93,6 +83,7 @@ fn lay(date: Date, seed: u64, blocks: &[Block]) -> Track {
         id: &date.id(),
         name: &date.name(),
         seed,
+        land: LANDS[(seed % LANDS.len() as u64) as usize],
         rails: false,
         blocks,
     })

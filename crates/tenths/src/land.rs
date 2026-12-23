@@ -1,12 +1,15 @@
-//! What lies around the track: limestone islands with spruces, hills on the horizon, a lighthouse, turbines, boats and a
+//! What lies around the track: the land with its trees, houses and rocks, islands and boats where there is a sea, and a
 //! grandstand at the start.
 
 use bevy::prelude::*;
+use tenths_sim::ground::{Kind, Land as Region};
 use tenths_sim::track::Track;
 
 use crate::noise::{fbm2, rows, smoothstep};
 use crate::road::{coral, pillar_nodes};
+use crate::scenery::{self, balloon, crown, far_tree};
 use crate::shape::{Shape, Skin, on, rgb};
+use crate::terrain;
 
 struct Island {
     at: Vec2,
@@ -17,12 +20,16 @@ struct Island {
 
 #[derive(Default)]
 pub struct Land {
-    /// Islands and what grows far away. They throw no shadows.
+    /// The land and the islands. They throw no shadows.
     pub ground: Shape,
-    /// Towers, boats and the grandstand.
+    /// Houses, rocks, boats and the grandstand.
     pub things: Shape,
-    /// Where a full spruce stands: place, height and turn.
-    pub trees: Vec<(Vec3, f32, f32)>,
+    /// Every tree in a few faces.
+    pub woods: Shape,
+    /// White light in roofs over the road.
+    pub glow: Shape,
+    /// Where a full tree stands: which one, place, height and turn.
+    pub trees: Vec<(usize, Vec3, f32, f32)>,
     /// Hubs of the wind turbines and where they face.
     pub rotors: Vec<(Vec3, f32)>,
     /// How shallow the water is around the track, row by row, with the corner and size of that picture.
@@ -70,7 +77,7 @@ impl Island {
                 let e = (cell * 0.5).min(1.2);
                 let slope = |d: Vec2| (self.high(p + d) - self.high(p - d)) / (2.0 * e);
                 let n = Vec3::new(-slope(Vec2::X * e), 1.0, -slope(Vec2::Y * e)).normalize();
-                (Vec3::new(p.x, high[i], p.y), n, on(LinearRgba::WHITE, Skin::Land), Vec2::ZERO)
+                (Vec3::new(p.x, high[i], p.y), n, on(LinearRgba::BLACK, Skin::Land), Vec2::ZERO)
             })
             .collect();
         // Rows run towards +z, so the faces are turned over to look up.
@@ -94,6 +101,41 @@ pub fn build(track: &Track) -> Land {
     let clear = |p: Vec2, room: f32| {
         track.nodes.iter().step_by(3).all(|n| Vec2::new(n.pos.x as f32, n.pos.z as f32).distance_squared(p) > room * room)
     };
+    let ground = &track.ground;
+    let region = ground.land;
+    land.ground = terrain::build(track);
+    let mut count = 0;
+    for t in &ground.things {
+        match t.kind {
+            Kind::Rock => scenery::rock(&mut land.things, t),
+            Kind::House => scenery::house(&mut land.things, region, t),
+            Kind::Tree => {
+                count += 1;
+                far_tree(&mut land.woods, region, t, count);
+                if region != Region::Canyon {
+                    let which = count % 3 + crown(region, count).map_or(0, |c| 3 + c * 3);
+                    land.trees.push((which, t.foot.as_vec3() - Vec3::Y * 0.2, t.tall as f32, t.turn as f32));
+                }
+            }
+        }
+    }
+    scenery::cover(&mut land.things, &mut land.glow, track);
+    let sea = matches!(region, Region::Coast | Region::City);
+    if !sea {
+        let colors = [[rgb(0.88, 0.26, 0.18), rgb(0.95, 0.92, 0.84)], [rgb(0.12, 0.45, 0.48), rgb(0.95, 0.78, 0.30)], [rgb(0.93, 0.62, 0.20), rgb(0.62, 0.17, 0.20)]];
+        for color in colors {
+            let p = track.nodes[dice.usize(0..track.nodes.len())].pos.as_vec3();
+            let out = Vec2::from_angle(dice.f32() * 6.3) * (90.0 + dice.f32() * 130.0);
+            balloon(&mut land.things, p + Vec3::new(out.x, 46.0 + dice.f32() * 45.0, out.y), 17.0, color);
+        }
+    }
+
+    let water = |p: Vec2, room: f32| {
+        (0..8).all(|i| {
+            let q = p + Vec2::from_angle(i as f32 * 0.785) * room;
+            ground.high(q.x as f64, q.y as f64) < -4.5
+        })
+    };
     let mut islands: Vec<Island> = Vec::new();
     // Sea stacks and small islands between the road, wooded ones around it, big ones further out.
     for (want, reach, size, tall) in [
@@ -103,13 +145,13 @@ pub fn build(track: &Track) -> Land {
     ] {
         let mut made = 0;
         for _ in 0..500 {
-            if made == want {
+            if made == want || !sea {
                 break;
             }
             let p = lo - reach + (hi - lo + reach * 2.0) * Vec2::new(dice.f32(), dice.f32());
             let radius = size.0 + (size.1 - size.0) * dice.f32().powf(1.3);
             let apart = islands.iter().all(|i| i.at.distance(p) > (radius + i.radius) * 1.15);
-            if apart && clear(p, radius * 1.36 + 13.0) {
+            if apart && clear(p, radius * 1.36 + 13.0) && water(p, radius * 1.36) {
                 made += 1;
                 islands.push(Island { at: p, radius, tall: tall.0 + (tall.1 - tall.0) * dice.f32(), seed: dice.f32() * 90.0 });
             }
@@ -117,11 +159,15 @@ pub fn build(track: &Track) -> Land {
     }
     let near = islands.len();
     let middle = (lo + hi) / 2.0;
-    for i in 0..13 {
+    for i in 0..if sea { 13 } else { 0 } {
         let a = (i as f32 + dice.f32() * 0.7) / 13.0 * std::f32::consts::TAU;
         let far = 1500.0 + dice.f32() * 500.0;
+        let at = middle + Vec2::new(a.cos(), a.sin()) * far;
+        if !water(at, 200.0) {
+            continue;
+        }
         islands.push(Island {
-            at: middle + Vec2::new(a.cos(), a.sin()) * far,
+            at,
             radius: 190.0 + dice.f32() * 230.0,
             tall: 55.0 + dice.f32() * 120.0,
             seed: dice.f32() * 90.0,
@@ -166,16 +212,16 @@ pub fn build(track: &Track) -> Land {
             }
             let tall = 6.0 + dice.f32().powf(1.4) * 9.0;
             let foot = Vec3::new(p.x, h - 0.3, p.y);
+            let turn = dice.f32() * 6.3;
+            scenery::far_spruce(&mut land.woods, foot, tall, turn);
             if far_away {
-                land.trees.push((foot, tall, dice.f32() * 6.3));
-            } else {
-                far_spruce(&mut land.ground, &mut dice, foot, tall);
+                land.trees.push((dice.usize(0..3), foot, tall, turn));
             }
         }
     }
-    for _ in 0..7 {
+    for _ in 0..if sea { 24 } else { 0 } {
         let p = lo - 90.0 + (hi - lo + 180.0) * Vec2::new(dice.f32(), dice.f32());
-        if clear(p, 16.0) && islands.iter().all(|i| i.at.distance(p) > i.radius * 1.4 + 8.0) {
+        if clear(p, 16.0) && water(p, 9.0) && islands.iter().all(|i| i.at.distance(p) > i.radius * 1.4 + 8.0) {
             boat(&mut land.things, Vec3::new(p.x, 0.0, p.y), dice.f32() * 6.0, if dice.bool() { coral() } else { rgb(0.93, 0.92, 0.88) });
         }
     }
@@ -183,29 +229,24 @@ pub fn build(track: &Track) -> Land {
 
     let size = (hi - lo).max_element() + 420.0;
     let corner = middle - size / 2.0;
-    let feet: Vec<Vec2> = pillar_nodes(track).into_iter().map(|i| Vec2::new(track.nodes[i].pos.x as f32, track.nodes[i].pos.z as f32)).collect();
+    let feet: Vec<Vec2> = pillar_nodes(track)
+        .into_iter()
+        .map(|i| track.nodes[i].pos)
+        .filter(|p| ground.high(p.x, p.z) < 0.5)
+        .map(|p| Vec2::new(p.x as f32, p.z as f32))
+        .collect();
     land.chart = vec![0; CHART * CHART];
     land.chart_at = corner.extend(size);
     rows(&mut land.chart, CHART, |y, row| {
         for (x, out) in row.iter_mut().enumerate() {
             let p = corner + Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / CHART as f32 * size;
-            let ground = islands[..near].iter().map(|i| i.high(p)).fold(-9.0, f32::max);
+            let ground = islands[..near].iter().map(|i| i.high(p)).fold(ground.high(p.x as f64, p.y as f64) as f32, f32::max);
             let foot = feet.iter().map(|f| f.distance(p)).fold(99.0, f32::min);
             let shore = (1.0 + ground / 9.0).clamp(0.0, 1.0);
             *out = (shore.max((1.0 - (foot - 1.6) / 2.4).clamp(0.0, 0.93)) * 255.0) as u8;
         }
     });
     land
-}
-
-/// A spruce that is only a few pixels high.
-fn far_spruce(shape: &mut Shape, dice: &mut fastrand::Rng, foot: Vec3, tall: f32) {
-    let tone = 0.7 + dice.f32() * 0.6;
-    let green = on(LinearRgba::rgb(0.026 * tone, 0.052 * tone, 0.024 * tone), Skin::Leaf);
-    for (low, high, wide) in [(0.10, 0.62, 0.20), (0.36, 0.84, 0.15), (0.60, 1.0, 0.09)] {
-        let rings = [(low, tall * wide), (high, 0.02)];
-        shape.lathe(foot, foot + Vec3::Y * tall, &rings, 6, |_| green);
-    }
 }
 
 /// One spruce, a metre high: whorls of branches around a stem, each branch a picture on a bent sheet.

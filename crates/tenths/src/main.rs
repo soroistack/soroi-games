@@ -19,11 +19,13 @@ mod party_ui;
 mod phones;
 mod qr;
 mod road;
+mod scenery;
 mod shape;
 mod shot;
 mod sky;
 mod sound;
 mod synth;
+mod terrain;
 mod textures;
 mod world;
 

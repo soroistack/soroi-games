@@ -31,6 +31,9 @@ pub enum Skin {
     Painted = 5,
     Steel = 6,
     Leaf = 7,
+    /// The front of a tower.
+    Windows = 8,
+    Roof = 9,
 }
 
 pub fn on(color: LinearRgba, skin: Skin) -> LinearRgba {
@@ -139,6 +142,11 @@ impl Shape {
                 }
             }
         }
+    }
+
+    /// All corners so far take the same spot of a picture.
+    pub fn dip(&mut self, uv: Vec2) {
+        self.uv.fill(uv.to_array());
     }
 
     /// Cut into squares of the ground plane, so what is out of view is not drawn.

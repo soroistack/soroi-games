@@ -70,6 +70,10 @@ const SHOVE_FILL: f64 = 1.1;
 const SHOVE_PULL: f64 = 12.0;
 const SHOVE_TIME: f64 = 0.6;
 
+/// What the land beside the road does: how much it slows per metre a second, and how much grip is gone.
+const SOFT_DRAG: f64 = 0.42;
+const SOFT_SLIP: f64 = 0.45;
+
 /// Balls that stand in for the body when it touches a wall or lands on its roof.
 const BODY: [(DVec3, f64); 7] = [
     (DVec3::new(-0.78, 0.0, -1.75), 0.32),
@@ -88,6 +92,8 @@ pub struct Wheel {
     /// Metres the spring is pushed in; negative hangs free.
     pub squeeze: f64,
     pub touching: bool,
+    /// On the land beside the road.
+    pub soft: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -192,11 +198,15 @@ impl Car {
         let mut load = 0.0;
         for (i, mount) in WHEELS.into_iter().enumerate() {
             let (arm, speed) = self.at(mount);
-            let hit = ray(&near, self.pos + arm + up * RAY_UP, -up, RAY_LEN);
-            let Some(hit) = hit else {
+            let from = self.pos + arm + up * RAY_UP;
+            let road = ray(&near, from, -up, RAY_LEN);
+            let land = track.ground.ray(from, -up, road.as_ref().map_or(RAY_LEN, |h| h.dist));
+            let soft = land.is_some();
+            let Some(hit) = land.or(road) else {
                 self.wheels[i] = Wheel {
                     squeeze: RIDE - (RAY_LEN - RAY_UP),
                     touching: false,
+                    soft: false,
                 };
                 continue;
             };
@@ -210,6 +220,7 @@ impl Car {
             self.wheels[i] = Wheel {
                 squeeze,
                 touching: true,
+                soft,
             };
         }
 
@@ -237,7 +248,12 @@ impl Car {
         if angle > 1e-9 {
             self.rot = (turn(self.spin / angle, angle * DT) * self.rot).normalize();
         }
-        self.collide(&near);
+        self.collide(&near, track);
+    }
+
+    /// The share of the wheels that are off the road, on the land.
+    pub fn soft(&self) -> f64 {
+        self.wheels.iter().filter(|w| w.soft).count() as f64 / 4.0
     }
 
     /// Engine, brakes, steering and tyres, all in the plane of the ground. Returns the push and sets the yaw.
@@ -277,9 +293,13 @@ impl Car {
         along -= (ahead / DT).clamp(-1.0, 1.0) * if still { 4.0 } else { 0.5 };
 
         along += SHOVE_PULL * self.shove;
+        // Grass holds the car back, more the faster it goes.
+        let soft = self.soft();
+        along -= soft * ahead * SOFT_DRAG;
 
         // Across the car.
-        let hold_line = (-aside * 15.0).clamp(-GRIP, GRIP);
+        let grip = GRIP * (1.0 - SOFT_SLIP * soft);
+        let hold_line = (-aside * 15.0).clamp(-grip, grip);
         let scrub = hold_line.abs() * SCRUB * ahead.signum() * (ahead.abs() / 10.0).min(1.0);
         along -= scrub * (1.0 - drift);
         // A sliding tyre pulls hardest at one angle and less on both sides of it. That bends the path by as much as
@@ -372,10 +392,13 @@ impl Car {
         self.vel -= self.vel * speed * 0.0004 * DT;
     }
 
-    fn collide(&mut self, near: &[&Tri]) {
+    fn collide(&mut self, near: &[&Tri], track: &Track) {
         for (local, r) in BODY {
             let (arm, speed) = self.at(local);
-            let Some(hit) = ball(near, self.pos + arm, r) else {
+            let road = ball(near, self.pos + arm, r);
+            let land = track.ground.ball(self.pos + arm, r);
+            let deeper = land.filter(|l| road.as_ref().is_none_or(|h| l.dist > h.dist));
+            let Some(hit) = deeper.or(road) else {
                 continue;
             };
             self.pos += hit.n * hit.dist;

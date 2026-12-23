@@ -1,5 +1,6 @@
-//! The five hand-made tracks, from easy to hard.
+//! The hand-made tracks.
 
+use crate::ground::Land;
 use crate::track::{Block, Block::*, Plan, Track};
 
 pub const fn right(turn: f64, radius: f64) -> Block {
@@ -230,21 +231,124 @@ const FULL_CIRCLE: &[Block] = &[
     Straight(40.0),
 ];
 
-pub const COUNT: usize = 5;
+/// A long way over a gorge.
+const FAR: Block = Jump {
+    ramp: 30.0,
+    lift: 5.0,
+    gap: 46.0,
+    land: 70.0,
+    fall: 6.0,
+    level: -9.0,
+};
+
+const fn bank(turn: f64, radius: f64, bank: f64, climb: f64) -> Block {
+    Curve { turn, radius, bank, climb }
+}
+
+/// Up a mountain in the snow, and down again much faster.
+const FIRST_SNOW: &[Block] = &[
+    Straight(40.0),
+    bank(180.0, 48.0, 24.0, 12.0),
+    hill(80.0, 9.0),
+    left(90.0, 45.0),
+    Straight(30.0),
+    Checkpoint,
+    bank(-150.0, 40.0, 28.0, 10.0),
+    Boost,
+    Straight(30.0),
+    HOP,
+    right(60.0, 60.0),
+    Straight(30.0),
+    Checkpoint,
+    hill(120.0, -13.0),
+    right(50.0, 50.0),
+    left(50.0, 50.0),
+    hill(90.0, -8.0),
+    bank(120.0, 42.0, 20.0, 0.0),
+    Checkpoint,
+    Boost,
+    FAR,
+    Straight(60.0),
+    left(90.0, 40.0),
+    Straight(30.0),
+];
+
+/// Flat out through the desert, from one rock to the next.
+const RED_MILE: &[Block] = &[
+    Boost,
+    Straight(30.0),
+    HOP,
+    Straight(20.0),
+    right(45.0, 80.0),
+    hill(70.0, 9.0),
+    Checkpoint,
+    bank(-120.0, 60.0, 32.0, 6.0),
+    Boost,
+    FAR,
+    Straight(40.0),
+    right(90.0, 50.0),
+    Narrow(90.0),
+    Checkpoint,
+    left(75.0, 45.0),
+    hill(70.0, 10.0),
+    Boost,
+    HOP,
+    HOP,
+    Straight(30.0),
+    bank(-135.0, 50.0, 36.0, 0.0),
+    Checkpoint,
+    hill(60.0, 8.0),
+    LEDGE,
+    Straight(20.0),
+    right(60.0, 55.0),
+    left(60.0, 55.0),
+    Boost,
+    Straight(40.0),
+];
+
+/// Tight streets, a flyover and a loop between the towers.
+const NIGHT_SHIFT: &[Block] = &[
+    Straight(50.0),
+    right(90.0, 26.0),
+    Straight(40.0),
+    left(90.0, 26.0),
+    Straight(20.0),
+    Checkpoint,
+    hill(58.0, 11.0),
+    bank(-270.0, 48.0, 26.0, 6.0),
+    Straight(60.0),
+    hill(90.0, -13.0),
+    Checkpoint,
+    right(90.0, 30.0),
+    left(90.0, 30.0),
+    Boost,
+    Boost,
+    Loop { radius: 11.0, shift: 19.0 },
+    Straight(40.0),
+    Checkpoint,
+    right(180.0, 24.0),
+    Straight(50.0),
+    left(90.0, 28.0),
+    Boost,
+    HOP,
+    Straight(30.0),
+];
+
+pub const COUNT: usize = 8;
 
 pub fn build(index: usize) -> Track {
-    let (id, name, rails, blocks) = [
-        ("low-tide", "Low Tide", true, LOW_TIDE),
-        ("switchback", "Switchback", false, SWITCHBACK),
-        ("gull-hops", "Gull Hops", false, GULL_HOPS),
-        ("the-bowl", "The Bowl", false, THE_BOWL),
-        ("full-circle", "Full Circle", false, FULL_CIRCLE),
+    // The seed also picks the light.
+    let (id, name, seed, land, rails, blocks) = [
+        ("low-tide", "Low Tide", 1, Land::Coast, true, LOW_TIDE),
+        ("switchback", "Switchback", 7, Land::Alps, false, SWITCHBACK),
+        ("gull-hops", "Gull Hops", 10, Land::Canyon, false, GULL_HOPS),
+        ("the-bowl", "The Bowl", 4, Land::City, false, THE_BOWL),
+        ("full-circle", "Full Circle", 8, Land::Autumn, false, FULL_CIRCLE),
+        ("first-snow", "First Snow", 11, Land::Winter, false, FIRST_SNOW),
+        ("red-mile", "Red Mile", 12, Land::Canyon, false, RED_MILE),
+        ("night-shift", "Night Shift", 14, Land::City, false, NIGHT_SHIFT),
     ][index];
-    Track::build(Plan {
-        id,
-        name,
-        seed: index as u64 + 1,
-        rails,
-        blocks,
-    })
+    let mut track = Track::build(Plan { id, name, seed, land, rails, blocks });
+    track.settle();
+    track
 }

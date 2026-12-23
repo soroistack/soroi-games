@@ -4,6 +4,7 @@ use bevy::prelude::*;
 use tenths_sim::track::{HALF_WIDTH, Node, PAD_HALF, PAD_LEN, Spot, Track, WALL_HEIGHT};
 
 use crate::boost;
+use crate::scenery::covers;
 use crate::shape::{Shape, Skin, on, rgb};
 
 const WALL: f32 = tenths_sim::collide::WALL_THICKNESS as f32;
@@ -262,7 +263,7 @@ fn pillars(shape: &mut Shape, track: &Track) {
     for i in pillar_nodes(track) {
         let n = &track.nodes[i];
         let top = at(n, 0.0, -1.80);
-        let foot = Vec3::new(top.x, -3.0, top.z);
+        let foot = Vec3::new(top.x, track.ground.high(top.x as f64, top.z as f64) as f32 - 2.6, top.z);
         let tall = top.y - foot.y;
         let share = |down: f32| 1.0 - (down / tall).min(0.8);
         let rings = [
@@ -294,7 +295,9 @@ pub fn pillar_nodes(track: &Track) -> Vec<usize> {
                 let d = o.pos - n.pos;
                 d.y > -4.0 || d.x * d.x + d.z * d.z > 12.5 * 12.5
             });
-            n.road && n.up.y > 0.72 && n.fly.is_none() && free
+            // The land carries the rest.
+            let high = n.pos.y - track.ground.high(n.pos.x, n.pos.z) > 2.6;
+            n.road && n.up.y > 0.72 && n.fly.is_none() && free && high
         })
         .collect()
 }
@@ -338,6 +341,7 @@ fn signs(road: &mut Road, track: &Track) {
 
 fn lamps(road: &mut Road, track: &Track) {
     let nodes = &track.nodes;
+    let covers = covers(track);
     let mut last: Option<Vec3> = None;
     let mut side = 1.0;
     for i in (16..nodes.len() - 8).step_by(4) {
@@ -346,7 +350,8 @@ fn lamps(road: &mut Road, track: &Track) {
         let straight = bend(track, i).abs() < 0.003 && n.up.y > 0.985 && n.half > HALF_WIDTH - 0.1;
         let whole = nodes[i.saturating_sub(12)..(i + 12).min(nodes.len())].iter().all(|n| n.road && n.fly.is_none());
         let gate = track.gates.iter().chain([&track.start]).any(|g| g.pos.as_vec3().distance(p) < 17.0);
-        if !straight || !whole || gate || last.is_some_and(|l| l.distance(p) < 44.0) {
+        let covered = covers.iter().any(|(from, to)| (from - 14..to + 14).contains(&i));
+        if !straight || !whole || gate || covered || last.is_some_and(|l| l.distance(p) < 44.0) {
             continue;
         }
         let blocked = nodes.iter().any(|o| {

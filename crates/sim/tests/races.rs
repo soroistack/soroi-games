@@ -109,7 +109,7 @@ fn the_rules_have_not_changed() {
     });
     assert_eq!(
         (times, today.time),
-        (vec![17_862, 27_249, 28_205, 26_967, 27_187], 27_703)
+        (vec![17_862, 27_249, 28_205, 26_967, 27_187, 32_894, 36_908, 31_098], 27_703)
     );
 }
 
@@ -140,8 +140,8 @@ fn a_day_has_one_track_and_every_day_another() {
 }
 
 #[test]
-fn falling_off_brings_the_car_back_to_the_last_checkpoint() {
-    let track = tracks::build(1);
+fn off_the_road_the_car_drives_on_and_water_or_a_key_brings_it_back() {
+    let track = tracks::build(4);
     let mut bot = Bot::new(
         &track,
         Style {
@@ -161,16 +161,29 @@ fn falling_off_brings_the_car_back_to_the_last_checkpoint() {
             &track,
         );
     }
+    let gate = track.gates[0];
     let blind = Input {
         steer: 127,
         gas: true,
         ..Input::default()
     };
-    while !race.events.contains(&Event::Respawn) {
+    while race.car.soft() < 1.0 {
         race.step(blind, &track);
         assert!(race.ticks < 60 * HZ);
     }
-    let gate = track.gates[0];
+    race.step(Input { respawn: true, ..blind }, &track);
+    assert!(race.car.pos.distance(gate.pos) < 1.0);
+
+    // Out at sea.
+    let (lo, size) = track.ground.area();
+    let sea = (0..10_000).map(|i| (lo.x + size.x * (i % 100) as f64 / 100.0, lo.y + size.y * (i / 100) as f64 / 100.0));
+    let (x, z) = sea.into_iter().find(|(x, z)| track.ground.high(*x, *z) < -4.0).expect("a sea");
+    race.car.pos = glam::DVec3::new(x, 0.0, z);
+    race.step(blind, &track);
+    while !race.events.contains(&Event::Respawn) {
+        race.step(blind, &track);
+        assert!(race.ticks < 90 * HZ);
+    }
     assert!(race.car.pos.distance(gate.pos) < 1.0);
     assert!(race.finished.is_none() && race.splits.len() == 1);
 }

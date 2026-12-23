@@ -352,6 +352,7 @@ fn splits(
     library: Res<Library>,
     mut happened: MessageReader<Happened>,
     split: Single<(&mut SplitText, &mut Text, &mut TextColor)>,
+    mut lost: Local<f32>,
 ) {
     let Some(drive) = drive else { return };
     let (mut split, mut text, mut color) = split.into_inner();
@@ -375,6 +376,13 @@ fn splits(
             Event::Missed => show("Missed a checkpoint, Enter takes you back".into(), SLOWER),
             _ => {}
         }
+    }
+    let car = &seat.race.car;
+    *lost = if car.soft() > 0.0 || car.grounded() == 0 && *lost > 0.0 { *lost + time.delta_secs() } else { 0.0 };
+    if *lost > 2.0 && split.left <= 0.0 {
+        split.left = 0.1;
+        text.set_if_neq(Text("Enter takes you back to the road".into()));
+        color.set_if_neq(TextColor(INK));
     }
     split.left -= time.delta_secs();
     if (split.left < 0.0 || !seat.race.started || seat.race.finished.is_some())

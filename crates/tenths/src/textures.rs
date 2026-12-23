@@ -205,6 +205,43 @@ pub fn branch() -> Image {
             }
         }
     }
+    cutout(px)
+}
+
+/// A twig full of round leaves, grey, so each tree brings its own colour.
+pub fn twig() -> Image {
+    const W: usize = 256;
+    let mut dice = fastrand::Rng::with_seed(9);
+    let mut px = vec![Vec4::new(0.45, 0.45, 0.45, 0.0); W * W];
+    for i in 0..210 {
+        // Those in front come last and are lighter.
+        let front = i as f32 / 210.0;
+        let from = Vec2::from_angle(dice.f32() * std::f32::consts::TAU) * dice.f32().sqrt() * 0.40;
+        let at = (from + 0.5) * W as f32;
+        let turn = Vec2::from_angle(dice.f32() * std::f32::consts::TAU);
+        let (long, wide) = (11.0 + dice.f32() * 7.0, 6.5 + dice.f32() * 4.0);
+        let light = 0.40 + front * 0.42 + dice.f32() * 0.25;
+        for y in (at.y - long) as i32..=(at.y + long) as i32 {
+            for x in (at.x - long) as i32..=(at.x + long) as i32 {
+                if x < 0 || y < 0 || x >= W as i32 || y >= W as i32 {
+                    continue;
+                }
+                let d = turn.rotate(Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - at);
+                let edge = (d / Vec2::new(long, wide * (1.0 - 0.35 * d.x / long))).length();
+                let a = ((1.0 - edge) * 6.0).clamp(0.0, 1.0);
+                // A rib down the middle.
+                let shade = light * (0.88 + 0.16 * (d.y.abs() / 2.0).min(1.0));
+                let spot = &mut px[y as usize * W + x as usize];
+                *spot = Vec4::new(shade, shade, shade, 1.0) * a + *spot * (1.0 - a);
+            }
+        }
+    }
+    cutout(px)
+}
+
+/// A picture with holes, in all sizes down to one pixel.
+fn cutout(mut px: Vec<Vec4>) -> Image {
+    const W: usize = 256;
     let mut bytes = Vec::new();
     let mut size = W;
     let mut levels = 0;

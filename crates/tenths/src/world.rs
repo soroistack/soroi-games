@@ -6,13 +6,14 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use bevy::asset::uuid_handle;
-use bevy::camera::visibility::RenderLayers;
+use bevy::camera::visibility::{RenderLayers, VisibilityRange};
 use bevy::light::{CascadeShadowConfigBuilder, NotShadowCaster};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, TextureFormat};
 use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
 use bevy::shader::ShaderRef;
+use tenths_sim::ground::Land;
 use tenths_sim::track::Track;
 
 use crate::boost::Glow;
@@ -21,6 +22,7 @@ use crate::game::{Drive, Moved, Seat};
 use crate::land::{self, CHART};
 use crate::library::Library;
 use crate::road;
+use crate::scenery::{CROWNS, leafy};
 use crate::shape::rgb;
 use crate::shot::Shot;
 use crate::sky::{EXPOSURE, MOODS, Sky, SkyLook, add_shader, picture, wrap_around};
@@ -52,7 +54,7 @@ pub type Ground = ExtendedMaterial<StandardMaterial, Surface>;
 
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
 pub struct Surface {
-    /// Wetness and haze per metre.
+    /// Wetness, haze per metre, which land it is and how bright lamps look.
     #[uniform(100)]
     look: Vec4,
     #[texture(101)]
@@ -110,6 +112,8 @@ pub struct Now {
     pub sun_dir: Vec3,
     pub lamps: f32,
     pub wet: f32,
+    /// What wheels throw up beside the road.
+    pub dust: LinearRgba,
     pub air: Handle<Image>,
     /// The track in view.
     pub track: String,
@@ -149,11 +153,12 @@ struct Light {
 struct Set {
     solid: Vec<Handle<Mesh>>,
     ground: Vec<Handle<Mesh>>,
+    glow: Option<Handle<Mesh>>,
     lamps: Handle<Mesh>,
     arrows: Option<Handle<Mesh>>,
     gates: Vec<Handle<Mesh>>,
     pads: Option<Handle<Mesh>>,
-    trees: Vec<(Vec3, f32, f32)>,
+    trees: Vec<(usize, Vec3, f32, f32)>,
     rotors: Vec<(Vec3, f32)>,
     chart: Handle<Image>,
     chart_at: Vec3,
@@ -205,6 +210,8 @@ impl Builder {
 struct Kit {
     detail: Handle<Image>,
     branch: Handle<Image>,
+    twig: Handle<Image>,
+    /// Three spruces, three green trees and three yellow and red ones.
     trees: Vec<Handle<Mesh>>,
     rotor: Handle<Mesh>,
     sea: Handle<Mesh>,
@@ -233,7 +240,12 @@ fn prepare(
     commands.insert_resource(Kit {
         detail: images.add(textures::detail()),
         branch: images.add(textures::branch()),
-        trees: (0..3).map(|i| meshes.add(land::spruce(i))).collect(),
+        twig: images.add(textures::twig()),
+        trees: (0..3)
+            .map(land::spruce)
+            .chain(CROWNS.into_iter().flatten().enumerate().map(|(i, color)| leafy(i as u64 % 3, color)))
+            .map(|mesh| meshes.add(mesh))
+            .collect(),
         rotor: meshes.add(land::rotor()),
         sea: meshes.add(Plane3d::new(Vec3::Y, Vec2::splat(4000.0))),
         dome: meshes.add(Sphere::new(2900.0).mesh().uv(48, 32)),
@@ -299,8 +311,9 @@ fn receive(
                 builder.sets.insert(
                     id,
                     Set {
-                        solid: [road.solid, land.things].into_iter().flat_map(|s| s.squares(90.0)).map(|s| meshes.add(s.mesh())).collect(),
+                        solid: [road.solid, land.things, land.woods].into_iter().flat_map(|s| s.squares(90.0)).map(|s| meshes.add(s.mesh())).collect(),
                         ground: land.ground.squares(260.0).into_iter().map(|s| meshes.add(s.mesh())).collect(),
+                        glow: land.glow.some_mesh().map(|m| meshes.add(m)),
                         lamps: meshes.add(road.lamps.mesh()),
                         arrows: road.arrows.some_mesh().map(|m| meshes.add(m)),
                         gates: road.gates.into_iter().map(|g| meshes.add(g.mesh())).collect(),
@@ -356,6 +369,12 @@ fn show(
         sun_dir,
         lamps: mood.lamps,
         wet: mood.wet,
+        dust: match track.ground.land {
+            Land::Canyon => LinearRgba::rgb(0.66, 0.36, 0.20),
+            Land::Winter => LinearRgba::rgb(0.86, 0.90, 0.96),
+            Land::City => LinearRgba::rgb(0.42, 0.40, 0.37),
+            _ => LinearRgba::rgb(0.40, 0.33, 0.23),
+        },
         air: light.air.clone(),
         track: track.id.clone(),
         grading: ColorGrading {
@@ -373,7 +392,7 @@ fn show(
     };
 
     let surface = Surface {
-        look: Vec4::new(mood.wet, mood.haze, 0.0, 0.0),
+        look: Vec4::new(mood.wet, mood.haze, track.ground.land as i32 as f32, mood.lamps),
         air: light.air.clone(),
         detail: kit.detail.clone(),
     };
@@ -381,16 +400,18 @@ fn show(
         base: StandardMaterial { perceptual_roughness: 0.7, reflectance: 0.45, fog_enabled: false, ..default() },
         extension: surface.clone(),
     });
-    let leaves = grounds.add(Ground {
-        base: StandardMaterial {
-            base_color_texture: Some(kit.branch.clone()),
-            alpha_mode: AlphaMode::AlphaToCoverage,
-            cull_mode: None,
-            reflectance: 0.2,
-            fog_enabled: false,
-            ..default()
-        },
-        extension: surface,
+    let leaves = [&kit.branch, &kit.twig].map(|picture| {
+        grounds.add(Ground {
+            base: StandardMaterial {
+                base_color_texture: Some(picture.clone()),
+                alpha_mode: AlphaMode::AlphaToCoverage,
+                cull_mode: None,
+                reflectance: 0.2,
+                fog_enabled: false,
+                ..default()
+            },
+            extension: surface.clone(),
+        })
     });
     for mesh in &set.solid {
         commands.spawn((Scenery, Mesh3d(mesh.clone()), MeshMaterial3d(ground.clone())));
@@ -398,12 +419,15 @@ fn show(
     for mesh in &set.ground {
         commands.spawn((Scenery, Mesh3d(mesh.clone()), MeshMaterial3d(ground.clone()), NotShadowCaster));
     }
-    for (i, (at, tall, turn)) in set.trees.iter().enumerate() {
+    for (which, at, tall, turn) in &set.trees {
         commands.spawn((
             Scenery,
-            Mesh3d(kit.trees[i % kit.trees.len()].clone()),
-            MeshMaterial3d(leaves.clone()),
+            Mesh3d(kit.trees[*which].clone()),
+            MeshMaterial3d(leaves[(*which > 2) as usize].clone()),
             Transform::from_translation(*at).with_rotation(Quat::from_rotation_y(*turn)).with_scale(Vec3::splat(*tall)),
+            // The simple tree inside it is there at any distance and throws the shadow.
+            VisibilityRange::abrupt(0.0, 70.0),
+            NotShadowCaster,
         ));
     }
     for (at, turn) in &set.rotors {
@@ -430,6 +454,9 @@ fn show(
         commands.spawn((Scenery, Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), NotShadowCaster)).id()
     };
     glowing(&set.lamps, &kit.lamps);
+    if let Some(glow) = &set.glow {
+        glowing(glow, &kit.lamps);
+    }
     if let Some(arrows) = &set.arrows {
         glowing(arrows, &kit.arrows);
     }

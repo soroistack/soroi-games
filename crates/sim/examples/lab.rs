@@ -1,6 +1,7 @@
 //! Prints how the car behaves: acceleration, corners by technique, and what the auto driver does on every track.
 
 use tenths_sim::car::{DT, HZ};
+use tenths_sim::ground::Land;
 use tenths_sim::track::{Block, Plan, Track};
 use tenths_sim::{Input, Race, bot, daily, tracks};
 
@@ -9,6 +10,7 @@ fn flat(blocks: &[Block]) -> Track {
         id: "lab",
         name: "Lab",
         seed: 0,
+        land: Land::Coast,
         rails: false,
         blocks,
     })
@@ -185,6 +187,7 @@ fn main() {
         id: "lab",
         name: "Lab",
         seed: 0,
+        land: Land::Coast,
         rails: true,
         blocks: &[Block::Straight(1500.0)],
     });

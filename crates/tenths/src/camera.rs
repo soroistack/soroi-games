@@ -7,7 +7,10 @@ use bevy::post_process::effect_stack::{ChromaticAberration, Vignette};
 use bevy::prelude::*;
 use bevy::render::view::{NoIndirectDrawing, Tonemapping};
 
+use tenths_sim::ground::Ground;
+
 use crate::game::{Drive, Moved, Screen, Seat, Seen};
+use crate::library::Library;
 use crate::shot::Shot;
 
 pub struct CameraPlugin;
@@ -130,14 +133,17 @@ fn follow(
     screen: Res<State<Screen>>,
     seats: Query<(&Seat, &Seen)>,
     drive: Option<Res<Drive>>,
+    library: Res<Library>,
     shot: Option<Res<Shot>>,
     mut eyes: Query<(&Eye, &mut View, &mut Transform, &mut Projection, Option<&mut ChromaticAberration>)>,
 ) {
     let count = seats.iter().len();
-    let arriving = drive.filter(|_| *screen.get() == Screen::Race).map_or(0.0, |d| d.arriving());
+    let entry = drive.as_ref().and_then(|d| library.entries[d.index].as_ref());
+    let Some(ground) = entry.map(|e| &e.track.ground) else { return };
+    let arriving = drive.as_ref().filter(|_| *screen.get() == Screen::Race).map_or(0.0, |d| d.arriving());
     for (eye, mut view, mut transform, mut projection, split) in &mut eyes {
         if let Some((seat, seen)) = seats.iter().find(|(s, _)| s.no == eye.0) {
-            chase(&time, *screen.get(), seat, seen, shot.as_deref(), count, arriving, (&mut view, &mut transform, &mut projection));
+            chase(&time, *screen.get(), seat, seen, ground, shot.as_deref(), count, arriving, (&mut view, &mut transform, &mut projection));
         }
         if let Some(mut split) = split {
             split.intensity = view.kick * 0.010;
@@ -150,6 +156,7 @@ fn chase(
     screen: Screen,
     seat: &Seat,
     seen: &Seen,
+    ground: &Ground,
     shot: Option<&Shot>,
     count: usize,
     arriving: f32,
@@ -166,7 +173,8 @@ fn chase(
         // Around the auto driver's car, which sits right of the track list.
         let a = time.elapsed_secs() * 0.16 + 0.6;
         let out = Vec3::new(a.sin(), 0.0, a.cos());
-        let eye = seen.pos + out * 11.0 + Vec3::Y * 3.6;
+        let mut eye = seen.pos + out * 11.0 + Vec3::Y * 3.6;
+        eye.y = eye.y.max(over(ground, eye) + 1.0);
         let side = out.cross(Vec3::Y);
         *transform = Transform::from_translation(eye)
             .looking_at(seen.pos + side * 3.6 + Vec3::Y * 0.4, Vec3::Y);
@@ -229,8 +237,8 @@ fn chase(
     let round = arriving * arriving * (3.0 - 2.0 * arriving);
     let from = Quat::from_axis_angle(high, round * 2.6) * view.dir;
     let mut eye = seen.pos - from * (back + round * 0.4) + high * (2.15 - 1.1 * round);
-    // Never under water.
-    eye.y = eye.y.max(1.2);
+    // Never under water or in the ground.
+    eye.y = eye.y.max(1.2).max(over(ground, eye) + 0.7);
     let target = seen.pos + view.dir * 6.0 * (1.0 - round) + high * (0.75 - 0.35 * round);
     *transform = Transform::from_translation(eye).looking_at(target, view.up);
     transform.rotate_local_z(view.roll);
@@ -246,6 +254,10 @@ fn chase(
         *transform = Transform::from_translation(eye).looking_at(seen.pos, Vec3::Y);
         set_fov(projection, 55.0);
     }
+}
+
+fn over(ground: &Ground, p: Vec3) -> f32 {
+    ground.high(p.x as f64, p.z as f64) as f32
 }
 
 fn set_fov(projection: &mut Projection, degrees: f32) {

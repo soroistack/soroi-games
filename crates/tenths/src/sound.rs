@@ -163,6 +163,7 @@ fn turn_car(p: &Panel, seat: &Seat, seen: &Seen, motor: &Motor, track: Option<&T
     p.brake.set(if seen.brake && seen.speed > 4.0 { 1.0 } else { 0.0 });
     p.boost.set((car.boost as f32 * 3.0).min(1.0).max(car.shove as f32 * 0.55));
     p.road.set(car.grounded() as f32 / 4.0);
+    p.soft.set(car.soft() as f32);
     let rub = (seen.hit * 0.45).min(1.0);
     felt.scrape = if rub > felt.scrape { rub } else { felt.scrape * (-dt / 0.07).exp() };
     p.scrape.set(felt.scrape);
@@ -173,7 +174,7 @@ fn turn_car(p: &Panel, seat: &Seat, seen: &Seen, motor: &Motor, track: Option<&T
         let near = nodes.iter().min_by(|a, b| a.pos.distance_squared(car.pos).total_cmp(&b.pos.distance_squared(car.pos)));
         // The kerb is the outer 0.62 metres and the wheels stand 0.82 to the side.
         let on = near.is_some_and(|n| (car.pos - n.pos).dot(n.right()).abs() + 0.82 > n.half - 0.62);
-        p.kerb.set(if on { 1.0 } else { 0.0 });
+        p.kerb.set(if on && car.soft() == 0.0 { 1.0 } else { 0.0 });
     }
 
     let Ok(mut strikes) = p.strikes.lock() else { return };

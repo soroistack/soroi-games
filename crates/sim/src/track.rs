@@ -4,6 +4,7 @@
 use glam::DVec3;
 
 use crate::collide::Collider;
+use crate::ground::{Ground, Land};
 use crate::math::{cos, ease_ends, sin, smooth};
 
 pub const HALF_WIDTH: f64 = 8.0;
@@ -122,6 +123,9 @@ pub struct Track {
     pub gates: Vec<Spot>,
     pub pads: Vec<Spot>,
     pub collider: Collider,
+    land: Land,
+    /// Empty until the track settles.
+    pub ground: Ground,
 }
 
 struct Point {
@@ -140,6 +144,7 @@ pub struct Plan<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub seed: u64,
+    pub land: Land,
     pub rails: bool,
     pub blocks: &'a [Block],
 }
@@ -201,8 +206,15 @@ impl Track {
             gates: gates.into_iter().map(spot).collect(),
             pads: pads.into_iter().map(spot).collect(),
             collider: Collider::new(&nodes),
+            land: plan.land,
+            ground: Ground::default(),
             nodes,
         }
+    }
+
+    /// Puts the land under the road. It takes a moment, so only tracks that are kept get one.
+    pub fn settle(&mut self) {
+        self.ground = Ground::new(self.land, self.seed, &self.nodes);
     }
 
     /// The first place where the road runs into itself or comes too close to the sea.

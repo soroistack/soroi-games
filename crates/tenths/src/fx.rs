@@ -237,6 +237,15 @@ fn emit_one(
             }
             // Spread over the way since the last one, or fast smoke turns into a string of beads.
             let at = wheel_contact(seen, seat, i) - seen.vel * fastrand::f32() / 60.0 + scatter(0.25);
+            if car.wheels[i].soft {
+                if fastrand::f32() < seen.speed / 26.0 {
+                    let vel = seen.vel * between(0.25, 0.6) + up * between(0.8, 3.2) + scatter(2.6);
+                    let mut one = puff(at + up * 0.15, vel, (0.45, between(1.6, 3.4)), between(0.6, 1.3), now.dust.with_alpha(0.42));
+                    one.fall = 2.0;
+                    bits.push(one);
+                }
+                continue;
+            }
             if fastrand::f32() < rub * 1.7 {
                 // The car drags its smoke along, or it would be past the eye before you see it.
                 let vel = seen.vel * between(0.45, 0.85) + up * between(0.3, 1.6) + scatter(2.6);
@@ -468,7 +477,7 @@ fn mark_one(seat: &Seat, seen: &Seen, marks: &mut Marks) -> bool {
     let dark = (car.drift as f32 * smoothstep(4.0, 14.0, seen.speed)).max(hard);
     let mut changed = false;
     for (slot, i) in [2usize, 3].into_iter().enumerate() {
-        if !car.wheels[i].touching || dark < 0.04 {
+        if !car.wheels[i].touching || car.wheels[i].soft || dark < 0.04 {
             marks.last[seat.no][slot] = None;
             continue;
         }
