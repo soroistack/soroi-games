@@ -3,6 +3,7 @@
 use bevy::prelude::*;
 
 use crate::game::Screen;
+use crate::garage::{CARS, Garage, NAMES};
 use crate::hud::{DIM, Fonts, INK, dot, keys, medals, night};
 use crate::library::{Library, clock, until_next_day};
 use crate::shot::Shot;
@@ -15,7 +16,7 @@ impl Plugin for MenuPlugin {
             .add_systems(OnExit(Screen::Menu), despawn)
             .add_systems(
                 Update,
-                (pick, spawn.run_if(resource_exists_and_changed::<Library>))
+                (pick, spawn.run_if(resource_exists_and_changed::<Library>.or_else(resource_changed::<Garage>)))
                     .chain()
                     .run_if(in_state(Screen::Menu)),
             );
@@ -38,6 +39,7 @@ fn spawn(
     old: Query<Entity, With<Menu>>,
     fonts: Res<Fonts>,
     library: Res<Library>,
+    garage: Res<Garage>,
 ) {
     for e in &old {
         commands.entity(e).despawn();
@@ -88,10 +90,35 @@ fn spawn(
                 height: px(22),
                 ..default()
             });
+            p.spawn(Node {
+                column_gap: px(6),
+                margin: UiRect::left(px(-14)),
+                ..default()
+            })
+            .with_children(|p| {
+                for (i, name) in NAMES.into_iter().enumerate() {
+                    let on = garage.car == i;
+                    p.spawn((
+                        Node {
+                            padding: UiRect::axes(px(14), px(7)),
+                            border_radius: BorderRadius::all(px(6)),
+                            ..default()
+                        },
+                        BackgroundColor(if on { MARK } else { Color::NONE }),
+                    ))
+                    .observe(move |_: On<PointerPress>, mut garage: ResMut<Garage>| garage.pick(i))
+                    .with_child(fonts.strong(name, 23.0, if on { INK } else { DIM }));
+                }
+            });
+            p.spawn(Node {
+                height: px(22),
+                ..default()
+            });
             p.spawn(keys(
                 &fonts,
                 &[
                     ("Up Down", "pick a track"),
+                    ("Left Right", "pick a car"),
                     ("Enter", "drive"),
                     ("T", "race together"),
                     ("F11", "full screen"),
@@ -165,6 +192,7 @@ fn pick(
     pads: Query<&Gamepad>,
     shot: Option<Res<Shot>>,
     mut library: ResMut<Library>,
+    mut garage: ResMut<Garage>,
     mut next: ResMut<NextState<Screen>>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -191,6 +219,14 @@ fn pick(
     }
     if want != library.selected {
         library.selected = want;
+    }
+    if keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::KeyD) || pad(GamepadButton::DPadRight) {
+        let car = garage.car + 1;
+        garage.pick(car);
+    }
+    if keys.just_pressed(KeyCode::ArrowLeft) || keys.just_pressed(KeyCode::KeyA) || pad(GamepadButton::DPadLeft) {
+        let car = garage.car + CARS - 1;
+        garage.pick(car);
     }
     if go && library.current().is_some() {
         next.set(Screen::Race);

@@ -10,6 +10,7 @@ use tenths_sim::car::{GRAVITY, RIDE, WHEEL_R, WHEELS};
 
 use crate::boost::{self, Glow};
 use crate::car_model::{self, Model};
+use crate::garage::CARS;
 use crate::game::{Drive, GhostOf, Screen, Seat, Seen};
 use crate::library::{Library, Trace};
 use crate::noise::smoothstep;
@@ -97,14 +98,19 @@ struct GhostRoot;
 #[derive(Component)]
 struct GhostWheel(usize);
 
-/// What cars are made of.
-#[derive(Resource)]
-struct Kit {
+/// The meshes of one design.
+struct Parts {
     paint: [Handle<Mesh>; SEATS],
     /// Carbon, glass, head lamps and tail lamps.
     body: [Handle<Mesh>; 4],
     /// Tyre, rim, disc and caliper.
     wheel: [Handle<Mesh>; 4],
+}
+
+/// What cars are made of.
+#[derive(Resource)]
+struct Kit {
+    cars: [Parts; CARS],
     fire: Handle<Mesh>,
     pool: Handle<Mesh>,
     dark: Handle<Mesh>,
@@ -159,11 +165,14 @@ fn spawn(
     let metal = materials.add(StandardMaterial { perceptual_roughness: 0.28, metallic: 0.9, ..default() });
     let ghost = holograms.add(Hologram { color: LinearRgba::WHITE });
 
-    let paint = PAINT.map(|color| meshes.add(car_model::car(color).paint.mesh()));
-    let Model { carbon: b, glass: c, head: d, tail: e, .. } = car_model::car(PAINT[0]);
-    let body = [b, c, d, e].map(|s| meshes.add(s.mesh()));
-    let wheel = car_model::wheel();
-    let wheel = [wheel.tyre, wheel.rim, wheel.disc, wheel.caliper].map(|s| meshes.add(s.mesh()));
+    let cars = std::array::from_fn(|design| {
+        let paint = PAINT.map(|color| meshes.add(car_model::car(design, color).paint.mesh()));
+        let Model { carbon: b, glass: c, head: d, tail: e, .. } = car_model::car(design, PAINT[0]);
+        let body = [b, c, d, e].map(|s| meshes.add(s.mesh()));
+        let wheel = car_model::wheel(design);
+        let wheel = [wheel.tyre, wheel.rim, wheel.disc, wheel.caliper].map(|s| meshes.add(s.mesh()));
+        Parts { paint, body, wheel }
+    });
     let (fire, pool) = (meshes.add(boost::fire()), meshes.add(boost::pool()));
 
     let mut dark = Shape::default();
@@ -179,28 +188,24 @@ fn spawn(
     let dark = meshes.add(dark.mesh());
     let shade = materials.add(StandardMaterial { unlit: true, alpha_mode: AlphaMode::Blend, depth_bias: 60.0, ..default() });
 
-    commands.spawn((GhostRoot, Transform::default(), Visibility::Hidden)).with_children(|p| {
-        light_car(p, &paint[0], &body, &wheel[0], &ghost, GhostWheel);
-    });
-    commands.insert_resource(Kit { paint, body, wheel, fire, pool, dark, gloss, carbon, glass, rubber, metal, shade, ghost });
+    commands.spawn((GhostRoot, Transform::default(), Visibility::Hidden));
+    commands.insert_resource(Kit { cars, fire, pool, dark, gloss, carbon, glass, rubber, metal, shade, ghost });
 }
 
 /// The shape of a car as a hologram. `mark` gets 0 to 3 for the wheels and 4 for the rest.
 fn light_car<M: Bundle>(
     p: &mut ChildSpawnerCommands,
-    paint: &Handle<Mesh>,
-    body: &[Handle<Mesh>; 4],
-    tyre: &Handle<Mesh>,
+    parts: &Parts,
     look: &Handle<Hologram>,
     mark: impl Fn(usize) -> M,
 ) {
-    for mesh in [paint, &body[0], &body[1]] {
+    for mesh in [&parts.paint[0], &parts.body[0], &parts.body[1]] {
         p.spawn((mark(4), Mesh3d(mesh.clone()), MeshMaterial3d(look.clone()), NotShadowCaster));
     }
     for (i, mount) in WHEELS.iter().enumerate() {
         p.spawn((
             mark(i),
-            Mesh3d(tyre.clone()),
+            Mesh3d(parts.wheel[0].clone()),
             MeshMaterial3d(look.clone()),
             Transform::from_translation(mount.as_vec3() + Vec3::Y * (WHEEL_R - RIDE) as f32),
             NotShadowCaster,
@@ -213,11 +218,16 @@ fn build(
     mut commands: Commands,
     seats: Query<(Entity, &Seat), Added<Seat>>,
     kit: Res<Kit>,
+    ghost: Single<Entity, With<GhostRoot>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut holograms: ResMut<Assets<Hologram>>,
     mut glows: ResMut<Assets<Glow>>,
 ) {
     for (entity, seat) in &seats {
+        let parts = &kit.cars[seat.car];
+        if seat.no == 0 {
+            commands.entity(*ghost).despawn_children().with_children(|p| light_car(p, parts, &kit.ghost, GhostWheel));
+        }
         let no = seat.no;
         let lamp = |r: f32, g: f32, b: f32| StandardMaterial { base_color: Color::linear_rgb(r, g, b), perceptual_roughness: 0.3, ..default() };
         let head = materials.add(lamp(0.8, 0.8, 0.8));
@@ -225,9 +235,9 @@ fn build(
         let disc = materials.add(StandardMaterial { perceptual_roughness: 0.35, metallic: 0.8, ..default() });
         let light = holograms.add(Hologram { color: (PAINT[seat.paint] * 2.2).with_alpha(0.7) });
         let flame = glows.add(Glow { color: LinearRgba::NONE });
-        let paint = &kit.paint[seat.paint];
-        let [carbon, glass, front, back] = &kit.body;
-        let [tyre, rim, plate, caliper] = &kit.wheel;
+        let paint = &parts.paint[seat.paint];
+        let [carbon, glass, front, back] = &parts.body;
+        let [tyre, rim, plate, caliper] = &parts.wheel;
         let part = |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>| {
             (Of(no), Skin::Solid, Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), RenderLayers::layer(no + 1))
         };
@@ -240,7 +250,7 @@ fn build(
                     p.spawn(part(mesh, material));
                 }
                 for side in [-1.0, 1.0] {
-                    p.spawn((burning(&kit.fire), Flame::Fire, Transform::from_translation(car_model::EXHAUST * Vec3::new(side, 1.0, 1.0) - Vec3::Z * 0.05)));
+                    p.spawn((burning(&kit.fire), Flame::Fire, Transform::from_translation(car_model::EXHAUST[seat.car] * Vec3::new(side, 1.0, 1.0) - Vec3::Z * 0.05)));
                 }
             });
             for index in 0..4 {
@@ -258,7 +268,7 @@ fn build(
                 });
             }
             p.spawn((Transform::default(), Visibility::default())).with_children(|p| {
-                light_car(p, paint, &kit.body, tyre, &light, |_| (Of(no), Skin::Light, RenderLayers::none()));
+                light_car(p, parts, &light, |_| (Of(no), Skin::Light, RenderLayers::none()));
             });
         });
         commands.entity(entity).insert(Looks { head, tail, disc, flame, fire: 0.0, last_vel: Vec3::ZERO, heat: 0.0, steer: 0.0 });

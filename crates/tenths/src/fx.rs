@@ -347,7 +347,7 @@ fn trail(time: Res<Time>, seats: Query<(&Seat, &Seen)>, mut trails: ResMut<Trail
         if strong <= 0.0 && line.is_empty() {
             continue;
         }
-        let ends = [-0.89, 0.89].map(|x| seen.pos + seen.rot * Vec3::new(x, 0.21, 2.02));
+        let ends = [-1.0, 1.0].map(|s| seen.pos + seen.rot * (crate::car_model::LAMP[seat.car] * Vec3::new(s, 1.0, 1.0)));
         // A respawn is no line.
         if line.back().is_some_and(|last| last.0[0].distance(ends[0]) > 8.0) {
             line.clear();
