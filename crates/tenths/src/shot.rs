@@ -3,6 +3,8 @@
 //! `--shot out.png`: the auto driver drives and frame after frame is drawn offscreen at a fixed 60 per second.
 //! - `--track 0..5`: 0 is the track of the day
 //! - `--at 3.5`: seconds since the start; several, as in `--at 3.5,8`, write out-1.png, out-2.png
+//! - `--car 0..3`: which car
+//! - `--count`: with the countdown before the start
 //! - `--menu`: the menu instead of a race
 //! - `--party 3`: that many auto drivers race together, or wait in the lobby with `--menu`
 //! - `--orbit turn,height,distance`: look at the car from the side
@@ -36,6 +38,8 @@ pub struct Shot {
     pub sound: Option<String>,
     bench: bool,
     pub menu: bool,
+    pub car: usize,
+    pub count: bool,
     pub track: usize,
     pub party: usize,
     pub orbit: Option<Vec3>,
@@ -69,6 +73,8 @@ impl Shot {
             sound: value("--sound"),
             bench: has("--bench"),
             menu: has("--menu"),
+            car: value("--car").map_or(0, |s| s.parse().expect("a car number")),
+            count: has("--count"),
             track: value("--track").map_or(1, |s| s.parse().expect("a track number")),
             party: value("--party").map_or(0, |s| s.parse().expect("a number of players")),
             orbit: value("--orbit").map(|s| Vec3::from_slice(&numbers(s, ','))),

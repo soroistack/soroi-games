@@ -489,6 +489,7 @@ mod tests {
         app.add_plugins((MinimalPlugins, StatesPlugin, GamePlugin, PartyPlugin))
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)))
             .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::garage::Garage>()
             .insert_resource(Library::in_folder(&folder, 1))
             .insert_state(Screen::Lobby);
         let players = |world: &World| world.resource::<Party>().players.iter().flatten().filter(|p| p.here()).count();

@@ -7,6 +7,7 @@ mod car_model;
 mod car_view;
 mod fx;
 mod game;
+mod garage;
 mod hud;
 mod land;
 mod library;
@@ -41,6 +42,10 @@ fn main() {
         shot.is_some(),
         shot.as_ref().map_or(1, |s| s.track),
     ))
+    .insert_resource(match &shot {
+        Some(shot) => garage::Garage { car: shot.car },
+        None => garage::Garage::load(),
+    })
     .add_plugins((
         game::GamePlugin,
         sky::SkyPlugin,

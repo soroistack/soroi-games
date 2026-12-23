@@ -7,9 +7,11 @@ use tenths_sim::car::{Car, DT};
 use tenths_sim::track::Track;
 use tenths_sim::{Event, Input, Race};
 
+use crate::garage::{CARS, Garage};
 use crate::library::{Library, Medal};
 use crate::motor::Motor;
 use crate::party::Party;
+use crate::world::Now;
 
 #[derive(States, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Screen {
@@ -28,6 +30,11 @@ pub enum GhostOf {
     Pilot,
     Nobody,
 }
+
+/// Time to look at the car and the first corner.
+const FIRST: Count = Count { left: 3.0 * 0.8, beat: 0.8 };
+/// After a restart you know them.
+const AGAIN: Count = Count { left: 3.0 * 0.42, beat: 0.42 };
 
 /// How the run that just finished compares.
 #[derive(Clone, Copy)]
@@ -49,6 +56,16 @@ pub struct Seat {
     /// Counts restarts, so the camera and the motor know when to jump.
     pub starts: u32,
     pub paint: usize,
+    /// Which of the car designs it is.
+    pub car: usize,
+}
+
+/// Three, two, one, go.
+#[derive(Clone, Copy)]
+struct Count {
+    left: f32,
+    /// Seconds for each number.
+    beat: f32,
 }
 
 #[derive(Resource)]
@@ -61,6 +78,7 @@ pub struct Drive {
     pub outcome: Option<Outcome>,
     /// The auto driver has the wheel.
     pub auto: bool,
+    count: Option<Count>,
     rest: f32,
     gates: usize,
 }
@@ -147,6 +165,7 @@ fn load(
         ),
         outcome: None,
         auto: false,
+        count: (shot.is_none() || shot.is_some_and(|s| s.count)).then_some(FIRST),
         rest: 0.0,
         gates: entry.track.gates.len(),
     });
@@ -159,16 +178,17 @@ fn seat(
     screen: Res<State<Screen>>,
     drive: Option<Res<Drive>>,
     party: Res<Party>,
+    garage: Res<Garage>,
     seats: Query<Entity, With<Seat>>,
-    mut was: Local<(usize, Vec<usize>, u32)>,
+    mut was: Local<(usize, Vec<usize>, u32, usize)>,
     mut starts: Local<u32>,
 ) {
     let Some(drive) = drive else { return };
     let together = *screen.get() == Screen::Party;
     let now = if together {
-        (drive.index, party.racers.clone(), party.round)
+        (drive.index, party.racers.clone(), party.round, garage.car)
     } else {
-        (drive.index, vec![0], 0)
+        (drive.index, vec![0], 0, garage.car)
     };
     if *was == now {
         return;
@@ -191,6 +211,8 @@ fn seat(
             race,
             starts: *starts,
             paint,
+            // The first one gets the car picked in the menu, the others the next ones. All drive the same.
+            car: (garage.car + paint) % CARS,
         });
     }
 }
@@ -214,6 +236,7 @@ fn take_wheel(
             && let Ok(mut seat) = seats.single_mut()
         {
             drive.restart(&mut seat);
+            drive.count = (!auto || shot.is_some_and(|s| s.count)).then_some(FIRST);
         }
     }
 }
@@ -272,12 +295,23 @@ impl Drive {
         self.gates
     }
 
+    /// The number to call out before the start.
+    pub fn counting(&self) -> Option<u32> {
+        self.count.map(|c| ((c.left / c.beat).ceil() as u32).clamp(1, 3))
+    }
+
+    /// 1 when the first countdown starts, 0 from "one" on. Always 0 after a restart.
+    pub fn arriving(&self) -> f32 {
+        self.count.filter(|c| c.beat == FIRST.beat).map_or(0.0, |c| (c.left / c.beat - 1.0).max(0.0) / 2.0)
+    }
+
     pub fn restart(&mut self, seat: &mut Seat) {
         seat.race = self.fresh.clone();
         seat.before = seat.race.car.clone();
         seat.starts += 1;
         self.left_over = 0.0;
         self.outcome = None;
+        self.count = (!self.auto).then_some(AGAIN);
         self.rest = 0.0;
     }
 }
@@ -351,6 +385,7 @@ fn step(
     keys: Res<ButtonInput<KeyCode>>,
     pads: Query<&Gamepad>,
     shot: Option<Res<crate::shot::Shot>>,
+    now: Option<Res<Now>>,
     mut library: ResMut<Library>,
     drive: Option<ResMut<Drive>>,
     mut seats: Query<(&mut Seat, &mut Seen)>,
@@ -366,6 +401,17 @@ fn step(
     };
     let mut input = player_input(&keys, &pads);
     seen.hit = 0.0;
+    if let Some(count) = &mut drive.count {
+        // The track may still be on its way.
+        if now.is_none_or(|n| n.track == entry.track.id) {
+            count.left -= time.delta_secs().min(0.1);
+        }
+        if count.left > 0.0 {
+            seat.show(&mut seen, input, 0.0);
+            return;
+        }
+        drive.count = None;
+    }
     // After a long hitch the race goes on from where it was, instead of jumping ahead.
     drive.left_over += time.delta_secs_f64().min(0.1);
     while drive.left_over >= DT {
@@ -383,7 +429,9 @@ fn step(
                 .copied()
                 .unwrap_or_default();
         }
-        seat.step(&mut seen, input, &entry.track, &mut happened);
+        // The clock starts by itself, with the gas on for one step: a saved run starts with the first touch of it.
+        let go = Input { gas: input.gas || !seat.race.started, ..input };
+        seat.step(&mut seen, go, &entry.track, &mut happened);
         for &event in &seat.race.events {
             if let Event::Finish(time) = event {
                 drive.outcome = Some(Outcome {
@@ -426,6 +474,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, StatesPlugin, GamePlugin))
             .init_resource::<Party>()
+            .init_resource::<Garage>()
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
                 1.0 / 60.0,
             )))
@@ -480,7 +529,7 @@ mod tests {
             }
             let want = bot.drive(&race);
             let mut held = Vec::new();
-            if want.gas || !race.started {
+            if want.gas {
                 held.push(KeyCode::KeyW);
             }
             if want.brake {

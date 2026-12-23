@@ -7,7 +7,7 @@ use bevy::post_process::effect_stack::{ChromaticAberration, Vignette};
 use bevy::prelude::*;
 use bevy::render::view::{NoIndirectDrawing, Tonemapping};
 
-use crate::game::{Moved, Screen, Seat, Seen};
+use crate::game::{Drive, Moved, Screen, Seat, Seen};
 use crate::shot::Shot;
 
 pub struct CameraPlugin;
@@ -129,13 +129,15 @@ fn follow(
     time: Res<Time>,
     screen: Res<State<Screen>>,
     seats: Query<(&Seat, &Seen)>,
+    drive: Option<Res<Drive>>,
     shot: Option<Res<Shot>>,
     mut eyes: Query<(&Eye, &mut View, &mut Transform, &mut Projection, Option<&mut ChromaticAberration>)>,
 ) {
     let count = seats.iter().len();
+    let arriving = drive.filter(|_| *screen.get() == Screen::Race).map_or(0.0, |d| d.arriving());
     for (eye, mut view, mut transform, mut projection, split) in &mut eyes {
         if let Some((seat, seen)) = seats.iter().find(|(s, _)| s.no == eye.0) {
-            chase(&time, *screen.get(), seat, seen, shot.as_deref(), count, (&mut view, &mut transform, &mut projection));
+            chase(&time, *screen.get(), seat, seen, shot.as_deref(), count, arriving, (&mut view, &mut transform, &mut projection));
         }
         if let Some(mut split) = split {
             split.intensity = view.kick * 0.010;
@@ -150,6 +152,7 @@ fn chase(
     seen: &Seen,
     shot: Option<&Shot>,
     count: usize,
+    arriving: f32,
     (view, transform, projection): (&mut View, &mut Transform, &mut Projection),
 ) {
     let dt = time.delta_secs();
@@ -222,10 +225,13 @@ fn chase(
     let rumble = view.shake + fast.powi(3) * 0.008 + push * 0.02;
     let shake = Vec3::new(fastrand::f32() - 0.5, fastrand::f32() - 0.5, 0.0) * rumble;
 
-    let mut eye = seen.pos - view.dir * back + high * 2.15;
+    // Before the first start it comes around the car from the front.
+    let round = arriving * arriving * (3.0 - 2.0 * arriving);
+    let from = Quat::from_axis_angle(high, round * 2.6) * view.dir;
+    let mut eye = seen.pos - from * (back + round * 0.4) + high * (2.15 - 1.1 * round);
     // Never under water.
     eye.y = eye.y.max(1.2);
-    let target = seen.pos + view.dir * 6.0 + high * 0.75;
+    let target = seen.pos + view.dir * 6.0 * (1.0 - round) + high * (0.75 - 0.35 * round);
     *transform = Transform::from_translation(eye).looking_at(target, view.up);
     transform.rotate_local_z(view.roll);
     let shake = transform.rotation * shake;

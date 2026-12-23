@@ -230,7 +230,7 @@ fn file_name(track: &Track) -> String {
 }
 
 /// TENTHS_DATA, or the usual place for app data.
-fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<PathBuf> {
     use std::env::var_os;
     if let Some(dir) = var_os("TENTHS_DATA") {
         return Some(dir.into());

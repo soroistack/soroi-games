@@ -31,6 +31,17 @@ impl Plugin for SoundPlugin {
     }
 }
 
+/// What a car went through last, so each hit and each landing sounds once.
+#[derive(Default)]
+struct Felt {
+    flown: f32,
+    /// How fast it came down, in metres per second.
+    fall: f32,
+    hit: f32,
+    scrape: f32,
+    shifts: u32,
+}
+
 /// One set for each car.
 #[derive(Resource, Default)]
 struct Dials([Arc<Panel>; SEATS]);
@@ -45,6 +56,7 @@ fn start(mut commands: Commands, dials: Res<Dials>, mut synths: ResMut<Assets<Sy
 }
 
 fn turn_dials(
+    time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     screen: Res<State<Screen>>,
     drive: Option<Res<Drive>>,
@@ -56,7 +68,7 @@ fn turn_dials(
     mut happened: MessageReader<Happened>,
     mut changed: MessageReader<TrackChanged>,
     mut muted: Local<bool>,
-    mut flown: Local<[f32; SEATS]>,
+    mut felt: Local<[Felt; SEATS]>,
     mut was: Local<Screen>,
     mut last_count: Local<u32>,
 ) {
@@ -70,15 +82,15 @@ fn turn_dials(
     let volume = match cars {
         _ if *muted => 0.0,
         _ if menu => 0.30,
-        1 => 0.95,
-        n => 1.05 / (n as f32).sqrt(),
+        1 => 0.72,
+        n => 0.90 / (n as f32).sqrt(),
     };
     for (no, panel) in dials.0.iter().enumerate() {
         panel.volume.set(if no < cars { volume } else { 0.0 });
     }
     let track = library.entries[drive.index].as_ref().map(|e| &*e.track);
     for (seat, seen, motor) in &seats {
-        turn_car(&dials.0[seat.no], seat, seen, motor, track, now.wet, &mut flown[seat.no]);
+        turn_car(&dials.0[seat.no], seat, seen, motor, track, now.wet, time.delta_secs(), &mut felt[seat.no]);
     }
 
     let strike = |no: usize, kind: Kind, loud: f32, wait: f32, pan: f32| {
@@ -96,7 +108,7 @@ fn turn_dials(
         return;
     }
     let together = *screen.get() == Screen::Party;
-    if let Some(count) = party.counting()
+    if let Some(count) = party.counting().or(drive.counting())
         && count != *last_count
     {
         *last_count = count;
@@ -106,7 +118,7 @@ fn turn_dials(
         let no = *no;
         match *event {
             Event::Checkpoint(..) if together => strike(no, Kind::Bell(659.3), 0.22, 0.0, no as f32 * 0.4 - 0.6),
-            Event::Start if together => {
+            Event::Start => {
                 *last_count = 0;
                 if no == 0 {
                     strike(0, Kind::Bell(784.0), 0.6, 0.0, 0.0);
@@ -132,16 +144,17 @@ fn turn_dials(
                 strike(no, Kind::Bell(185.0), 0.45, 0.16, 0.0);
             }
             Event::Splash => strike(no, Kind::Splash, 0.9, 0.0, 0.0),
-            Event::Start => strike(no, Kind::Bell(784.0), 0.30, 0.0, 0.0),
             Event::Respawn => strike(no, Kind::Whoosh, 0.6, 0.0, 0.0),
         }
     }
 }
 
-fn turn_car(p: &Panel, seat: &Seat, seen: &Seen, motor: &Motor, track: Option<&Track>, wet: f32, flown: &mut f32) {
+fn turn_car(p: &Panel, seat: &Seat, seen: &Seen, motor: &Motor, track: Option<&Track>, wet: f32, dt: f32, felt: &mut Felt) {
     let car = &seat.race.car;
+    p.car.set(seat.car as f32);
     p.rpm.set(motor.rpm);
     p.gas.set(motor.gas);
+    p.cut.set(if motor.cut { 1.0 } else { 0.0 });
     p.shifts.set(motor.shifts as f32);
     p.speed.set(seen.speed);
     // Tyres that only corner hard whisper, so you hear a slide before it comes.
@@ -150,7 +163,9 @@ fn turn_car(p: &Panel, seat: &Seat, seen: &Seen, motor: &Motor, track: Option<&T
     p.brake.set(if seen.brake && seen.speed > 4.0 { 1.0 } else { 0.0 });
     p.boost.set((car.boost as f32 * 3.0).min(1.0).max(car.shove as f32 * 0.55));
     p.road.set(car.grounded() as f32 / 4.0);
-    p.scrape.set((seen.hit * 0.45).min(1.0));
+    let rub = (seen.hit * 0.45).min(1.0);
+    felt.scrape = if rub > felt.scrape { rub } else { felt.scrape * (-dt / 0.07).exp() };
+    p.scrape.set(felt.scrape);
     p.wet.set(wet);
 
     if let Some(track) = track {
@@ -163,17 +178,27 @@ fn turn_car(p: &Panel, seat: &Seat, seen: &Seen, motor: &Motor, track: Option<&T
 
     let Ok(mut strikes) = p.strikes.lock() else { return };
     let mut strike = |kind: Kind, loud: f32, wait: f32, pan: f32| strikes.push(Strike { kind, loud, wait, pan });
-    if seen.hit > 1.5 {
+    // Rubbing along a wall is one hit and then a scrape, not a hit in every frame.
+    felt.hit -= dt * 14.0;
+    if seen.hit > felt.hit.max(1.2) {
         let side = (seen.rot.inverse() * (seen.hit_at - seen.pos)).x.clamp(-1.0, 1.0);
-        strike(Kind::Knock, (0.10 + seen.hit * 0.045).min(0.75), 0.0, side);
+        let hard = ((seen.hit - 1.2) / 15.0).clamp(0.0, 1.0).powf(0.7);
+        strike(Kind::Crash(hard), 0.16 + 0.74 * hard, 0.0, side);
+        felt.hit = seen.hit + 2.0;
+    }
+    if felt.shifts != motor.shifts {
+        felt.shifts = motor.shifts;
+        strike(Kind::Gear, 0.30, 0.02, 0.0);
     }
     if car.grounded() == 0 {
-        *flown = car.air_time as f32;
-    } else if *flown > 0.0 {
-        if *flown > 0.22 {
-            strike(Kind::Landing, (*flown * 0.85).min(0.9), 0.0, 0.0);
+        felt.flown = car.air_time as f32;
+        felt.fall = -seen.vel.dot(seen.rot * Vec3::Y);
+    } else if felt.flown > 0.0 {
+        if felt.flown > 0.12 && felt.fall > 1.0 {
+            let hard = ((felt.fall - 1.0) / 13.0).clamp(0.0, 1.0).powf(0.7);
+            strike(Kind::Landing { hard, quick: (seen.speed / 40.0).min(1.0) }, 0.22 + 0.72 * hard, 0.0, 0.0);
         }
-        *flown = 0.0;
+        felt.flown = 0.0;
     }
 }
 

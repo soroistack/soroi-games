@@ -83,7 +83,7 @@ impl Plugin for HudPlugin {
                 Update,
                 (
                     scale,
-                    (tick, revs, splits, ghost_line, result).run_if(in_state(Screen::Race)),
+                    (tick, revs, call_out, splits, ghost_line, result).run_if(in_state(Screen::Race)),
                 ),
             )
             .add_systems(PreUpdate, renew.after(Moved).run_if(in_state(Screen::Race)));
@@ -137,6 +137,9 @@ struct GhostText;
 
 #[derive(Component)]
 struct StartHint;
+
+#[derive(Component)]
+struct CallOut;
 
 #[derive(Component)]
 struct ResultPanel;
@@ -229,18 +232,14 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, library: Res<Library>) {
         .spawn((
             Hud,
             StartHint,
-            corner(px(0), px(0), percent(10), auto(), AlignItems::Center),
+            Visibility::Hidden,
+            corner(px(0), px(0), auto(), px(130), AlignItems::Center),
         ))
         .with_children(|p| {
-            p.spawn(fonts.strong("Hold W or Up to go", 34.0, INK));
-            p.spawn(fonts.label("The clock starts when you do", 19.0, DIM));
-            p.spawn(Node {
-                height: px(10),
-                ..default()
-            });
             p.spawn(keys(
                 &fonts,
                 &[
+                    ("W", "gas"),
                     ("A D", "steer"),
                     ("S", "brake, tap it in a corner to slide"),
                 ],
@@ -256,6 +255,12 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, library: Res<Library>) {
                 ],
             ));
         });
+    commands
+        .spawn((
+            Hud,
+            corner(px(0), px(0), percent(16), auto(), AlignItems::Center),
+        ))
+        .with_child((CallOut, fonts.strong("", 170.0, INK)));
     commands.spawn((
         Hud,
         ResultPanel,
@@ -303,7 +308,6 @@ fn tick(
         Single<&mut Text, With<ClockText>>,
         Single<&mut Text, With<SpeedText>>,
     )>,
-    mut hint: Single<&mut Visibility, With<StartHint>>,
 ) {
     let (seat, seen) = *seat;
     let time = match seat.race.finished {
@@ -315,11 +319,22 @@ fn tick(
     texts
         .p1()
         .set_if_neq(Text(format!("{:.0}", seen.speed * 3.6)));
-    hint.set_if_neq(if seat.race.started {
-        Visibility::Hidden
-    } else {
-        Visibility::Inherited
-    });
+}
+
+/// Three, two, one, go. The first time on a track the keys are there to read.
+fn call_out(
+    drive: Option<Res<Drive>>,
+    seat: Single<&Seat>,
+    call: Single<(&mut Text, &mut TextColor), With<CallOut>>,
+    mut hint: Single<&mut Visibility, With<StartHint>>,
+) {
+    let Some(drive) = drive else { return };
+    let (mut text, mut color) = call.into_inner();
+    let counting = drive.counting();
+    let go = !drive.auto && counting.is_none() && seat.race.time() < 700;
+    text.set_if_neq(Text(counting.map_or(if go { "Go".into() } else { String::new() }, |n| n.to_string())));
+    color.set_if_neq(TextColor(if go { FASTER } else { INK }));
+    hint.set_if_neq(if drive.arriving() > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
 }
 
 fn revs(motor: Single<&Motor>, mut gear: Single<&mut Text, With<GearText>>, bar: Single<(&mut Node, &mut BackgroundColor), With<RevBar>>) {

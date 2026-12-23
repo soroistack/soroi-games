@@ -1,5 +1,5 @@
-//! The sound itself, sample by sample. Every cylinder fires into a pipe, tyres stick and slip, and knocks ring like the
-//! metal they come from. The game only turns the dials.
+//! The sound itself, sample by sample. Every cylinder fires into a pipe and a body that colour it, tyres stick and slip,
+//! and a crash is a few hundred small breaks. The game only turns the dials.
 
 use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -24,8 +24,12 @@ impl Dial {
 #[derive(Default)]
 pub struct Panel {
     pub volume: Dial,
+    /// Which car it is, for its motor.
+    pub car: Dial,
     pub rpm: Dial,
     pub gas: Dial,
+    /// 1 while the limiter takes the spark away.
+    pub cut: Dial,
     /// Counts up with every gear.
     pub shifts: Dial,
     /// Metres per second.
@@ -46,8 +50,12 @@ pub struct Panel {
 pub enum Kind {
     /// Hertz.
     Bell(f32),
-    Knock,
-    Landing,
+    /// Into a wall: 0 a touch, 1 as hard as it gets.
+    Crash(f32),
+    /// Back on the wheels, as hard as a crash. Rubber squeals more the faster the road goes by.
+    Landing { hard: f32, quick: f32 },
+    /// A gear goes in.
+    Gear,
     Splash,
     Whoosh,
     Tick,
@@ -136,138 +144,285 @@ impl Pipe {
     }
 }
 
-const CYLINDERS: usize = 8;
+/// How many samples the colour of an exhaust lasts.
+const TAPS: usize = 2048;
 
-struct Bank {
+/// What makes one motor sound unlike another.
+struct Make {
+    /// The pipe each cylinder fires into, in the order they fire, and how hard.
+    order: &'static [(usize, f32)],
+    /// How far it turns when the dial says 1.
+    quick: f32,
+    /// Seconds the sound takes through the two pipes.
+    long: [f32; 2],
+    /// How loud the body answers at 90, 180, 360, 720, 1440, 2880 and 5760 hertz.
+    colour: [f32; 7],
+    drive: f32,
+    turbo: f32,
+    whine: f32,
+    pops: f32,
+    level: f32,
+}
+
+const MAKES: [Make; 4] = [
+    // Eight cylinders that never take turns evenly between the sides: a deep, rolling beat.
+    Make {
+        order: &[(0, 1.0), (1, 0.82), (1, 1.12), (0, 0.90), (1, 0.96), (0, 1.16), (0, 0.80), (1, 1.06)],
+        quick: 0.86,
+        long: [0.0071, 0.0079],
+        colour: [0.9, 1.3, 1.3, 1.1, 1.2, 1.2, 0.55],
+        drive: 1.5,
+        turbo: 0.35,
+        whine: 0.5,
+        pops: 1.0,
+        level: 1.0,
+    },
+    // Ten small ones that scream.
+    Make {
+        order: &[(0, 1.0), (1, 0.93), (0, 1.06), (1, 0.90), (0, 0.96), (1, 1.08), (0, 0.92), (1, 1.03), (0, 1.05), (1, 0.94)],
+        quick: 1.52,
+        long: [0.0043, 0.0047],
+        colour: [1.3, 1.3, 1.0, 1.0, 1.2, 1.3, 0.70],
+        drive: 1.3,
+        turbo: 0.0,
+        whine: 1.6,
+        pops: 0.7,
+        level: 1.0,
+    },
+    // Five in a row and a big turbo.
+    Make {
+        order: &[(0, 1.0), (0, 0.78), (0, 1.14), (0, 0.88), (0, 1.05)],
+        quick: 0.92,
+        long: [0.0088, 0.0082],
+        colour: [1.5, 1.0, 1.2, 1.3, 1.1, 1.0, 0.45],
+        drive: 1.9,
+        turbo: 1.0,
+        whine: 0.9,
+        pops: 1.6,
+        level: 1.0,
+    },
+    // A flat six with a dry rasp.
+    Make {
+        order: &[(0, 1.0), (1, 0.90), (0, 1.08), (1, 0.84), (0, 0.94), (1, 1.12)],
+        quick: 1.0,
+        long: [0.0062, 0.0066],
+        colour: [1.6, 1.3, 1.0, 1.1, 1.4, 1.2, 0.60],
+        drive: 1.6,
+        turbo: 0.0,
+        whine: 0.7,
+        pops: 1.2,
+        level: 1.0,
+    },
+];
+
+/// The answer of metal, pipe and road to one sharp push: many short tones close together, as a recording has them.
+fn answer(colour: &[f32; 7], seed: u32) -> Vec<f32> {
+    let mut noise = Noise(seed);
+    let mut out = vec![0.0f32; TAPS];
+    let loud = |pitch: f32| {
+        let at = (pitch / 90.0).log2().clamp(0.0, 5.999);
+        let i = at as usize;
+        colour[i] + (colour[i + 1] - colour[i]) * at.fract()
+    };
+    for k in 0..46 {
+        let pitch = 62.0 * 2f32.powf(k as f32 * 0.148 + noise.next() * 0.06);
+        let lasts = 0.016 * (300.0 / pitch).powf(0.55);
+        let size = loud(pitch) * (0.65 + 0.35 * noise.next()) * (pitch / 300.0).powf(0.28);
+        let turn = noise.next() * TAU;
+        for (i, v) in out.iter_mut().enumerate() {
+            let t = i as f32 * STEP;
+            *v += size * (pitch * t * TAU + turn).sin() * (-t / lasts).exp();
+        }
+    }
+    let mut soft = Low::default();
+    for (i, v) in out.iter_mut().enumerate() {
+        let t = i as f32 * STEP;
+        *v += soft.run(noise.next(), 2600.0) * 5.0 * (-t / 0.007).exp();
+        *v *= (1.0 - i as f32 / TAPS as f32).powf(0.7);
+    }
+    let size = out.iter().map(|v| v * v).sum::<f32>().sqrt();
+    // Backwards, the way it is read.
+    out.iter().rev().map(|v| v / size).collect()
+}
+
+struct Side {
     first: Pipe,
     second: Pipe,
     still: Low,
-    tone: Ring,
-    bright: Ring,
+    sharp: Low,
+    tone: Low,
+    edge: Low,
     chest: Ring,
+    answer: Vec<f32>,
+    /// The last pushes, twice in a row, so they can always be read in one piece.
+    past: Vec<f32>,
+}
+
+impl Side {
+    fn body(&mut self, at: usize, v: f32) -> f32 {
+        self.past[at] = v;
+        self.past[at + TAPS] = v;
+        let past = &self.past[at + 1..at + 1 + TAPS];
+        let mut sums = [0.0f32; 8];
+        for (p, a) in past.chunks_exact(8).zip(self.answer.chunks_exact(8)) {
+            for i in 0..8 {
+                sums[i] += p[i] * a[i];
+            }
+        }
+        sums.iter().sum()
+    }
 }
 
 struct Engine {
+    make: usize,
     /// Through one full cycle of all cylinders, 0 to 1.
     phase: f32,
     next: usize,
     /// Seconds since each cylinder fired, and how hard.
-    fired: [(f32, f32); CYLINDERS],
-    banks: [Bank; 2],
+    fired: [(f32, f32); 10],
+    sides: [Side; 2],
+    at: usize,
     spool: f32,
     blow: f32,
     blow_tone: Ring,
     whistle: f32,
     whine: f32,
-    pops: f32,
+    /// How much fuel is left in the pipes, and the last bang it made.
+    fuel: f32,
+    bang: f32,
     had_gas: f32,
     intake: Ring,
+    valves: Ring,
 }
 
 impl Engine {
-    fn new() -> Engine {
-        let bank = |long: f32| Bank {
-            first: Pipe::new(long, -0.58, 2600.0),
-            second: Pipe::new(long * 0.31, 0.38, 4200.0),
+    fn new(make: usize) -> Engine {
+        let m = &MAKES[make];
+        let side = |i: usize| Side {
+            first: Pipe::new(m.long[i], -0.52, 4200.0),
+            second: Pipe::new(m.long[i] * 0.37, 0.30, 6000.0),
             still: Low::default(),
-            tone: Ring::default(),
-            bright: Ring::default(),
+            sharp: Low::default(),
+            tone: Low::default(),
+            edge: Low::default(),
             chest: Ring::default(),
+            answer: answer(&m.colour, 0x51ed_270b + 977 * (make * 2 + i) as u32),
+            past: vec![0.0; TAPS * 2],
         };
         Engine {
+            make,
             phase: 0.0,
             next: 0,
-            fired: [(1.0, 0.0); CYLINDERS],
-            banks: [bank(0.0061), bank(0.0068)],
+            fired: [(1.0, 0.0); 10],
+            sides: [side(0), side(1)],
+            at: 0,
             spool: 0.0,
             blow: 0.0,
             blow_tone: Ring::default(),
             whistle: 0.0,
             whine: 0.0,
-            pops: 0.0,
+            fuel: 0.0,
+            bang: 0.0,
             had_gas: 0.0,
             intake: Ring::default(),
+            valves: Ring::default(),
         }
     }
 
-    fn run(&mut self, rpm: f32, gas: f32, speed: f32, crack: bool, noise: &mut Noise) -> [f32; 2] {
-        // No two cylinders are quite the same. That is what makes it growl.
-        const HARD: [f32; CYLINDERS] = [1.0, 0.74, 1.16, 0.84, 0.92, 1.22, 0.72, 1.06];
-        const LATE: [f32; CYLINDERS] = [0.0, 0.008, -0.003, 0.005, -0.006, 0.004, 0.009, -0.004];
+    fn run(&mut self, rpm: f32, gas: f32, cut: f32, speed: f32, shift: bool, noise: &mut Noise) -> [f32; 2] {
+        let m = &MAKES[self.make];
+        let count = m.order.len();
         let revs = rpm / 8600.0;
-        if self.had_gas > 0.5 && gas < 0.5 {
-            if rpm > 4200.0 {
-                self.pops = revs;
+        if self.had_gas > 0.5 && gas <= 0.5 {
+            if revs > 0.45 {
+                self.fuel = self.fuel.max(revs * 0.9);
             }
             if self.spool > 0.4 {
                 self.blow = self.spool;
             }
         }
         self.had_gas = gas;
-        self.pops *= 1.0 - STEP / 0.45;
-        if crack {
-            self.pops = self.pops.max(0.8);
+        self.fuel = (self.fuel * (1.0 - STEP / 0.40)).max(cut * 0.8);
+        // Fuel that burns late, in the pipe. A gear that goes in always gives one.
+        let chance = self.fuel * self.fuel * m.pops * 34.0 * (1.0 - 0.8 * gas * (1.0 - cut));
+        let mut burst = if noise.next() * 0.5 + 0.5 < chance * STEP { 0.5 + noise.next().abs() * 1.3 } else { 0.0 };
+        if shift {
+            burst = 1.5;
+            self.fuel = self.fuel.max(0.55);
         }
+        self.bang = self.bang.max(burst) * (1.0 - STEP / 0.0032);
 
-        self.phase += rpm / 120.0 * STEP;
-        while self.phase >= (self.next as f32 + LATE[self.next % CYLINDERS]) / CYLINDERS as f32 {
-            let i = self.next % CYLINDERS;
-            let mut hard = HARD[i] * (0.24 + 0.76 * gas) * (1.0 + noise.next() * (0.16 - 0.11 * gas));
-            // Fuel that burns late, in the pipe.
-            if gas < 0.6 && noise.next() * 0.5 + 0.5 < self.pops * 0.30 {
-                hard += 1.3 + noise.next().abs() * 1.7;
-            }
-            self.fired[i] = (0.0, hard);
+        self.phase += rpm * m.quick / 120.0 * STEP;
+        while self.phase * count as f32 >= self.next as f32 {
+            let (_, hard) = m.order[self.next];
+            let spark = (0.25 + 0.75 * gas) * (1.0 - 0.93 * cut);
+            self.fired[self.next] = (0.0, hard * spark * (1.0 + noise.next() * (0.20 - 0.13 * gas)));
             self.next += 1;
-            if self.next >= CYLINDERS {
+            if self.next == count {
                 self.next = 0;
                 self.phase -= 1.0;
                 break;
             }
         }
-        let quick = 0.00105 - 0.00068 * revs.min(1.0);
+        let turn = (revs * m.quick).min(1.5);
+        let quick = 0.00125 / (1.0 + 2.1 * turn);
         let mut out = [0.0; 2];
         let mut breath = 0.0;
-        for (b, bank) in self.banks.iter_mut().enumerate() {
+        let one_pipe = m.order.iter().all(|c| c.0 == 0);
+        let hiss = noise.next();
+        for (b, side) in self.sides.iter_mut().enumerate() {
             let mut push = 0.0;
-            for i in (b..CYLINDERS).step_by(2) {
-                let (age, hard) = &mut self.fired[i];
-                let t = *age / quick;
+            for (i, (pipe, _)) in m.order.iter().enumerate() {
+                if *pipe != b && !one_pipe {
+                    continue;
+                }
+                let (age, hard) = self.fired[i];
+                let t = age / quick;
                 if t < 14.0 {
-                    push += *hard * t * (1.0 - t).exp();
-                    *age += STEP;
+                    push += hard * t * (1.0 - t).exp();
                 }
             }
             breath += push;
-            let push = push + noise.next() * push * 0.22;
-            let push = push - bank.still.run(push, 30.0);
-            let sound = bank.first.run(push);
-            let sound = bank.second.run(sound);
-            let hot = (sound * (0.55 + 0.75 * gas)).tanh();
+            // Never quite silent: numbers close to nothing are very slow to work with.
+            let push = push * (1.0 + hiss * 0.30) + hiss * 1e-6 + self.bang * (noise.next() * 1.5 + 0.8);
+            let push = push - side.still.run(push, 38.0);
+            // What leaves a pipe is how fast the push changes. That is the bark.
+            let bark = push - side.sharp.run(push, 1500.0);
+            let push = push * 0.55 + bark * (1.0 + 2.2 * gas);
+            let sound = side.first.run(push);
+            let sound = side.second.run(sound);
             // Wide open it is bright, off the gas the sound stays in the pipe.
-            let cutoff = 420.0 + (900.0 + 5200.0 * revs) * (0.16 + 0.84 * gas);
-            let (_, body) = bank.tone.run(hot, cutoff, 0.85);
-            let (edge, _) = bank.bright.run(hot, 1500.0 + 1300.0 * revs, 1.4);
-            let (chest, _) = bank.chest.run(hot, 85.0 + 75.0 * revs, 0.9);
-            out[b] = body * 0.58 + edge * (0.12 + 0.46 * gas * revs) + chest * 0.75;
+            let cutoff = 480.0 + (1500.0 + 8500.0 * revs) * (0.08 + 0.92 * gas) + self.bang * 5000.0;
+            let sound = side.edge.run(side.tone.run(sound, cutoff), cutoff * 1.6);
+            let hot = (sound * m.drive * (0.55 + 0.75 * gas)).tanh();
+            let (chest, low) = side.chest.run(hot, 74.0 + 58.0 * revs, 0.8);
+            out[b] = side.body(self.at, hot) * 0.62 + hot * 0.10 + (chest * 0.55 + low * 0.12) * (1.0 - 0.45 * revs);
         }
+        for (age, _) in &mut self.fired {
+            *age += STEP;
+        }
+        self.at = (self.at + 1) % TAPS;
 
-        let (air, _) = self.intake.run(breath * 0.35 + noise.next() * breath * 0.5, 330.0 + 620.0 * revs, 2.2);
-        let load = gas * (rpm / 5200.0).min(1.0);
-        let time = if load > self.spool { 0.65 } else { 0.35 };
+        // Air that rushes in, and the click of the valves.
+        let (air, _) = self.intake.run(breath * 0.35 + noise.next() * breath * 0.6, 300.0 + 700.0 * revs, 1.7);
+        let (click, _) = self.valves.run(noise.next() * breath, 3400.0, 1.6);
+        let load = gas * (1.0 - 0.4 * cut) * (rpm / 5200.0).min(1.0);
+        let time = if load > self.spool { 0.55 } else { 0.35 };
         ease(&mut self.spool, load, time);
-        self.whistle = (self.whistle + (2300.0 + 5200.0 * self.spool) * STEP) % 1.0;
-        self.whine = (self.whine + speed * 27.0 * STEP) % 2.0;
-        self.blow *= 1.0 - STEP / 0.16;
-        let flutter = 0.6 + 0.4 * (self.blow * 24.0).sin();
-        let (hiss, _) = self.blow_tone.run(noise.next(), 1500.0 + 2600.0 * self.blow, 1.1);
-        let middle = air * gas * 0.30
-            + (self.whistle * TAU).sin() * self.spool.powi(3) * 0.010
-            + ((self.whine * TAU).sin() + 0.5 * (self.whine * 1.5 * TAU).sin()) * (speed / 75.0).min(1.2) * (0.35 + 0.65 * gas) * 0.013
-            + hiss * self.blow.powf(1.3) * flutter * 0.42;
-        let strong = 0.50 + 0.50 * revs;
-        // One bank from each side.
-        [0, 1].map(|s| (out[s] * 0.66 + out[1 - s] * 0.34) * strong + middle)
+        self.whistle = (self.whistle + (2100.0 + 4700.0 * self.spool) * STEP) % 1.0;
+        self.whine = (self.whine + speed * 23.0 * STEP) % 2.0;
+        self.blow *= 1.0 - STEP / 0.17;
+        let flutter = 0.55 + 0.45 * (self.blow * 30.0).sin();
+        let (puff, _) = self.blow_tone.run(noise.next(), 1200.0 + 2300.0 * self.blow, 1.3);
+        let whine = (self.whine * TAU).sin() + 0.5 * (self.whine * 1.5 * TAU).sin() + 0.25 * (self.whine * 3.0 * TAU).sin();
+        let middle = air * gas * 0.34
+            + click * 0.05
+            + (self.whistle * TAU).sin() * self.spool.powi(3) * 0.016 * m.turbo
+            + whine * (speed / 75.0).min(1.2) * (0.35 + 0.65 * gas) * 0.012 * m.whine
+            + puff * self.blow.powf(1.3) * flutter * 0.55 * m.turbo;
+        let strong = (0.62 + 0.38 * revs) * m.level;
+        // One pipe from each side.
+        [0, 1].map(|s| (out[s] * 0.70 + out[1 - s] * 0.30) * strong + middle)
     }
 }
 
@@ -282,7 +437,9 @@ struct Tyres {
     deep: Low,
     spray: Low,
     kerb: f32,
-    metal: [Ring; 3],
+    metal: [Ring; 5],
+    grind: f32,
+    judder: Low,
     shake: f32,
 }
 
@@ -330,11 +487,18 @@ impl Tyres {
         let stone = (self.kerb * TAU).sin().max(0.0).powi(5);
         let bump = self.deep.run(stone * (1.0 + noise.next() * 0.7), 420.0) * f.kerb * f.road * go.min(1.0) * 0.75;
 
-        let mut metal = 0.0;
-        for (ring, pitch) in self.metal.iter_mut().zip([870.0, 1930.0, 3310.0]) {
-            metal += ring.run(noise.next(), pitch * (0.94 + 0.10 * go), 9.0).0;
+        // The side of the car on concrete: it catches and lets go, never a steady hiss.
+        if noise.next() * 0.5 + 0.5 < (260.0 + 900.0 * go) * STEP {
+            self.grind = noise.next().powi(3) * 5.0;
         }
-        let metal = metal * f.scrape * (0.35 + 0.65 * go) * 0.55;
+        self.grind *= 1.0 - STEP / 0.0011;
+        let judder = 0.35 + (self.judder.run(noise.next(), 26.0) * 22.0).abs().min(1.6);
+        let rub_on = (self.grind + hiss * 0.22) * judder;
+        let mut metal = 0.0;
+        for (ring, (pitch, size)) in self.metal.iter_mut().zip([(170.0, 1.5), (430.0, 1.3), (860.0, 1.0), (1510.0, 0.75), (2650.0, 0.5)]) {
+            metal += ring.run(rub_on, pitch * (0.90 + 0.14 * go), 3.2).0 * size;
+        }
+        let metal = (metal * 2.2).tanh() * f.scrape * (0.35 + 0.65 * go.min(1.0)) * 0.50;
         let both = howl + rub + bump + metal;
         [both + roll * 0.9 + wash, both + roll + wash * 0.8]
     }
@@ -362,15 +526,86 @@ impl Wind {
     }
 }
 
+/// One tone of something that was hit, worked out once.
+#[derive(Clone, Copy)]
+struct Mode {
+    g: f32,
+    k: f32,
+    a: f32,
+    b: f32,
+    size: f32,
+}
+
+impl Mode {
+    fn new(pitch: f32, lasts: f32, size: f32) -> Mode {
+        let q = std::f32::consts::PI * pitch * lasts;
+        Mode { g: (std::f32::consts::PI * pitch * STEP).tan(), k: 1.0 / q, a: 0.0, b: 0.0, size: size * q.sqrt() }
+    }
+
+    fn run(&mut self, v: f32) -> f32 {
+        let high = (v - (self.k + self.g) * self.a - self.b) / (1.0 + self.g * (self.g + self.k));
+        let band = high * self.g + self.a;
+        self.a = high * self.g + band;
+        self.b += band * self.g * 2.0;
+        band * self.k * self.size
+    }
+}
+
 struct Voice {
     strike: Strike,
     age: f32,
-    /// Makes each knock a little different.
+    /// Makes each one a little different.
     luck: f32,
     ring: Ring,
+    modes: Vec<Mode>,
+    /// Pieces that break and fall: how strong the last one is now.
+    bit: f32,
+    chip: f32,
 }
 
 impl Voice {
+    fn new(strike: Strike, noise: &mut Noise) -> Voice {
+        // Pitch, seconds and size of what answers. None is a multiple of another, and all are over quickly: a dent, not a bell.
+        let (list, bend): (&[(f32, f32, f32)], f32) = match strike.kind {
+            Kind::Crash(_) => (
+                &[
+                    (96.0, 0.060, 1.5),
+                    (143.0, 0.055, 1.5),
+                    (197.0, 0.050, 1.4),
+                    (268.0, 0.042, 1.3),
+                    (351.0, 0.036, 1.2),
+                    (472.0, 0.030, 1.1),
+                    (617.0, 0.027, 1.0),
+                    (823.0, 0.023, 1.0),
+                    (1090.0, 0.019, 0.9),
+                    (1460.0, 0.016, 0.9),
+                    (1930.0, 0.013, 0.8),
+                    (2580.0, 0.011, 0.7),
+                    (3470.0, 0.009, 0.5),
+                    (4900.0, 0.007, 0.35),
+                ],
+                0.10,
+            ),
+            Kind::Landing { .. } => (
+                &[
+                    (71.0, 0.070, 1.6),
+                    (118.0, 0.055, 1.5),
+                    (176.0, 0.045, 1.2),
+                    (263.0, 0.034, 0.9),
+                    (391.0, 0.026, 0.7),
+                    (640.0, 0.018, 0.5),
+                    (1080.0, 0.012, 0.35),
+                    (2150.0, 0.008, 0.20),
+                ],
+                0.07,
+            ),
+            Kind::Gear => (&[(128.0, 0.030, 1.3), (311.0, 0.018, 0.9), (930.0, 0.010, 0.6), (2300.0, 0.006, 0.5)], 0.05),
+            _ => (&[], 0.0),
+        };
+        let modes = list.iter().map(|&(pitch, lasts, size)| Mode::new(pitch * (1.0 + noise.next() * bend), lasts, size)).collect();
+        Voice { strike, age: -strike.wait, luck: noise.next() * 0.5 + 0.5, ring: Ring::default(), modes, bit: 0.0, chip: 0.0 }
+    }
+
     /// The sound now, and how much of it goes to the echo. None when it is over.
     fn run(&mut self, noise: &mut Noise) -> Option<(f32, f32)> {
         self.age += STEP;
@@ -385,6 +620,10 @@ impl Voice {
             let k = 9.0 / seconds;
             ((to * t + (from - to) * (1.0 - (-k * t).exp()) / k) * TAU).sin() * fade(seconds)
         };
+        let hiss = noise.next();
+        // Never quite silent: numbers close to nothing are very slow to work with.
+        let floor = hiss * 1e-7;
+        let happens = |rate: f32, noise: &mut Noise| noise.next() * 0.5 + 0.5 < rate * STEP;
         let (long, sound, echo) = match self.strike.kind {
             Kind::Bell(pitch) => {
                 let s = wave(pitch) * fade(1.3)
@@ -393,21 +632,47 @@ impl Voice {
                     + wave(pitch * 5.43) * fade(0.16) * 0.14;
                 (1.6, s * (t * 700.0).min(1.0) * 0.55, 0.55)
             }
-            Kind::Knock => {
-                let base = 250.0 + 170.0 * self.luck;
-                let mut s = drum(105.0, 46.0, 0.30) * 1.5;
-                for (i, times) in [1.0, 1.73, 2.62, 3.91, 5.34, 7.1].into_iter().enumerate() {
-                    s += wave(base * times) * fade(0.42 / (1.0 + i as f32 * 0.7)) * 0.30;
+            Kind::Crash(hard) => {
+                // The body folds in many small steps, fewer and fewer of them.
+                let fold = 0.10 + 0.22 * hard;
+                if happens(1100.0 * (0.25 + hard) * fade(fold * 1.6), noise) {
+                    self.bit = (0.3 + noise.next().abs()) * fade(fold * 2.2);
                 }
-                let (_, crunch) = self.ring.run(noise.next(), 3800.0 * fade(0.5) + 300.0, 0.7);
-                (0.6, s + crunch * fade(0.16) * 1.5, 0.30)
+                self.bit *= 1.0 - STEP / 0.0016;
+                let push = hiss * (fade(0.022) * 1.5 + self.bit * (0.6 + 0.9 * hard)) + floor;
+                let dull = 1300.0 + 6500.0 * hard;
+                let (_, push) = self.ring.run(push, dull, 0.7);
+                let body: f32 = self.modes.iter_mut().map(|m| m.run(push)).sum();
+                // What breaks off lands on the road behind.
+                if t > 0.10 && happens(70.0 * hard * fade(1.1), noise) {
+                    self.chip = noise.next().abs().powi(2);
+                }
+                self.chip *= 1.0 - STEP / 0.0025;
+                let thud = drum(210.0, 62.0, 0.18 + 0.08 * hard) * 1.1;
+                let s = ((body * 2.0 + push * 0.6 + thud) * (0.8 + 1.1 * hard)).tanh();
+                (0.45 + 0.75 * hard, s * 0.95 + self.chip * hiss * 0.16 * hard, 0.32)
             }
-            Kind::Landing => {
-                let (_, dust) = self.ring.run(noise.next(), 700.0, 0.7);
-                (0.6, drum(92.0, 37.0, 0.42) * 1.5 + dust * fade(0.22) * 1.1 + wave(410.0 + 90.0 * self.luck) * fade(0.09) * 0.25, 0.12)
+            Kind::Landing { hard, quick } => {
+                // The front wheels, then the rear ones, then the springs reach their end.
+                let hit = |at: f32| if t < at { 0.0 } else { (-(t - at) / 0.007).exp() };
+                let late = 0.034 + 0.018 * self.luck;
+                let push = hiss * (hit(0.0) + hit(late) * 0.9) + (hit(late + 0.022) * 1.4 * (hard - 0.35).max(0.0)) * noise.next() + floor;
+                let (_, push) = self.ring.run(push, 900.0 + 2600.0 * hard, 0.7);
+                let body: f32 = self.modes.iter_mut().map(|m| m.run(push)).sum();
+                let sink = drum(190.0, 58.0, 0.16 + 0.10 * hard) * 1.0;
+                // Rubber that stood still gets up to speed.
+                let chirp = (-((t - 0.030) / 0.030).powi(2)).exp() * quick;
+                let pitch = 1180.0 - 2600.0 * t;
+                let squeal = ((pitch * t * TAU).sin() * 0.6 + hiss * 0.5) * chirp * 0.20;
+                (0.7, ((body * 4.4 + push * 1.3 + sink) * (0.7 + 0.9 * hard)).tanh() * 0.95 + squeal, 0.14)
+            }
+            Kind::Gear => {
+                let push = hiss * (fade(0.012) + if t > 0.028 { (-(t - 0.028) / 0.002).exp() * 0.7 } else { 0.0 }) + floor;
+                let body: f32 = self.modes.iter_mut().map(|m| m.run(push)).sum();
+                (0.25, (body * 2.6 + drum(130.0, 62.0, 0.11) * 0.6).tanh(), 0.10)
             }
             Kind::Splash => {
-                let (_, s) = self.ring.run(noise.next(), 420.0 + 5200.0 * fade(1.1), 0.75);
+                let (_, s) = self.ring.run(hiss, 420.0 + 5200.0 * fade(1.1), 0.75);
                 let second = ((t - 0.16) * 30.0).clamp(0.0, 1.0) * (-(t - 0.16).max(0.0) * 3.4).exp();
                 // Bubbles come up afterwards.
                 let step = (t * 17.0).floor();
@@ -418,12 +683,16 @@ impl Voice {
             }
             Kind::Whoosh => {
                 let shape = (-((t - 0.13) / 0.10).powi(2)).exp();
-                let (s, _) = self.ring.run(noise.next(), 420.0 + 1700.0 * shape, 1.1);
+                let (s, _) = self.ring.run(hiss, 420.0 + 1700.0 * shape, 1.1);
                 (0.5, s * shape * 1.7, 0.2)
             }
             Kind::Tick => (0.06, wave(1650.0) * fade(0.035) + wave(2490.0) * fade(0.02) * 0.4, 0.2),
         };
-        (t < long).then_some((sound * self.strike.loud, echo))
+        (t < long).then(|| {
+            // Everything is quiet when it stops, so nothing clicks.
+            let end = ((long - t) * 40.0).min(1.0);
+            (sound * self.strike.loud * end, echo)
+        })
     }
 }
 
@@ -459,8 +728,8 @@ pub struct Player {
     wind: Wind,
     voices: Vec<Voice>,
     hall: Hall,
-    /// The dials as they are heard: rpm, gas, speed, slide, brake, boost, road, kerb, scrape, wet, volume.
-    now: [f32; 11],
+    /// The dials as they are heard: rpm, gas, speed, slide, brake, boost, road, kerb, scrape, wet, volume, cut.
+    now: [f32; 12],
     shifts: f32,
     peak: f32,
     /// The right side of the pair whose left side went out last.
@@ -474,7 +743,7 @@ impl Player {
             panel,
             noise: Noise(0x2545_f491),
             count: 0,
-            engine: Engine::new(),
+            engine: Engine::new(0),
             tyres: Tyres::default(),
             wind: Wind::default(),
             voices: Vec::new(),
@@ -483,7 +752,7 @@ impl Player {
                 at: [0; 4],
                 dull: [Low::default(); 4],
             },
-            now: [1300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            now: [1300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             peak: 0.0,
             right: None,
         }
@@ -494,8 +763,7 @@ impl Player {
             && let Ok(mut new) = self.panel.strikes.try_lock()
         {
             for strike in new.drain(..) {
-                let luck = self.noise.next() * 0.5 + 0.5;
-                self.voices.push(Voice { strike, age: -strike.wait, luck, ring: Ring::default() });
+                self.voices.push(Voice::new(strike, &mut self.noise));
             }
         }
         self.count = self.count.wrapping_add(1);
@@ -503,6 +771,10 @@ impl Player {
         if p.volume.get() == 0.0 && self.now[10] < 1e-4 {
             self.voices.clear();
             return [0.0; 2];
+        }
+        let make = p.car.get() as usize % MAKES.len();
+        if make != self.engine.make {
+            self.engine = Engine::new(make);
         }
         // How long each dial takes: the throttle is quick, the rest is smooth.
         let want = [
@@ -517,21 +789,22 @@ impl Player {
             (p.scrape.get(), 0.03),
             (p.wet.get(), 0.2),
             (p.volume.get(), 0.05),
+            (p.cut.get(), 0.004),
         ];
         for (now, (want, time)) in self.now.iter_mut().zip(want) {
             ease(now, want, time);
         }
-        let [rpm, gas, speed, slide, brake, boost, road, kerb, scrape, wet, volume] = self.now;
+        let [rpm, gas, speed, slide, brake, boost, road, kerb, scrape, wet, volume, cut] = self.now;
         let shifts = p.shifts.get();
-        let crack = shifts != self.shifts;
+        let shift = shifts != self.shifts;
         self.shifts = shifts;
 
         let noise = &mut self.noise;
-        let engine = self.engine.run(rpm, gas, speed, crack, noise);
+        let engine = self.engine.run(rpm, gas, cut, speed, shift, noise);
         let tyres = self.tyres.run(&Feel { speed, slide, brake, road, kerb, scrape, wet }, noise);
         let wind = self.wind.run(speed, boost, noise);
-        let mut out = [0, 1].map(|s| engine[s] * 0.62 + tyres[s] + wind[s]);
-        let mut echo = (engine[0] + engine[1]) * 0.030 + (tyres[0] + tyres[1]) * 0.05;
+        let mut out = [0, 1].map(|s| engine[s] * 0.38 + tyres[s] + wind[s]);
+        let mut echo = (engine[0] + engine[1]) * 0.022 + (tyres[0] + tyres[1]) * 0.05;
         self.voices.retain_mut(|voice| {
             let Some((sound, far)) = voice.run(noise) else { return false };
             let pan = voice.strike.pan * 0.6;
@@ -578,7 +851,7 @@ mod tests {
         for dial in [&panel.slide, &panel.brake, &panel.kerb, &panel.scrape, &panel.wet] {
             dial.set(1.0);
         }
-        for kind in [Kind::Bell(1318.5), Kind::Knock, Kind::Landing, Kind::Splash, Kind::Whoosh, Kind::Tick] {
+        for kind in [Kind::Bell(1318.5), Kind::Crash(1.0), Kind::Landing { hard: 1.0, quick: 1.0 }, Kind::Gear, Kind::Splash, Kind::Whoosh, Kind::Tick] {
             panel.strikes.lock().unwrap().push(Strike { kind, loud: 1.0, wait: 0.1, pan: 1.0 });
         }
         for second in 0..4 {
