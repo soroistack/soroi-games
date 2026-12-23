@@ -15,7 +15,7 @@ use car::{Car, HZ, RIDE};
 use track::{Spot, Track};
 
 /// Raise this when a change to the driving makes old runs replay differently, so old best runs are dropped.
-pub const RULES: u32 = 2;
+pub const RULES: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Input {

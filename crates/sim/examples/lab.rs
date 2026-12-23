@@ -143,6 +143,43 @@ fn main() {
         }
     }
 
+    println!("a slide from 40 m/s, every tenth: angle in degrees / share of slide / speed / metres of radius");
+    for (name, brake, steer, until) in [
+        ("tap", 0.1, 127, 1.5),
+        ("short", 0.3, 127, 1.5),
+        ("long", 0.7, 127, 1.5),
+        ("half stick", 0.3, 64, 1.5),
+        ("flick back", 0.3, 127, 0.8),
+        ("grip", 0.0, 127, 1.5),
+    ] {
+        let mut car = Race::new(&track).car;
+        car.pos.z = -300.0;
+        car.vel = car.fwd() * 40.0;
+        let start = car.pos;
+        let mut row = Vec::new();
+        for tick in 0..HZ * 5 / 2 {
+            let at = tick as f64 * DT;
+            let steer = if at < until {
+                steer
+            } else if name == "flick back" && at < 1.8 {
+                -steer
+            } else {
+                0
+            };
+            let before = car.vel;
+            let input = Input { steer, gas: true, brake: (0.15..0.15 + brake).contains(&at), respawn: false };
+            car.step(input, &track);
+            car.pos.x = start.x;
+            car.pos.z = start.z;
+            if tick % (HZ / 10) == 0 {
+                let bend = (car.vel - before).cross(car.vel).length() / car.vel.length() / DT;
+                let radius = car.vel.length_squared() / bend.max(1.0);
+                row.push(format!("{:.0}/{:.1}/{:.0}/{:.0}", car.slip().to_degrees(), car.drift, car.vel.length(), radius.min(999.0)));
+            }
+        }
+        println!("{name:<11}{}", row.join(" "));
+    }
+
     println!("into the wall: angle, speed before and one second later, turned by");
     let walled = Track::build(Plan {
         id: "lab",

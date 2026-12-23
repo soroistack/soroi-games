@@ -2,7 +2,7 @@
 
 use glam::DVec3;
 
-use crate::car::{GRAVITY, HZ};
+use crate::car::{GRAVITY, HZ, STEER_GRIP, TIGHTEST};
 use crate::run::Run;
 use crate::track::{HALF_WIDTH, Track};
 use crate::{Event, Input, Race};
@@ -51,7 +51,7 @@ impl Bot {
         let to = DVec3::new(to.x, 0.0, to.z);
         // The turn rate whose circle goes through the aim point, against the turn rate of full lock.
         let bend = 2.0 * to.x / to.length_squared().max(1.0);
-        let lock = 1.0 / (9.0 + speed * speed / 46.0);
+        let lock = 1.0 / (TIGHTEST + speed * speed / STEER_GRIP);
         let steer = (bend / lock).clamp(-1.0, 1.0);
         let want = self.speed[(self.at + 2).min(self.speed.len() - 1)];
         Input {
@@ -164,7 +164,7 @@ pub fn attempt(track: &Track, style: Style) -> Option<(Run, Race)> {
 pub fn best(track: &Track) -> Option<Run> {
     let mut best: Option<Run> = None;
     for cut in [0.9, 0.6, 0.0] {
-        for nerve in [44.0, 40.0, 35.0, 28.0] {
+        for nerve in [58.0, 50.0, 42.0, 32.0] {
             if let Some((run, _)) = attempt(track, Style { nerve, cut })
                 && best.as_ref().is_none_or(|b| run.time < b.time)
             {

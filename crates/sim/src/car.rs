@@ -46,19 +46,29 @@ const BOOST_SPEED: f64 = 98.0;
 const BOOST_TIME: f64 = 0.55;
 
 /// Sideways acceleration at full lock and high speed, and the most the tyres can hold.
-const STEER_GRIP: f64 = 46.0;
-const GRIP: f64 = 62.0;
-const TIGHTEST: f64 = 9.0;
+pub const STEER_GRIP: f64 = 62.0;
+const GRIP: f64 = 84.0;
+pub const TIGHTEST: f64 = 7.0;
 /// Share of the cornering force that slows the car: a smooth line is a fast line.
 const SCRUB: f64 = 0.09;
 
-const SLIDE_GRIP: f64 = 54.0;
-/// Nose-in angle a slide settles at with full steering, and with the brake held as well.
-const SLIDE_ANGLE: f64 = 0.50;
-const SLIDE_ANGLE_BRAKE: f64 = 0.80;
-const SLIDE_MIN_SPEED: f64 = 18.0;
+const SLIDE_GRIP: f64 = 66.0;
+/// The nose-in angle where sliding tyres pull best. A deeper slide runs wider and slower.
+const SLIDE_BEST: f64 = 0.30;
+/// Nose-in angle a slide goes for with full steering, and with the brake held as well.
+const SLIDE_ANGLE: f64 = 0.44;
+const SLIDE_ANGLE_BRAKE: f64 = 0.85;
+/// Radians per second the angle opens with the brake, with the gas, and closes again.
+const SLIDE_DEEPEN: f64 = 1.25;
+const SLIDE_CARRY: f64 = 0.65;
+const SLIDE_CLOSE: f64 = 1.5;
+const SLIDE_MIN_SPEED: f64 = 16.0;
 /// How much a slide slows the car, times its angle squared.
-const SLIDE_DRAG: f64 = 60.0;
+const SLIDE_DRAG: f64 = 34.0;
+/// Seconds of good sliding that fill the shove out of the corner, how strong that is and how long it lasts.
+const SHOVE_FILL: f64 = 1.1;
+const SHOVE_PULL: f64 = 12.0;
+const SHOVE_TIME: f64 = 0.6;
 
 /// Balls that stand in for the body when it touches a wall or lands on its roof.
 const BODY: [(DVec3, f64); 7] = [
@@ -89,10 +99,14 @@ pub struct Car {
     pub spin: DVec3,
     /// -1 left to 1 right, after the steering has moved.
     pub steer: f64,
-    /// Whether the tyres have let go.
-    loose: bool,
-    /// 0 grips, 1 slides. It follows `loose` with a delay, so a slide builds up and lets go bit by bit.
+    /// 0 grips, 1 slides. The brake lets the tyres go bit by bit, so a tap is a small slide and holding on a big one.
     pub drift: f64,
+    /// The angle the slide goes for right now. It moves slower than the keys.
+    aim: f64,
+    /// Filled by sliding, 0 to 1.
+    pub charge: f64,
+    /// What is left of the shove a finished slide gives, 0 to 1.
+    pub shove: f64,
     pub wheels: [Wheel; 4],
     pub boost: f64,
     pub air_time: f64,
@@ -110,8 +124,10 @@ impl Car {
             vel: DVec3::ZERO,
             spin: DVec3::ZERO,
             steer: 0.0,
-            loose: false,
             drift: 0.0,
+            aim: 0.0,
+            charge: 0.0,
+            shove: 0.0,
             wheels: [Wheel::default(); 4],
             boost: 0.0,
             air_time: 0.0,
@@ -158,7 +174,12 @@ impl Car {
         self.hit = 0.0;
         let want = input.steer as f64 / 127.0;
         let turning_in = want.abs() > self.steer.abs() && want * self.steer >= 0.0;
-        let quick = if turning_in { 6.5 } else { 11.0 - 5.0 * self.drift };
+        // Slower at speed, so a tap on a key there is a small correction.
+        let quick = if turning_in {
+            (9.0 - 0.075 * self.vel.length()).max(4.5)
+        } else {
+            11.0 - 4.0 * self.drift
+        };
         self.steer = approach(self.steer, want, quick * DT);
 
         let reach = DVec3::splat(3.0);
@@ -204,8 +225,8 @@ impl Car {
             push += self.drive(input, ground.normalize(), hold);
         } else {
             self.air_time += DT;
-            self.loose = false;
             self.drift = approach(self.drift, 0.0, 2.0 * DT);
+            self.aim = self.slip();
             self.fly(input);
         }
 
@@ -231,15 +252,7 @@ impl Car {
             0.0
         };
 
-        if self.loose {
-            let held = input.brake || self.steer.abs() > 0.3 || slip.abs() > 0.05;
-            self.loose = ahead > SLIDE_MIN_SPEED * 0.7 && held;
-        } else if ahead > SLIDE_MIN_SPEED && hold > 0.9 {
-            let kicked = input.brake && self.steer.abs() > 0.3;
-            self.loose = kicked || slip.abs() > 0.35;
-        }
-        let (goal, quick) = if self.loose { (1.0, 11.0) } else { (0.0, 5.0) };
-        self.drift += (goal - self.drift) * (1.0 - exp(-quick * DT));
+        self.slide(input, ahead, slip, hold);
         let drift = self.drift;
 
         // Along the car.
@@ -263,6 +276,8 @@ impl Car {
         // Rolling resistance, which also stops a slow car for good.
         along -= (ahead / DT).clamp(-1.0, 1.0) * if still { 4.0 } else { 0.5 };
 
+        along += SHOVE_PULL * self.shove;
+
         // Across the car.
         let hold_line = (-aside * 15.0).clamp(-GRIP, GRIP);
         let scrub = hold_line.abs() * SCRUB * ahead.signum() * (ahead.abs() / 10.0).min(1.0);
@@ -271,8 +286,8 @@ impl Car {
         // the car is turned in, and it works across the path, so the slide itself does not brake.
         let speed = ahead.hypot(aside).max(1.0);
         let path = (fwd * ahead + right * aside) / speed;
-        let turned = slip / SLIDE_ANGLE;
-        let bend = SLIDE_GRIP * (1.7 * turned / (1.0 + turned * turned) + 0.15 * self.steer);
+        let turned = slip / SLIDE_BEST;
+        let bend = SLIDE_GRIP * (1.7 * turned / (1.0 + turned * turned) + 0.2 * self.steer);
         let slow = SLIDE_DRAG * slip * slip;
 
         // Yaw, counter-clockwise. The spin follows the wanted rate instead of tyre forces.
@@ -280,16 +295,9 @@ impl Car {
         let grip_yaw = -self.steer * ahead / (TIGHTEST + ahead * ahead / STEER_GRIP);
         let settle = (grip_yaw - yaw) * (1.0 - exp(-14.0 * hold * DT));
         // In a slide the angle is a weight on a soft spring: it swings in, stays and comes back without a jerk.
-        let limit = if input.brake {
-            SLIDE_ANGLE_BRAKE
-        } else {
-            SLIDE_ANGLE
-        };
-        let catching = self.steer * slip < 0.0 && slip.abs() > 0.12;
-        let goal = self.steer * limit * if catching { 0.3 } else { 1.0 };
-        let spring = if self.steer.abs() > 0.1 { 9.0 } else { 6.0 };
+        let spring = 7.5;
         let swing = -yaw - bend / speed;
-        let push = spring * spring * (goal - slip) - 2.0 * spring * swing;
+        let push = spring * spring * (self.aim - slip) - 1.7 * spring * swing;
         self.spin += n * (settle * (1.0 - drift) - push * hold * DT * drift);
         // The springs alone leave the body bobbing.
         let lean = self.spin - n * self.spin.dot(n);
@@ -299,6 +307,46 @@ impl Car {
         let press = -n * 0.0022 * ahead * ahead;
         let tyres = right * hold_line * (1.0 - drift) + (path.cross(n) * bend - path * slow) * drift;
         (fwd * along + tyres) * hold + press
+    }
+
+    /// Lets the tyres go and catches them again.
+    fn slide(&mut self, input: Input, ahead: f64, slip: f64, hold: f64) {
+        let steering = self.steer.abs() > 0.25;
+        let fast = ahead > SLIDE_MIN_SPEED;
+        let was = self.drift;
+        if fast && hold > 0.9 && slip.abs() > 0.35 {
+            // Thrown sideways by a wall or a landing.
+            self.drift = approach(was, 1.0, 5.0 * DT);
+        } else if fast && hold > 0.9 && input.brake && steering && self.up().y > 0.5 {
+            self.drift = approach(was, 1.0, 2.6 * DT);
+        } else {
+            let carried = fast && steering && input.gas;
+            self.drift = approach(was, 0.0, if carried { 0.22 } else { 1.7 } * DT);
+        }
+
+        if self.drift == 0.0 {
+            self.aim = slip;
+            self.charge = 0.0;
+        } else {
+            let limit = if input.brake { SLIDE_ANGLE_BRAKE } else { SLIDE_ANGLE };
+            let goal = self.steer * limit;
+            let quick = if goal.abs() < self.aim.abs() || goal * self.aim < 0.0 {
+                SLIDE_CLOSE
+            } else if input.brake {
+                SLIDE_DEEPEN
+            } else {
+                SLIDE_CARRY
+            };
+            self.aim = approach(self.aim, goal, quick * DT);
+        }
+
+        let good = self.drift * (slip.abs() / SLIDE_BEST).min(1.0);
+        self.charge = (self.charge + good * DT / SHOVE_FILL).min(1.0);
+        if self.drift < 0.45 && self.drift < was && slip.abs() < 0.22 && input.gas && self.charge > 0.25 {
+            self.shove = self.charge;
+            self.charge = 0.0;
+        }
+        self.shove = (self.shove - DT / SHOVE_TIME).max(0.0);
     }
 
     /// In the air the nose follows the flight path, so a clean jump lands clean. Steering still turns a little.
