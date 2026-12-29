@@ -1,0 +1,9 @@
+[package]
+name = "tenths-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+# Sine and friends in plain Rust: the system versions differ per platform, and then runs would not replay exactly.
+libm = "0.2"

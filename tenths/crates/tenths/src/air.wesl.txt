@@ -1,0 +1,22 @@
+// The sky without clouds in a direction.
+fn air(sky: texture_2d<f32>, taps: sampler, dir: vec3<f32>) -> vec3<f32> {
+    let high = asin(clamp(dir.y, -1.0, 1.0)) / 1.5707963;
+    let v = 0.5 - 0.5 * sign(high) * sqrt(abs(high));
+    return textureSampleLevel(sky, taps, vec2<f32>(atan2(dir.x, -dir.z) / 6.2831853, v), 0.0).rgb;
+}
+
+// Light of the clouds and, in w, how much of the sky they let through.
+fn cloud(clouds: texture_2d<f32>, taps: sampler, dir: vec3<f32>, blur: f32) -> vec4<f32> {
+    let high = asin(clamp(dir.y, 0.0, 1.0)) / 1.5707963;
+    let c = textureSampleLevel(clouds, taps, vec2<f32>(atan2(dir.x, -dir.z) / 6.2831853, 1.0 - sqrt(high)), blur);
+    return vec4<f32>(c.rgb * c.rgb * 3.0, 1.0 - c.a);
+}
+
+// Far things take on the colour of the sky behind them.
+fn haze(sky: texture_2d<f32>, taps: sampler, colour: vec3<f32>, to: vec3<f32>, thick: f32) -> vec3<f32> {
+    let dist = length(to);
+    let part = 1.0 - exp(-pow(dist * thick, 1.35));
+    let dir = to / dist;
+    let far = air(sky, taps, normalize(vec3<f32>(dir.x, max(dir.y, 0.012), dir.z)));
+    return mix(colour, far, part);
+}
