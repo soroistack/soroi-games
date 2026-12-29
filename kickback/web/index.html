@@ -38,13 +38,15 @@
       <p id="tip"></p>
     </div>
   </div>
-  <script type="module">
+  <script>
     // Browsers start audio suspended until a user gesture. Resume every context on the first input.
+    // This is not in the module: kickback.js keeps its own AudioContext as soon as it is imported.
     const contexts = [];
-    const Audio = window.AudioContext;
-    window.AudioContext = new Proxy(Audio, { construct(target, args) { const c = new target(...args); contexts.push(c); return c; } });
+    window.AudioContext = new Proxy(AudioContext, { construct(target, args) { const c = new target(...args); contexts.push(c); return c; } });
     const resume = () => contexts.forEach((c) => c.state === "suspended" && c.resume());
     for (const ev of ["pointerdown", "keydown", "touchstart"]) addEventListener(ev, resume, true);
+  </script>
+  <script type="module">
     addEventListener("contextmenu", (e) => e.preventDefault());
 
     const loading = document.getElementById("loading");
