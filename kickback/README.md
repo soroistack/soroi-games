@@ -4,7 +4,7 @@ A fast 2D team shooter on a map you can break. Take and hold five outposts acros
 
 [![Watch the Kickback trailer](https://kickback.kaarel.dev/reel.jpg)](https://kickback.kaarel.dev/reel.mp4)
 
-[Play in the browser](https://kickback.kaarel.dev/play/) or [download it](https://github.com/kaareloun/kickback/releases/latest) for Linux, Windows or macOS.
+[Play in the browser](https://kickback.kaarel.dev/play/) or [download it](https://github.com/soroistack/soroi-games/releases/latest) for Linux, Windows or macOS.
 
 ## Run it from source
 

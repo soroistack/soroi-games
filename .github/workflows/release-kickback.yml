@@ -1,14 +1,18 @@
-name: Release
+name: Release Kickback
 
-# A tag like v0.1.0 builds the game for Linux, Windows and macOS and puts the archives on its GitHub release.
+# A tag like kickback-v0.1.0 builds the game for Linux, Windows and macOS and puts the archives on its GitHub release.
 # It also adds kickback-web.zip: the browser build for game portals, with index.html at the top.
-# The landing page links to releases/latest/download/<file>, so the file names must not change.
+# The landing page links to releases/latest/download/<file>, so the file names must not change and only Kickback may be "latest".
 on:
   push:
-    tags: ["v*"]
+    tags: ["kickback-v*"]
 
 permissions:
   contents: write
+
+defaults:
+  run:
+    working-directory: kickback
 
 jobs:
   linux:
@@ -20,9 +24,13 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config \
             libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        # The game folder is not there before the checkout.
+        working-directory: /
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kickback
       - run: cargo build --release --locked -p kickback
       - run: |
           mkdir -p dist/kickback
@@ -31,7 +39,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: dist/kickback-linux-x86_64.tar.gz
+          path: kickback/dist/kickback-linux-x86_64.tar.gz
 
   windows:
     runs-on: windows-latest
@@ -39,6 +47,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kickback
       - run: cargo build --release --locked -p kickback
       - shell: pwsh
         run: |
@@ -47,7 +57,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/kickback-windows-x86_64.zip
+          path: kickback/dist/kickback-windows-x86_64.zip
 
   macos:
     runs-on: macos-latest
@@ -57,6 +67,8 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kickback
       - run: |
           cargo build --release --locked -p kickback --target aarch64-apple-darwin
           # With the default Intel Mac CPU (penryn) rustc never finishes the game's code.
@@ -75,7 +87,7 @@ jobs:
             <key>CFBundleIdentifier</key><string>dev.kaarel.kickback</string>
             <key>CFBundleExecutable</key><string>kickback</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>${GITHUB_REF_NAME#v}</string>
+            <key>CFBundleShortVersionString</key><string>${GITHUB_REF_NAME#kickback-v}</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict></plist>
           PLIST
@@ -84,7 +96,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: dist/kickback-macos.zip
+          path: kickback/dist/kickback-macos.zip
 
   web:
     runs-on: ubuntu-latest
@@ -94,13 +106,15 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kickback
       - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - run: bash web/build.sh
       - run: cd dist && zip ../kickback-web.zip index.html kickback.js kickback_bg.wasm
       - uses: actions/upload-artifact@v4
         with:
           name: web
-          path: kickback-web.zip
+          path: kickback/kickback-web.zip
 
   release:
     needs: [linux, windows, macos, web]
@@ -113,3 +127,4 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          make_latest: true
