@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sim", "crates/tenths"]
+members = ["crates/sim", "crates/tenths", "crates/referee"]
 default-members = ["crates/tenths"]
 resolver = "3"
 

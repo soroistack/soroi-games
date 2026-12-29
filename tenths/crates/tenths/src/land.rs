@@ -2,14 +2,20 @@
 //! grandstand at the start.
 
 use bevy::prelude::*;
-use tenths_sim::ground::{Kind, Land as Region};
+use tenths_sim::ground::{Kind, Land as Region, Thing};
 use tenths_sim::track::Track;
 
+use crate::circuits::{self, Act};
+use crate::crew;
+use crate::folk::{Folks, Role};
+use crate::journeys;
 use crate::noise::{fbm2, rows, smoothstep};
 use crate::road::{coral, pillar_nodes};
-use crate::scenery::{self, balloon, crown, far_tree};
+use crate::scenery::{self, balloon, far_tree};
 use crate::shape::{Shape, Skin, on, rgb};
-use crate::terrain;
+use crate::streetlife::{self, Life};
+use crate::world::done;
+use crate::{cliffs, far, field, flora, places, river, sights, terrain, town, undergrowth};
 
 struct Island {
     at: Vec2,
@@ -18,20 +24,49 @@ struct Island {
     seed: f32,
 }
 
+/// A full tree: which one, and whether you ever come near it.
+#[derive(Clone)]
+pub struct Tree {
+    pub which: usize,
+    pub foot: Vec3,
+    pub tall: f32,
+    pub turn: f32,
+    pub close: bool,
+}
+
 #[derive(Default)]
 pub struct Land {
     /// The land and the islands. They throw no shadows.
     pub ground: Shape,
+    /// The edge of the world.
+    pub far: Shape,
+    /// Faces of rock on steep ground.
+    pub cliffs: Shape,
+    /// Streams, falls, mist and smoke.
+    pub river: Shape,
     /// Houses, rocks, boats and the grandstand.
     pub things: Shape,
+    /// Everybody who watches.
+    pub folk: Folks,
     /// Every tree in a few faces.
     pub woods: Shape,
     /// White light in roofs over the road.
     pub glow: Shape,
-    /// Where a full tree stands: which one, place, height and turn.
-    pub trees: Vec<(usize, Vec3, f32, f32)>,
+    /// The lamps over the stands.
+    pub heads: Vec<Vec3>,
+    pub trees: Vec<Tree>,
+    /// Blades and flowers beside the road.
+    pub grass: Shape,
+    /// Ferns, bushes and tall flowers.
+    pub near: Shape,
+    /// What moves beside the road.
+    pub life: Life,
+    /// Where the crowd is.
+    pub stands: Vec<Vec3>,
     /// Hubs of the wind turbines and where they face.
     pub rotors: Vec<(Vec3, f32)>,
+    /// What moves by itself: a shape, and what each one of it does.
+    pub sights: Vec<(Shape, Vec<Act>)>,
     /// How shallow the water is around the track, row by row, with the corner and size of that picture.
     pub chart: Vec<u8>,
     pub chart_at: Vec3,
@@ -89,7 +124,40 @@ impl Island {
     }
 }
 
+/// The parts that do not need each other are made side by side, so nobody waits long for a track.
 pub fn build(track: &Track) -> Land {
+    let rivers = river::find(track);
+    let net = terrain::Net::new(track, &rivers);
+    std::thread::scope(|scope| {
+        let ground = scope.spawn(|| terrain::build(&net));
+        let far = scope.spawn(|| far::build(track));
+        let cliffs = scope.spawn(|| cliffs::build(track));
+        let peaks = scope.spawn(|| crate::crags::peaks(track, &net));
+        let river = scope.spawn(|| rivers.mesh(track));
+        let plants = scope.spawn(|| undergrowth::grow(track, &rivers, &net));
+        let town = scope.spawn(|| {
+            let town = places::build(track, &rivers);
+            (streetlife::plan(track, &town), town)
+        });
+        let (mut land, islands) = furnish(track, &net);
+        let chart = scope.spawn(move || chart(track, &islands));
+        let mut all = done(ground);
+        all.add(done(peaks), Transform::IDENTITY);
+        all.add(std::mem::replace(&mut land.ground, Shape::default()), Transform::IDENTITY);
+        let (life, town) = done(town);
+        let plants = done(plants);
+        (land.ground, land.far, land.cliffs, land.river, land.life) = (all, done(far), done(cliffs), done(river), life);
+        (land.grass, land.near) = (plants.grass, plants.near);
+        land.things.add(plants.stones, Transform::IDENTITY);
+        land.things.add(town.solid, Transform::IDENTITY);
+        land.glow.add(town.glow, Transform::IDENTITY);
+        (land.chart, land.chart_at) = done(chart);
+        land
+    })
+}
+
+/// Everything that stands on the land, and the islands around it. Those that matter for the water come back too.
+fn furnish(track: &Track, net: &terrain::Net) -> (Land, Vec<Island>) {
     let mut dice = fastrand::Rng::with_seed(track.seed ^ 0x15_1a_4d);
     let mut land = Land::default();
     let (mut lo, mut hi) = (Vec2::MAX, Vec2::MIN);
@@ -98,30 +166,62 @@ pub fn build(track: &Track) -> Land {
         lo = lo.min(p);
         hi = hi.max(p);
     }
+    let screens = crate::screens::sites(track);
     let clear = |p: Vec2, room: f32| {
-        track.nodes.iter().step_by(3).all(|n| Vec2::new(n.pos.x as f32, n.pos.z as f32).distance_squared(p) > room * room)
+        track.nodes.iter().step_by(3).all(|n| Vec2::new(n.pos.x as f32, n.pos.z as f32).distance(p) > room + (n.half as f32 - 12.0).max(0.0))
+            && screens.iter().all(|s| s.at.xz().distance_squared(p) > (room + 9.0).powi(2))
     };
     let ground = &track.ground;
     let region = ground.land;
-    land.ground = terrain::build(track);
     let mut count = 0;
+    let cold = region == Region::Winter;
     for t in &ground.things {
         match t.kind {
-            Kind::Rock => scenery::rock(&mut land.things, t),
+            Kind::Rock => scenery::rock(&mut land.things, region, t),
+            Kind::House if matches!(region, Region::City | Region::Metro) => town::building(&mut land.things, &mut land.glow, t),
             Kind::House => scenery::house(&mut land.things, region, t),
+            Kind::Lamp => scenery::lamp(&mut land.things, &mut land.glow, t),
+            Kind::Sign => scenery::sign(&mut land.things, &mut land.glow, t),
+            Kind::Prop(what) => field::prop(&mut land.things, &mut land.glow, region, t, what),
+            Kind::Crowd => {
+                crowd(&mut land.things, &mut land.folk, t, cold);
+                land.stands.push(t.foot.as_vec3());
+            }
             Kind::Tree => {
                 count += 1;
-                far_tree(&mut land.woods, region, t, count);
-                if region != Region::Canyon {
-                    let which = count % 3 + crown(region, count).map_or(0, |c| 3 + c * 3);
-                    land.trees.push((which, t.foot.as_vec3() - Vec3::Y * 0.2, t.tall as f32, t.turn as f32));
+                // It stands in the land you see, also where that is coarse.
+                let foot = t.foot.as_vec3();
+                let foot = foot.with_y(foot.y.min(net.high(foot.xz())));
+                let turn = t.turn as f32;
+                let luck = ((t.foot.x * 12.9898 + t.foot.z * 78.233).sin() * 43758.5453).fract().abs() as f32;
+                // Most of what grows in a canyon are cacti.
+                let kind = flora::pick(track.seed, region, foot, luck).filter(|_| !matches!(region, Region::Canyon | Region::Gorge) || (turn * 5.3).fract() < 0.45);
+                let (which, tall) = match kind {
+                    Some((which, high)) => {
+                        let tall = t.tall as f32 * high;
+                        flora::far(&mut land.woods, which, foot, tall, turn);
+                        (which, tall)
+                    }
+                    None => {
+                        far_tree(&mut land.woods, region, &Thing { foot: foot.as_dvec3(), ..*t }, count);
+                        if region != Region::Lagoon {
+                            continue;
+                        }
+                        (flora::COUNT + count % 3, t.tall as f32)
+                    }
+                };
+                let close = ground.away(t.foot.x, t.foot.z) < 55.0;
+                if close || !clear(foot.xz(), 170.0) {
+                    land.trees.push(Tree { which, foot: foot - Vec3::Y * 0.2, tall, turn, close });
                 }
             }
         }
     }
     scenery::cover(&mut land.things, &mut land.glow, track);
-    let sea = matches!(region, Region::Coast | Region::City);
-    if !sea {
+    // Around the peaks lie clouds, not water.
+    let sea = region.sea() && region != Region::Summit;
+    let own_sky = matches!(region, Region::Volcano | Region::Blossom | Region::Salt | Region::Summit | Region::Metro | Region::Airfield);
+    if !sea && !own_sky && track.base() != "thin-ice" {
         let colors = [[rgb(0.88, 0.26, 0.18), rgb(0.95, 0.92, 0.84)], [rgb(0.12, 0.45, 0.48), rgb(0.95, 0.78, 0.30)], [rgb(0.93, 0.62, 0.20), rgb(0.62, 0.17, 0.20)]];
         for color in colors {
             let p = track.nodes[dice.usize(0..track.nodes.len())].pos.as_vec3();
@@ -145,7 +245,7 @@ pub fn build(track: &Track) -> Land {
     ] {
         let mut made = 0;
         for _ in 0..500 {
-            if made == want || !sea {
+            if made == want || !sea || region == Region::Port {
                 break;
             }
             let p = lo - reach + (hi - lo + reach * 2.0) * Vec2::new(dice.f32(), dice.f32());
@@ -174,10 +274,14 @@ pub fn build(track: &Track) -> Land {
         });
     }
 
+    let mut meshes: Vec<Shape> = islands.iter().map(|_| Shape::default()).collect();
+    rows(&mut meshes, 1, |i, shape| islands[i].mesh(&mut shape[0], if i < near { 70 } else { 44 }));
+    for mesh in meshes {
+        land.ground.add(mesh, Transform::IDENTITY);
+    }
     let mut lighthouse = false;
     let mut turbines = 0;
     for (i, island) in islands.iter().enumerate() {
-        island.mesh(&mut land.ground, if i < near { 70 } else { 44 });
         if i >= near {
             continue;
         }
@@ -190,13 +294,7 @@ pub fn build(track: &Track) -> Land {
             turbines += 1;
             for k in 0..3 {
                 let p = island.at + Vec2::from_angle(k as f32 * 2.1 + island.seed) * island.radius * 0.45;
-                let foot = Vec3::new(p.x, island.high(p) - 1.0, p.y);
-                let hub = foot + Vec3::Y * 58.0;
-                let white = on(rgb(0.86, 0.87, 0.87), Skin::Painted);
-                land.things.lathe(foot, hub, &[(0.0, 2.0), (0.5, 1.45), (1.0, 1.0)], 14, |_| white);
-                let nose = Transform::from_translation(hub + Vec3::Y * 0.8).with_rotation(Quat::from_rotation_y(0.5));
-                land.things.cuboid(nose, Vec3::new(2.0, 2.0, 6.0), white);
-                land.rotors.push((nose * Vec3::new(0.0, 0.0, 3.5), 0.5));
+                turbine(&mut land, Vec3::new(p.x, island.high(p) - 1.0, p.y));
             }
         }
         let far_away = !clear(island.at, island.radius + 170.0);
@@ -213,9 +311,17 @@ pub fn build(track: &Track) -> Land {
             let tall = 6.0 + dice.f32().powf(1.4) * 9.0;
             let foot = Vec3::new(p.x, h - 0.3, p.y);
             let turn = dice.f32() * 6.3;
-            scenery::far_spruce(&mut land.woods, foot, tall, turn);
+            let which = dice.usize(0..3);
+            let (which, tall) = if let Some((which, high)) = flora::pick(track.seed, region, foot, dice.f32()) {
+                flora::far(&mut land.woods, which, foot, tall * high, turn);
+                (which, tall * high)
+            } else {
+                let thing = Thing { kind: Kind::Tree, foot: foot.as_dvec3(), radius: 0.3, tall: tall as f64, turn: turn as f64, long: 0.0 };
+                far_tree(&mut land.woods, region, &thing, which);
+                (flora::COUNT + which, tall)
+            };
             if far_away {
-                land.trees.push((dice.usize(0..3), foot, tall, turn));
+                land.trees.push(Tree { which, foot, tall, turn, close: !clear(foot.xz(), 70.0) });
             }
         }
     }
@@ -225,78 +331,61 @@ pub fn build(track: &Track) -> Land {
             boat(&mut land.things, Vec3::new(p.x, 0.0, p.y), dice.f32() * 6.0, if dice.bool() { coral() } else { rgb(0.93, 0.92, 0.88) });
         }
     }
-    grandstand(&mut land.things, &mut dice, track, &clear);
+    if region == Region::Port {
+        harbour(&mut land.things, &mut dice, track, (lo, hi), &clear, &water);
+    }
+    if let Some((at, side)) = [1.0f32, -1.0].into_iter().find_map(|side| Some((grandstand(&mut land, &mut dice, track, &clear, side)?, side))) {
+        land.stands.push(at);
+        if track.laps > 0 {
+            circuits::pits(&mut land, track, -side);
+        }
+    }
+    circuits::build(&mut land, track);
+    journeys::build(&mut land, track);
+    field::build(&mut land, &mut dice, track);
+    sights::build(&mut land, track);
+    crate::stands::build(&mut land, &mut dice, track);
+    fans(&mut land, &mut dice, track);
+    crew::posts(&mut land.things, track);
+    crate::screens::build(&mut land.things, track);
+    islands.truncate(near);
+    (land, islands)
+}
 
+/// How shallow the water is around the track, with the corner and the size of that picture.
+fn chart(track: &Track, islands: &[Island]) -> (Vec<u8>, Vec3) {
+    let ground = &track.ground;
+    let places = || track.nodes.iter().map(|n| Vec2::new(n.pos.x as f32, n.pos.z as f32));
+    let (lo, hi) = (places().fold(Vec2::MAX, Vec2::min), places().fold(Vec2::MIN, Vec2::max));
     let size = (hi - lo).max_element() + 420.0;
-    let corner = middle - size / 2.0;
+    let corner = (lo + hi) / 2.0 - size / 2.0;
     let feet: Vec<Vec2> = pillar_nodes(track)
         .into_iter()
         .map(|i| track.nodes[i].pos)
         .filter(|p| ground.high(p.x, p.z) < 0.5)
         .map(|p| Vec2::new(p.x as f32, p.z as f32))
         .collect();
-    land.chart = vec![0; CHART * CHART];
-    land.chart_at = corner.extend(size);
-    rows(&mut land.chart, CHART, |y, row| {
+    let mut chart = vec![0; CHART * CHART];
+    rows(&mut chart, CHART, |y, row| {
         for (x, out) in row.iter_mut().enumerate() {
             let p = corner + Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / CHART as f32 * size;
-            let ground = islands[..near].iter().map(|i| i.high(p)).fold(ground.high(p.x as f64, p.y as f64) as f32, f32::max);
+            let ground = islands.iter().map(|i| i.high(p)).fold(ground.high(p.x as f64, p.y as f64) as f32, f32::max);
             let foot = feet.iter().map(|f| f.distance(p)).fold(99.0, f32::min);
             let shore = (1.0 + ground / 9.0).clamp(0.0, 1.0);
             *out = (shore.max((1.0 - (foot - 1.6) / 2.4).clamp(0.0, 0.93)) * 255.0) as u8;
         }
     });
-    land
+    (chart, corner.extend(size))
 }
 
-/// One spruce, a metre high: whorls of branches around a stem, each branch a picture on a bent sheet.
-pub fn spruce(seed: u64) -> Mesh {
-    let mut dice = fastrand::Rng::with_seed(seed);
-    let mut shape = Shape::default();
-    let bark = on(LinearRgba::WHITE, Skin::Leaf);
-    let wood = Vec2::new(0.5, 0.7);
-    for i in 0..5 {
-        let (a, b) = (i as f32 * 1.2566, (i + 1) as f32 * 1.2566);
-        let v = |t: f32, y: f32| Vec3::new(t.cos() * 0.014 * (1.02 - y), y, -t.sin() * 0.014 * (1.02 - y));
-        let n = |t: f32| Vec3::new(t.cos(), 0.0, -t.sin());
-        shape.smooth_quad([v(a, 0.0), v(b, 0.0), v(b, 1.0), v(a, 1.0)], [n(a), n(b), n(b), n(a)], [wood; 4], bark);
-    }
-    let whorls = 19;
-    for w in 0..whorls {
-        let t = w as f32 / (whorls - 1) as f32;
-        let y = 0.10 + t * 0.86;
-        let long = (0.235 * (1.0 - t).powf(0.85) + 0.022) * (0.88 + dice.f32() * 0.24);
-        let count = if t < 0.6 { 7 } else { 5 };
-        let offset = dice.f32() * 6.3;
-        for i in 0..count {
-            let a = offset + (i as f32 + dice.f32() * 0.5) / count as f32 * std::f32::consts::TAU;
-            let out = Vec3::new(a.cos(), 0.0, a.sin());
-            let side = Vec3::Y.cross(out);
-            let droop = 0.55 - t * 0.75;
-            let wide = long * 0.66 + 0.012;
-            let light = 0.72 + 0.5 * t + dice.f32() * 0.25;
-            let green = on(LinearRgba::rgb(light, light, light), Skin::Leaf);
-            // Two pieces, so the branch bends down and up again at its end.
-            let spine = [
-                Vec3::Y * (y + 0.012),
-                Vec3::Y * (y - long * droop * 0.55) + out * long * 0.55,
-                Vec3::Y * (y - long * droop * 0.75) + out * long,
-            ];
-            for k in 0..2 {
-                let (p, q) = (spine[k], spine[k + 1]);
-                let v = [1.0 - k as f32 * 0.5, 0.5 - k as f32 * 0.5];
-                let sag = Vec3::Y * wide * 0.22;
-                // Lit like a round tree and not like single sheets.
-                let n = |p: Vec3, s: f32| (out * 0.75 + side * s * 0.45 + Vec3::Y * 0.65 + p * 0.0).normalize();
-                for s in [-1.0f32, 1.0] {
-                    let corners = [p, p + side * s * wide - sag, q + side * s * wide - sag, q];
-                    let uv = [Vec2::new(0.5, v[0]), Vec2::new(0.5 + s * 0.5, v[0]), Vec2::new(0.5 + s * 0.5, v[1]), Vec2::new(0.5, v[1])];
-                    shape.smooth_quad(corners, [n(p, 0.0), n(p, s), n(q, s), n(q, 0.0)], uv, green);
-                }
-            }
-        }
-    }
-    shape.mesh()
+/// The tower of a wind turbine. Its blades turn, so they are not part of it.
+pub fn turbine(land: &mut Land, foot: Vec3) {
+    let hub = foot + Vec3::Y * 58.0;
+    let white = on(rgb(0.86, 0.87, 0.87), Skin::Painted);
+    land.things.lathe(foot, hub, &[(0.0, 2.0), (0.5, 1.45), (1.0, 1.0)], 14, |_| white);
+    let nose = Transform::from_translation(hub + Vec3::Y * 0.8).with_rotation(Quat::from_rotation_y(0.5));
+    land.things.cuboid(nose, Vec3::new(2.0, 2.0, 6.0), white);
+    land.rotors.push((nose * Vec3::new(0.0, 0.0, 3.5), 0.5));
 }
 
 /// Three blades around the z axis.
@@ -337,27 +426,36 @@ fn tower(shape: &mut Shape, p: Vec3) {
     shape.lathe(deck + Vec3::Y * 2.5, deck + Vec3::Y * 4.4, &[(0.0, 1.55), (0.45, 1.0), (0.8, 0.25), (1.0, 0.04)], 20, |_| red);
 }
 
-fn boat(shape: &mut Shape, p: Vec3, turn: f32, sail: LinearRgba) {
-    let t = Transform::from_translation(p).with_rotation(Quat::from_rotation_y(turn) * Quat::from_rotation_z(0.10));
+/// The hull of a boat, nine metres long. Its bow is at -z.
+pub fn hull(shape: &mut Shape, t: &Transform, rim: LinearRgba) {
     let hull = on(rgb(0.93, 0.93, 0.91), Skin::Painted);
     let ribs = 12;
+    let rib = |k: usize| -> Vec<Vec3> {
+        let s = k as f32 / ribs as f32;
+        let z = 4.2 - s * 9.6;
+        let wide = 1.55 * (1.0 - (s * 1.02).powf(2.6)).max(0.0).sqrt() * (0.78 + 0.22 * (s * 3.0).min(1.0));
+        let deck = 0.95 + s * s * 0.5;
+        [(1.0, deck), (0.93, 0.45), (0.62, -0.1), (0.0, -0.45), (-0.62, -0.1), (-0.93, 0.45), (-1.0, deck)]
+            .into_iter()
+            .map(|(x, y)| *t * Vec3::new(x * wide, y, z))
+            .collect()
+    };
+    let stern = rib(0);
+    for i in 1..6 {
+        shape.triangle([stern[0], stern[i + 1], stern[i]], hull);
+    }
     for k in 0..ribs {
-        let rib = |k: usize| -> Vec<Vec3> {
-            let s = k as f32 / ribs as f32;
-            let z = 4.2 - s * 9.6;
-            let wide = 1.55 * (1.0 - (s * 1.02).powf(2.6)).max(0.0).sqrt() * (0.78 + 0.22 * (s * 3.0).min(1.0));
-            let deck = 0.95 + s * s * 0.5;
-            [(1.0, deck), (0.93, 0.45), (0.62, -0.1), (0.0, -0.45), (-0.62, -0.1), (-0.93, 0.45), (-1.0, deck)]
-                .into_iter()
-                .map(|(x, y)| t * Vec3::new(x * wide, y, z))
-                .collect()
-        };
         let (a, b) = (rib(k), rib(k + 1));
         for i in 0..6 {
-            shape.quad([a[i], a[i + 1], b[i + 1], b[i]], if i == 0 || i == 5 { on(coral(), Skin::Painted) } else { hull });
+            shape.quad([a[i], a[i + 1], b[i + 1], b[i]], if i == 0 || i == 5 { rim } else { hull });
         }
         shape.quad([a[6], a[0], b[0], b[6]], on(rgb(0.62, 0.45, 0.30), Skin::Painted));
     }
+}
+
+fn boat(shape: &mut Shape, p: Vec3, turn: f32, sail: LinearRgba) {
+    let t = Transform::from_translation(p).with_rotation(Quat::from_rotation_y(turn) * Quat::from_rotation_z(0.10));
+    hull(shape, &t, on(coral(), Skin::Painted));
     shape.tube(t * Vec3::new(0.0, 0.8, 0.4), t * Vec3::new(0.0, 13.0, 0.4), 0.07, on(rgb(0.8, 0.8, 0.8), Skin::Steel));
     // Sails full of wind.
     for (foot, clew, head) in [((0.0, 1.9, 0.5), (-0.9, 1.9, 4.4), (0.0, 12.6, 0.5)), ((-0.7, 1.7, 0.2), (0.0, 1.5, -5.0), (0.0, 11.4, 0.2))] {
@@ -378,21 +476,258 @@ fn boat(shape: &mut Shape, p: Vec3, turn: f32, sail: LinearRgba) {
     }
 }
 
-/// Seats full of people beside the start, on their own piles.
-fn grandstand(shape: &mut Shape, dice: &mut fastrand::Rng, track: &Track, clear: &dyn Fn(Vec2, f32) -> bool) {
+/// People behind a fence who look at the road.
+fn crowd(shape: &mut Shape, folk: &mut Folks, t: &Thing, cold: bool) {
+    let mut dice = fastrand::Rng::with_seed((t.foot.x * 91.0) as i64 as u64 ^ (t.foot.z * 57.0) as i64 as u64);
+    let to = Vec3::new((t.turn as f32).sin(), 0.0, (t.turn as f32).cos());
+    let along = to.cross(Vec3::Y);
+    let foot = t.foot.as_vec3();
+    let steel = on(LinearRgba::rgb(0.40, 0.42, 0.44), Skin::Steel);
+    let front = foot + to * 1.1;
+    shape.tube(front - along * 1.9 + Vec3::Y * 1.05, front + along * 1.9 + Vec3::Y * 1.05, 0.045, steel);
+    let cloth = on(FLAGS[dice.usize(0..FLAGS.len())][0], Skin::Painted);
+    let turn = Transform::from_translation(front + Vec3::Y * 0.55).looking_to(to, Vec3::Y);
+    shape.cuboid(turn, Vec3::new(3.7, 0.72, 0.05), cloth);
+    for x in [-1.9f32, 0.0, 1.9] {
+        shape.tube(front + along * x - Vec3::Y * 0.4, front + along * x + Vec3::Y * 1.05, 0.04, steel);
+    }
+    let wave = dice.f32();
+    for row in 0..2 {
+        for i in 0..5 {
+            if dice.f32() < 0.12 {
+                continue;
+            }
+            let x = -1.55 + i as f32 * 0.76 + dice.f32() * 0.25 + row as f32 * 0.2;
+            folk.person(&mut dice, foot + along * x + to * (0.45 - row as f32 * 0.95), to, wave + i as f32 * 0.04, Role::Stands, cold, false);
+        }
+    }
+}
+
+/// A flag on a pole.
+pub fn flag(shape: &mut Shape, foot: Vec3, high: f32, way: Vec3, colors: [LinearRgba; 2]) {
+    shape.tube(foot, foot + Vec3::Y * high, 0.045, on(LinearRgba::rgb(0.40, 0.42, 0.44), Skin::Steel));
+    let (long, tall) = (2.6f32, 1.5f32);
+    let count = 9;
+    let phase = foot.x * 1.7 + foot.z;
+    let n = way.cross(Vec3::Y);
+    for band in 0..2 {
+        for k in 0..count {
+            let v = |i: usize, y: f32| foot + way * (i as f32 / count as f32 * long + 0.05) + Vec3::Y * (high - 0.1 - y * tall);
+            let (a, b) = (band as f32 / 2.0, (band + 1) as f32 / 2.0);
+            let q = [v(k, b), v(k + 1, b), v(k + 1, a), v(k, a)];
+            let uv = |i: usize| Vec2::new(i as f32 / count as f32 * long, phase);
+            let uvs = [uv(k), uv(k + 1), uv(k + 1), uv(k)];
+            let color = on(colors[band], Skin::Flag);
+            // Both sides bend the same way, so the normal of the back is that of the front.
+            shape.smooth_quad(q, [n; 4], uvs, color);
+            shape.smooth_quad([q[3], q[2], q[1], q[0]], [n; 4], [uvs[3], uvs[2], uvs[1], uvs[0]], color);
+        }
+    }
+}
+
+pub const FLAGS: [[LinearRgba; 2]; 4] = [
+    [LinearRgba::rgb(0.78, 0.040, 0.018), LinearRgba::rgb(0.80, 0.78, 0.72)],
+    [LinearRgba::rgb(0.015, 0.22, 0.24), LinearRgba::rgb(0.85, 0.52, 0.06)],
+    [LinearRgba::rgb(0.03, 0.08, 0.24), LinearRgba::rgb(0.80, 0.78, 0.72)],
+    [LinearRgba::rgb(0.85, 0.52, 0.06), LinearRgba::rgb(0.03, 0.032, 0.036)],
+];
+
+/// People behind a fence wherever there is something to see: jumps, loops and gates.
+fn fans(land: &mut Land, dice: &mut fastrand::Rng, track: &Track) {
+    let nodes = &track.nodes;
+    let ground = &track.ground;
+    let cold = ground.land == Region::Winter;
+    let mut spots: Vec<usize> = Vec::new();
+    for (i, pair) in nodes.windows(2).enumerate() {
+        if pair[0].road != pair[1].road {
+            spots.push(if pair[1].road { i + 8 } else { i.saturating_sub(8) });
+        }
+        if pair[0].up.y > 0.35 && pair[1].up.y <= 0.35 {
+            spots.extend([i.saturating_sub(16), i]);
+        }
+    }
+    spots.extend(track.gates.iter().map(|g| g.node.saturating_sub(12)));
+    spots.extend((60..nodes.len()).step_by(90));
+    for spot in spots {
+        if land.stands.len() > 20 {
+            break;
+        }
+        let n = &nodes[spot.min(nodes.len() - 1)];
+        let (r, f) = (n.right().as_vec3().with_y(0.0).normalize_or(Vec3::X), n.fwd.as_vec3().with_y(0.0).normalize_or(Vec3::Z));
+        let middle = n.pos.as_vec3();
+        if land.stands.iter().any(|s| s.distance(middle) < 62.0) {
+            continue;
+        }
+        'side: for side in [1.0f32, -1.0] {
+            for out in [n.half as f32 + 5.0, n.half as f32 + 10.0, n.half as f32 + 16.0] {
+                let long = 9.0;
+                let at = |along: f32, back: f32| {
+                    let p = middle + r * side * (out + back) + f * along;
+                    p.with_y(ground.high(p.x as f64, p.z as f64) as f32)
+                };
+                let fits = [-long, -long / 2.0, 0.0, long / 2.0, long].into_iter().all(|along| {
+                    [0.0, 2.0, 4.0].into_iter().all(|back| {
+                        let p = at(along, back);
+                        let level = p.y - at(0.0, 0.0).y;
+                        p.y > 0.8 && level.abs() < 2.6 && (-9.0..4.0).contains(&(p.y - middle.y)) && ground.away(p.x as f64, p.z as f64) > 4.2
+                    })
+                });
+                let (c, room) = (at(0.0, 2.0), long + 3.0);
+                let free = ground.things.iter().all(|t| {
+                    let d = t.foot.as_vec3() - c;
+                    let (along, back) = (d.dot(f).abs(), d.dot(r).abs());
+                    let wide = if t.kind == Kind::Tree { 0.4 } else { t.radius as f32 };
+                    along > room + wide || back > 3.4 + wide
+                });
+                if !fits || !free {
+                    continue;
+                }
+                let banner = FLAGS[dice.usize(0..4)];
+                // A fence with cloth on it that says who they are for.
+                let posts = 9;
+                for k in 0..posts {
+                    let t = |k: usize| -long + k as f32 / (posts - 1) as f32 * long * 2.0;
+                    let p = at(t(k), 0.0);
+                    land.things.tube(p - Vec3::Y * 0.4, p + Vec3::Y * 1.15, 0.045, on(LinearRgba::rgb(0.40, 0.42, 0.44), Skin::Steel));
+                    if k + 1 < posts {
+                        let q = at(t(k + 1), 0.0);
+                        let (low, high) = (Vec3::Y * 0.12, Vec3::Y * 1.02);
+                        let c = [p + low, q + low, q + high, p + high];
+                        let color = on(banner[k % 2], Skin::Painted);
+                        land.things.quad(c, color);
+                        land.things.quad([c[3], c[2], c[1], c[0]], color);
+                    }
+                }
+                for row in 0..3 {
+                    for k in 0..19 {
+                        if dice.f32() < 0.18 + row as f32 * 0.14 {
+                            continue;
+                        }
+                        let along = -long + 0.4 + (k as f32 + dice.f32() * 0.6) * 0.92;
+                        let p = at(along, 0.65 + row as f32 * 0.85 + dice.f32() * 0.3);
+                        land.folk.person(dice, p, (middle - p).with_y(0.0), along / long * 0.5 + 0.5, Role::Stands, cold, false);
+                    }
+                }
+                for along in [-long - 0.6, long + 0.6] {
+                    let p = at(along, 1.2);
+                    flag(&mut land.things, p - Vec3::Y * 0.5, 6.0 + dice.f32() * 1.5, (f + r * 0.35).normalize(), FLAGS[dice.usize(0..4)]);
+                }
+                land.stands.push(c);
+                break 'side;
+            }
+        }
+    }
+}
+
+/// A crane over a quay. Its arm reaches out to -z, and the box hangs that far out.
+pub fn crane(shape: &mut Shape, turn: Transform, paint: LinearRgba, reach: f32) {
+    let bar = |shape: &mut Shape, a: Vec3, b: Vec3, wide: f32| {
+        let way = b - a;
+        let at = Transform::from_translation((a + b) / 2.0).with_rotation(Quat::from_rotation_arc(Vec3::Y, way.normalize()));
+        shape.cuboid(turn * at, Vec3::new(wide, way.length(), wide), paint);
+    };
+    let v = Vec3::new;
+    for x in [-9.0f32, 9.0] {
+        bar(shape, v(x, -1.0, -8.0), v(x, 38.0, -8.0), 1.5);
+        bar(shape, v(x, -1.0, 12.0), v(x, 38.0, 12.0), 1.5);
+        bar(shape, v(x, 14.0, -8.0), v(x, 14.0, 12.0), 1.2);
+        bar(shape, v(x, 14.0, 12.0), v(x, 38.0, -8.0), 0.7);
+        bar(shape, v(x * 0.45, 38.0, 24.0), v(x * 0.45, 40.0, -52.0), 1.4);
+        bar(shape, v(x, 38.0, -8.0), v(0.0, 60.0, -5.0), 1.0);
+        bar(shape, v(x, 38.0, 12.0), v(0.0, 60.0, -5.0), 0.8);
+    }
+    for z in [-8.0f32, 12.0] {
+        bar(shape, v(-9.0, 14.0, z), v(9.0, 14.0, z), 1.2);
+        bar(shape, v(-9.0, 37.0, z), v(9.0, 37.0, z), 1.4);
+    }
+    for z in [-30.0f32, -50.0, 22.0] {
+        bar(shape, v(0.0, 60.0, -5.0), v(0.0, 39.5, z), 0.35);
+    }
+    shape.cuboid(turn * Transform::from_xyz(0.0, 41.0, 17.0), v(7.0, 5.0, 9.0), on(rgb(0.88, 0.87, 0.82), Skin::Painted));
+    shape.cuboid(turn * Transform::from_xyz(0.0, 36.5, reach), v(5.0, 2.4, 3.0), on(rgb(0.16, 0.18, 0.21), Skin::Painted));
+    for x in [-2.0f32, 2.0] {
+        shape.tube(turn * v(x, 36.0, reach), turn * v(x, 22.0, reach), 0.07, on(rgb(0.1, 0.1, 0.1), Skin::Steel));
+    }
+    shape.cuboid(turn * Transform::from_xyz(0.0, 20.7, reach).with_rotation(Quat::from_rotation_y(0.0)), v(12.0, 2.5, 2.4), on(rgb(0.80, 0.52, 0.14), Skin::Folded));
+}
+
+/// Ships at the quay and the cranes that empty them.
+fn harbour(shape: &mut Shape, dice: &mut fastrand::Rng, track: &Track, (lo, hi): (Vec2, Vec2), clear: &dyn Fn(Vec2, f32) -> bool, water: &dyn Fn(Vec2, f32) -> bool) {
+    let high = |p: Vec2| track.ground.high(p.x as f64, p.y as f64) as f32;
+    let mut cranes: Vec<Vec2> = Vec::new();
+    let mut ships: Vec<Vec2> = Vec::new();
+    for _ in 0..4000 {
+        let p = lo - 170.0 + (hi - lo + 340.0) * Vec2::new(dice.f32(), dice.f32());
+        if high(p) < 1.0 || !clear(p, 34.0) || cranes.iter().any(|c| c.distance(p) < 58.0) || cranes.len() > 8 {
+            continue;
+        }
+        // The edge of the quay is straight, so the way to deep water is the way out.
+        let Some(way) = (0..16).map(|i| Vec2::from_angle(i as f32 * 0.3927)).find(|w| high(p + *w * 16.0) < -4.0 && high(p + *w * 9.0) > 0.5 && high(p + *w * 90.0) < -4.0) else {
+            continue;
+        };
+        cranes.push(p);
+        let turn = Transform::from_translation(Vec3::new(p.x, high(p), p.y)).looking_to(Vec3::new(way.x, 0.0, way.y), Vec3::Y);
+        let paint = on([coral(), rgb(0.16, 0.34, 0.48), rgb(0.90, 0.88, 0.82)][cranes.len() % 3], Skin::Painted);
+        let reach = -20.0 - dice.f32() * 25.0;
+        crane(shape, turn, paint, reach);
+        let berth = p + way * 42.0;
+        if ships.len() < 3 && water(berth, 30.0) && clear(berth, 78.0) && ships.iter().all(|s| s.distance(berth) > 175.0) {
+            ships.push(berth);
+            ship(shape, dice, Transform::from_xyz(berth.x, 0.0, berth.y).looking_to(Vec3::new(-way.y, 0.0, way.x), Vec3::Y));
+        }
+    }
+}
+
+/// A container ship, 150 metres long.
+fn ship(shape: &mut Shape, dice: &mut fastrand::Rng, turn: Transform) {
+    let hull = [on(rgb(0.10, 0.22, 0.34), Skin::Painted), on(rgb(0.52, 0.13, 0.10), Skin::Painted)];
+    let white = on(rgb(0.90, 0.89, 0.85), Skin::Painted);
+    // From the bow back: how wide it is there, above and at the water.
+    let ribs = [(-78.0f32, 0.6f32, 0.2f32), (-68.0, 7.0, 3.0), (-54.0, 12.5, 9.5), (-36.0, 14.0, 13.5), (58.0, 14.0, 13.5), (72.0, 13.0, 9.0)];
+    let line = |(z, wide, low): (f32, f32, f32), s: f32| {
+        [turn * Vec3::new(low * s, -2.0, z), turn * Vec3::new((low + (wide - low) * 0.3) * s, 1.6, z), turn * Vec3::new(wide * s, 11.0 + (-z - 40.0).max(0.0) * 0.09, z)]
+    };
+    for s in [-1.0f32, 1.0] {
+        for pair in ribs.windows(2) {
+            let (a, b) = (line(pair[0], s), line(pair[1], s));
+            for (k, color) in [hull[1], hull[0]].into_iter().enumerate() {
+                let q = [a[k], b[k], b[k + 1], a[k + 1]];
+                shape.quad(if s < 0.0 { q } else { [q[1], q[0], q[3], q[2]] }, color);
+            }
+        }
+    }
+    let (a, b) = (line(ribs[5], -1.0), line(ribs[5], 1.0));
+    shape.quad([a[0], b[0], b[2], a[2]], hull[0]);
+    shape.cuboid(turn * Transform::from_xyz(0.0, 10.0, 4.0), Vec3::new(26.5, 1.0, 134.0), on(rgb(0.36, 0.20, 0.16), Skin::Painted));
+    let paints = [rgb(0.66, 0.20, 0.13), rgb(0.13, 0.32, 0.45), rgb(0.80, 0.52, 0.14), rgb(0.72, 0.71, 0.67), rgb(0.16, 0.38, 0.30)];
+    for bay in 0..8 {
+        let z = -48.0 + bay as f32 * 12.9 + if bay > 5 { 15.0 } else { 0.0 };
+        for row in 0..9 {
+            for level in 0..dice.i32(2..6) {
+                let at = turn * Transform::from_xyz(row as f32 * 2.55 - 10.2, 11.9 + level as f32 * 2.6, z).with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+                shape.cuboid(at, Vec3::new(12.1, 2.55, 2.42), on(paints[dice.usize(0..5)], Skin::Folded));
+            }
+        }
+    }
+    shape.cuboid(turn * Transform::from_xyz(0.0, 23.0, 35.5), Vec3::new(24.0, 25.0, 9.0), on(rgb(0.90, 0.89, 0.85), Skin::Windows));
+    shape.cuboid(turn * Transform::from_xyz(0.0, 36.5, 35.0), Vec3::new(30.0, 2.8, 7.0), white);
+    shape.cuboid(turn * Transform::from_xyz(0.0, 38.0, 35.0), Vec3::new(30.6, 0.4, 7.6), hull[1]);
+    shape.lathe(turn * Vec3::new(0.0, 20.0, 47.0), turn * Vec3::new(0.0, 40.0, 48.0), &[(0.0, 3.2), (0.7, 2.8), (0.7, 2.85), (1.0, 2.6), (1.0, 0.0)], 16, |k| if k > 1 { hull[0] } else { white });
+}
+
+/// Seats full of people on one side of the start, on their own piles. Returns where they are, or None without room.
+fn grandstand(land: &mut Land, dice: &mut fastrand::Rng, track: &Track, clear: &dyn Fn(Vec2, f32) -> bool, side: f32) -> Option<Vec3> {
+    let shape = &mut land.things;
     let start = &track.start;
     let (p, f, r) = (start.pos.as_vec3() + start.fwd.as_vec3() * 14.0, start.fwd.as_vec3(), start.right().as_vec3());
     let long = 34.0;
-    let Some(side) = [1.0f32, -1.0].into_iter().find(|side| {
-        // The road at the start itself is always close; anything else there means there is no room.
-        [-15.0, 0.0, 15.0].into_iter().all(|along| {
-            let q = p + r * *side * 21.0 + f * along;
-            clear(Vec2::new(q.x, q.z), 11.0)
-        })
-    }) else {
-        return;
-    };
-    let v = |x: f32, y: f32, z: f32| p + r * side * x + Vec3::Y * y + f * z;
+    let wider = start.half as f32 - 8.0;
+    let v = |x: f32, y: f32, z: f32| p + r * side * (x + wider) + Vec3::Y * y + f * z;
+    // The road at the start itself is always close; anything else there means there is no room.
+    let room = [-15.0, 0.0, 15.0].into_iter().all(|along| clear(v(21.0, 0.0, along).xz(), 11.0));
+    if !room {
+        return None;
+    }
     let grey = on(LinearRgba::rgb(0.36, 0.35, 0.33), Skin::Concrete);
     let dark = on(rgb(0.16, 0.18, 0.21), Skin::Painted);
     let steel = on(LinearRgba::rgb(0.40, 0.42, 0.44), Skin::Steel);
@@ -411,12 +746,7 @@ fn grandstand(shape: &mut Shape, dice: &mut fastrand::Rng, track: &Track, clear:
                 continue;
             }
             let z = -long / 2.0 + 0.6 + s as f32 * 0.70 + dice.f32() * 0.12;
-            let shirt = [rgb(0.85, 0.22, 0.15), rgb(0.92, 0.90, 0.86), rgb(0.14, 0.30, 0.52), rgb(0.93, 0.70, 0.22), rgb(0.12, 0.13, 0.15), rgb(0.25, 0.55, 0.50)][dice.usize(0..6)];
-            let stand = if dice.f32() < 0.25 { 0.35 } else { 0.0 };
-            let q = v(x + 0.2, y + 0.55 + stand, z);
-            shape.lathe(q - Vec3::Y * 0.35, q + Vec3::Y * 0.28, &[(0.0, 0.17), (0.7, 0.22), (1.0, 0.08)], 6, |_| on(shirt, Skin::Painted));
-            let skin = [rgb(0.90, 0.72, 0.60), rgb(0.62, 0.44, 0.33), rgb(0.80, 0.60, 0.47)][dice.usize(0..3)];
-            shape.lathe(q + Vec3::Y * 0.26, q + Vec3::Y * 0.56, &[(0.0, 0.05), (0.3, 0.12), (0.7, 0.12), (1.0, 0.02)], 6, |_| on(skin, Skin::Painted));
+            land.folk.person(dice, v(x + 0.10, y + 0.02, z), -r * side, z / long + 0.5, Role::Sits, track.ground.land == Region::Winter, true);
         }
     }
     let (back, high) = (12.0 + rows as f32 * 1.15, rows as f32 * 0.62);
@@ -438,4 +768,15 @@ fn grandstand(shape: &mut Shape, dice: &mut fastrand::Rng, track: &Track, clear:
         shape.quad(q, color);
         shape.quad([q[3], q[2], q[1], q[0]], color);
     }
+    for i in 0..5 {
+        let z = -long / 2.0 + 0.8 + i as f32 * (long - 1.6) / 4.0;
+        flag(shape, v(back - 8.4, high + 5.7, z), 3.6, f, FLAGS[i % 4]);
+    }
+    for z in [-11.5, 0.0, 11.5] {
+        let at = v(back - 7.9, high + 5.45, z);
+        slab(shape, at, Vec3::new(0.34, 0.12, 5.2), steel);
+        slab(&mut land.glow, at - Vec3::Y * 0.08, Vec3::new(0.24, 0.05, 5.0), LinearRgba::WHITE);
+        land.heads.push(at);
+    }
+    Some(v(back - 4.0, high / 2.0, 0.0))
 }

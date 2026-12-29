@@ -13,6 +13,7 @@ use bevy::render::render_resource::{
 };
 use bevy::shader::ShaderRef;
 
+use crate::clouds::{self, Form, Scene, Weave};
 use crate::noise::{cells, fbm, fbm2, rows, smoothstep};
 
 /// What a camera at EV 10.9 divides light by.
@@ -32,7 +33,7 @@ pub struct Mood {
     /// High thin streaks.
     veil: f32,
     /// How bright the picture is.
-    bright: f32,
+    pub bright: f32,
     sun_gain: f32,
     /// How far you see, as the haze per metre.
     pub haze: f32,
@@ -46,7 +47,28 @@ pub struct Mood {
     pub shallow: LinearRgba,
 }
 
-pub const MOODS: [Mood; 5] = [
+pub const DUSK: usize = 4;
+pub const NIGHT: usize = 5;
+pub const ASH: usize = 6;
+/// The lights of the circuits.
+pub const LANTERN: usize = 8;
+pub const MIRROR: usize = 9;
+pub const SUMMIT: usize = 10;
+/// The lights of the long roads.
+pub const NEON: usize = 11;
+pub const PINES: usize = 12;
+pub const EMBER: usize = 13;
+pub const FIRST_LIGHT: usize = 14;
+/// The lights of the other lands.
+pub const BREEZE: usize = 15;
+pub const ALPINE: usize = 16;
+pub const DESERT: usize = 17;
+pub const HARVEST: usize = 18;
+pub const FROST: usize = 19;
+pub const TRADE: usize = 20;
+pub const SILVER: usize = 21;
+
+pub const MOODS: [Mood; 22] = [
     // Hard noon.
     Mood {
         name: "noon",
@@ -127,6 +149,278 @@ pub const MOODS: [Mood; 5] = [
         deep: LinearRgba::new(0.012, 0.022, 0.050, 1.0),
         shallow: LinearRgba::new(0.05, 0.09, 0.14, 1.0),
     },
+    // Moonlight, stars and northern lights.
+    Mood {
+        name: "night",
+        sun_at: (62.0, 34.0),
+        dust: 0.8,
+        cover: -0.40,
+        veil: 0.30,
+        bright: 0.055,
+        sun_gain: 1.35,
+        haze: 0.00045,
+        wet: 0.25,
+        lamps: 6.0,
+        cool: 0.05,
+        deep: LinearRgba::new(0.006, 0.018, 0.036, 1.0),
+        shallow: LinearRgba::new(0.02, 0.07, 0.10, 1.0),
+    },
+    // Smoke over a volcano, with the last of the sun under it.
+    Mood {
+        name: "ash",
+        sun_at: (-150.0, 5.5),
+        dust: 9.0,
+        cover: 0.97,
+        veil: 1.0,
+        bright: 0.16,
+        sun_gain: 1.5,
+        haze: 0.00062,
+        wet: 0.0,
+        lamps: 7.0,
+        cool: 0.0,
+        deep: LinearRgba::new(0.012, 0.010, 0.010, 1.0),
+        shallow: LinearRgba::new(0.05, 0.03, 0.02, 1.0),
+    },
+    // The sun just over the edge of the world, with a pink haze.
+    Mood {
+        name: "sunrise",
+        sun_at: (64.0, 5.6),
+        dust: 1.9,
+        cover: 0.42,
+        veil: 0.95,
+        bright: 0.42,
+        sun_gain: 2.1,
+        haze: 0.0010,
+        wet: 0.18,
+        lamps: 4.4,
+        cool: 0.006,
+        deep: LinearRgba::new(0.016, 0.030, 0.052, 1.0),
+        shallow: LinearRgba::new(0.07, 0.14, 0.17, 1.0),
+    },
+    // Lanterns come on: amber low in the sky, violet above, the first stars.
+    Mood {
+        name: "lantern",
+        sun_at: (13.0, 5.4),
+        dust: 2.3,
+        cover: 0.36,
+        veil: 0.8,
+        bright: 0.27,
+        sun_gain: 2.3,
+        haze: 0.00075,
+        wet: 0.10,
+        lamps: 7.5,
+        cool: 0.020,
+        deep: LinearRgba::new(0.016, 0.018, 0.042, 1.0),
+        shallow: LinearRgba::new(0.06, 0.07, 0.12, 1.0),
+    },
+    // Pink and peach over still water.
+    Mood {
+        name: "mirror",
+        sun_at: (70.0, 9.0),
+        dust: 0.9,
+        cover: 0.34,
+        veil: 0.95,
+        bright: 0.50,
+        sun_gain: 2.0,
+        haze: 0.0010,
+        wet: 0.22,
+        lamps: 4.0,
+        cool: 0.004,
+        deep: LinearRgba::new(0.034, 0.036, 0.054, 1.0),
+        shallow: LinearRgba::new(0.12, 0.13, 0.17, 1.0),
+    },
+    // Thin air far above the weather.
+    Mood {
+        name: "high",
+        sun_at: (60.0, 37.0),
+        dust: 0.4,
+        cover: 0.30,
+        veil: 0.25,
+        bright: 0.46,
+        sun_gain: 1.25,
+        haze: 0.00028,
+        wet: 0.0,
+        lamps: 1.5,
+        cool: 0.0,
+        deep: LinearRgba::new(0.004, 0.045, 0.100, 1.0),
+        shallow: LinearRgba::new(0.03, 0.28, 0.34, 1.0),
+    },
+    // After midnight in a big city: a low moon, and clouds that carry the light of the streets.
+    Mood {
+        name: "neon",
+        sun_at: (-70.0, 24.0),
+        dust: 3.0,
+        cover: 0.46,
+        veil: 0.55,
+        bright: 0.075,
+        sun_gain: 1.1,
+        haze: 0.0009,
+        wet: 0.55,
+        lamps: 8.0,
+        cool: 0.030,
+        deep: LinearRgba::new(0.012, 0.010, 0.030, 1.0),
+        shallow: LinearRgba::new(0.05, 0.03, 0.09, 1.0),
+    },
+    // The sun comes through the trees, and mist lies between them.
+    Mood {
+        name: "pines",
+        sun_at: (52.0, 16.0),
+        dust: 2.6,
+        cover: 0.36,
+        veil: 0.60,
+        bright: 0.47,
+        sun_gain: 1.7,
+        haze: 0.0015,
+        wet: 0.10,
+        lamps: 3.0,
+        cool: 0.0,
+        deep: LinearRgba::new(0.010, 0.032, 0.034, 1.0),
+        shallow: LinearRgba::new(0.04, 0.12, 0.10, 1.0),
+    },
+    // Late in the afternoon the walls of the gorge burn.
+    Mood {
+        name: "ember",
+        sun_at: (-62.0, 18.0),
+        dust: 2.0,
+        cover: 0.30,
+        veil: 0.55,
+        bright: 0.50,
+        sun_gain: 1.6,
+        haze: 0.0007,
+        wet: 0.0,
+        lamps: 2.0,
+        cool: 0.006,
+        deep: LinearRgba::new(0.012, 0.040, 0.044, 1.0),
+        shallow: LinearRgba::new(0.07, 0.17, 0.14, 1.0),
+    },
+    // The first flight of the day: cold blue above, a yellow edge below, and the lights of the runway still on.
+    Mood {
+        name: "first-light",
+        sun_at: (84.0, 6.4),
+        dust: 1.2,
+        cover: 0.40,
+        veil: 0.85,
+        bright: 0.42,
+        sun_gain: 2.0,
+        haze: 0.0010,
+        wet: 0.35,
+        lamps: 6.0,
+        cool: 0.016,
+        deep: LinearRgba::new(0.012, 0.028, 0.055, 1.0),
+        shallow: LinearRgba::new(0.05, 0.12, 0.17, 1.0),
+    },
+    // The coast: a fresh morning with threads of ice over small white clouds.
+    Mood {
+        name: "breeze",
+        sun_at: (38.0, 30.0),
+        dust: 1.1,
+        cover: 0.46,
+        veil: 0.45,
+        bright: 0.53,
+        sun_gain: 1.18,
+        haze: 0.00050,
+        wet: 0.0,
+        lamps: 1.5,
+        cool: 0.004,
+        deep: LinearRgba::new(0.003, 0.048, 0.080, 1.0),
+        shallow: LinearRgba::new(0.03, 0.29, 0.31, 1.0),
+    },
+    // The Alps: clear thin air late in the afternoon, long blue shadows across the valley.
+    Mood {
+        name: "alpine",
+        sun_at: (-58.0, 23.0),
+        dust: 0.6,
+        cover: 0.40,
+        veil: 0.30,
+        bright: 0.47,
+        sun_gain: 1.42,
+        haze: 0.00060,
+        wet: 0.0,
+        lamps: 2.0,
+        cool: 0.006,
+        deep: LinearRgba::new(0.004, 0.044, 0.070, 1.0),
+        shallow: LinearRgba::new(0.03, 0.24, 0.27, 1.0),
+    },
+    // The canyon: heat, a pale sky and hardly a cloud.
+    Mood {
+        name: "desert",
+        sun_at: (-38.0, 41.0),
+        dust: 2.6,
+        cover: 0.30,
+        veil: 0.40,
+        bright: 0.56,
+        sun_gain: 1.30,
+        haze: 0.00076,
+        wet: 0.0,
+        lamps: 1.5,
+        cool: -0.010,
+        deep: LinearRgba::new(0.010, 0.046, 0.056, 1.0),
+        shallow: LinearRgba::new(0.08, 0.24, 0.22, 1.0),
+    },
+    // Autumn: a low golden sun, and mist that has not left the hills yet.
+    Mood {
+        name: "harvest",
+        sun_at: (-46.0, 12.5),
+        dust: 2.7,
+        cover: 0.44,
+        veil: 0.70,
+        bright: 0.45,
+        sun_gain: 1.75,
+        haze: 0.00098,
+        wet: 0.10,
+        lamps: 3.0,
+        cool: 0.008,
+        deep: LinearRgba::new(0.012, 0.034, 0.046, 1.0),
+        shallow: LinearRgba::new(0.06, 0.16, 0.15, 1.0),
+    },
+    // Winter: a pale sun low over the snow, cold blue shade.
+    Mood {
+        name: "frost",
+        sun_at: (22.0, 14.0),
+        dust: 0.9,
+        cover: 0.40,
+        veil: 0.80,
+        bright: 0.55,
+        sun_gain: 1.38,
+        haze: 0.00078,
+        wet: 0.0,
+        lamps: 2.2,
+        cool: 0.018,
+        deep: LinearRgba::new(0.008, 0.036, 0.062, 1.0),
+        shallow: LinearRgba::new(0.05, 0.20, 0.27, 1.0),
+    },
+    // The lagoon: the sun of the south, tall white clouds in a row.
+    Mood {
+        name: "trade",
+        sun_at: (-24.0, 52.0),
+        dust: 0.8,
+        cover: 0.40,
+        veil: 0.20,
+        bright: 0.54,
+        sun_gain: 1.10,
+        haze: 0.00048,
+        wet: 0.0,
+        lamps: 1.5,
+        cool: 0.0,
+        deep: LinearRgba::new(0.002, 0.060, 0.100, 1.0),
+        shallow: LinearRgba::new(0.03, 0.40, 0.40, 1.0),
+    },
+    // The port: the rain has just gone, silver light under a thin sheet of cloud, wet steel and stone.
+    Mood {
+        name: "silver",
+        sun_at: (118.0, 26.0),
+        dust: 3.4,
+        cover: 0.90,
+        veil: 0.60,
+        bright: 0.45,
+        sun_gain: 1.05,
+        haze: 0.00090,
+        wet: 0.80,
+        lamps: 4.2,
+        cool: 0.004,
+        deep: LinearRgba::new(0.012, 0.036, 0.046, 1.0),
+        shallow: LinearRgba::new(0.05, 0.15, 0.16, 1.0),
+    },
 ];
 
 impl Mood {
@@ -199,7 +493,7 @@ fn scattered(dir: Vec3, sun: Vec3, dust: f32) -> Vec3 {
     sum
 }
 
-const SKY_SIZE: (usize, usize) = (256, 128);
+pub const SKY_SIZE: (usize, usize) = (256, 128);
 const CLOUD_SIZE: (usize, usize) = (3072, 640);
 
 /// The finished sky of a mood, ready for the graphics card.
@@ -211,6 +505,7 @@ pub struct Sky {
     pub clouds: Image,
     pub diffuse: Image,
     pub shiny: Image,
+    pub lid: Option<Lid>,
 }
 
 struct Dome {
@@ -275,6 +570,44 @@ fn dome_air(mood: &Mood) -> (Vec<Vec3>, Vec3) {
         *c *= scale;
         // Near the sun it would burn out; the disc itself is drawn apart.
         *c = *c / (1.0 + c.max_element() * 0.10);
+    }
+    if mood.name == "ash" {
+        // Smoke takes the green and the blue out of what is left of the light.
+        for c in &mut air {
+            *c *= Vec3::new(1.20, 0.68, 0.52);
+        }
+    }
+    // The colour near the horizon and the one above it.
+    let tones = match mood.name {
+        "lantern" => Some((Vec3::new(1.14, 0.86, 0.70), Vec3::new(0.98, 0.70, 1.14))),
+        "mirror" => Some((Vec3::new(1.34, 0.84, 0.88), Vec3::new(1.02, 0.90, 1.06))),
+        "high" => Some((Vec3::new(0.94, 0.99, 1.05), Vec3::new(0.60, 0.78, 1.08))),
+        "breeze" => Some((Vec3::new(1.02, 1.0, 1.0), Vec3::new(0.88, 0.98, 1.08))),
+        "alpine" => Some((Vec3::new(1.04, 0.99, 0.98), Vec3::new(0.74, 0.86, 1.10))),
+        "desert" => Some((Vec3::new(1.16, 1.0, 0.82), Vec3::new(0.96, 1.0, 1.02))),
+        "harvest" => Some((Vec3::new(1.14, 0.98, 0.78), Vec3::new(0.94, 0.97, 1.04))),
+        "frost" => Some((Vec3::new(1.05, 0.98, 1.02), Vec3::new(0.80, 0.93, 1.14))),
+        "dusk" => Some((Vec3::new(1.22, 0.86, 0.74), Vec3::new(0.98, 0.80, 1.08))),
+        "sunrise" => Some((Vec3::new(1.14, 0.92, 0.84), Vec3::new(0.94, 0.88, 1.06))),
+        "first-light" => Some((Vec3::new(1.22, 0.82, 0.88), Vec3::new(0.88, 0.84, 1.14))),
+        "neon" => Some((Vec3::new(1.10, 0.78, 1.16), Vec3::new(0.78, 0.74, 1.30))),
+        "silver" => Some((Vec3::new(0.99, 1.0, 1.01), Vec3::new(0.90, 0.99, 1.05))),
+        _ => None,
+    };
+    if let Some((low, high)) = tones {
+        for (i, c) in air.iter_mut().enumerate() {
+            let v = (1.0 - (i / w) as f32 / h as f32 * 2.0).max(0.0);
+            *c *= low.lerp(high, smoothstep(0.02, 0.42, v * v));
+        }
+    }
+    if mood.name == "night" {
+        // The glow of the northern lights, for everything that mirrors the sky. The sky itself draws them sharp.
+        for (i, c) in air.iter_mut().enumerate().take(w * h / 2) {
+            let v = 1.0 - (i / w) as f32 / h as f32 * 2.0;
+            let turn = ((i % w) as f32 / w as f32 * TAU).cos();
+            let band = smoothstep(0.02, 0.22, v * v) * (1.0 - smoothstep(0.35, 0.8, v * v));
+            *c += Vec3::new(0.004, 0.019, 0.019) * band * (0.35 + 0.65 * smoothstep(-0.4, 0.9, turn));
+        }
     }
     let light = sun_left(Vec3::Y * (GROUND + 30.0), sun, mood.dust) * scale * mood.sun_gain;
     (air, light)
@@ -457,27 +790,99 @@ fn march(lumps: &Lumps, mood: &Mood, air: Vec<Vec3>, light: Vec3) -> Vec<Vec4> {
     out
 }
 
-/// Marches the clouds of every mood and writes them as pictures into the assets folder.
+/// Marches the clouds of every mood that has no picture in the assets folder yet, and shapes those of the moods that
+/// borrow one anew. Both take too long for the start of a race.
 pub fn bake(folder: &Path) {
-    let lumps = Lumps::new();
-    for mood in &MOODS {
-        let start = std::time::Instant::now();
-        let (air, light) = dome_air(mood);
-        let clouds = march(&lumps, mood, air, light);
-        let mut image = clouds_image(&clouds, false);
+    let save = |clouds: &[Vec4], path: &Path| {
+        let mut image = clouds_image(clouds, false);
         image.texture_descriptor.format = TextureFormat::Rgba8UnormSrgb;
+        image.try_into_dynamic().expect("a plain picture").save(path).expect("can write the picture");
+        println!("{}", path.display());
+    };
+    let lumps = Lumps::new();
+    for (i, mood) in MOODS.iter().enumerate() {
         let path = folder.join(format!("clouds-{}.png", mood.name));
-        image.try_into_dynamic().expect("a plain picture").save(&path).expect("can write the picture");
-        println!("{} in {:.1} s", path.display(), start.elapsed().as_secs_f32());
+        if path.exists() || CLOUDS[i].1 != i {
+            continue;
+        }
+        let (air, light) = dome_air(mood);
+        save(&march(&lumps, mood, air, light), &path);
+    }
+    for (mood, (tint, from, form)) in MOODS.iter().zip(&CLOUDS).filter(|(mood, (_, from, _))| mood.name != MOODS[*from].name) {
+        let borrowed = std::fs::read(folder.join(format!("clouds-{}.png", MOODS[*from].name))).expect("marched before");
+        let (air, light) = dome_air(mood);
+        let dome = Dome { air, clouds: Vec::new(), small: Vec::new(), sun: light };
+        // The light on the clouds comes from where the sun stood when they were marched.
+        let turn = (mood.sun_at.0 - MOODS[*from].sun_at.0) / 360.0;
+        let scene = Scene { sun: mood.sun_dir(), light, air: &|dir| dome.air(dir) };
+        save(&clouds::shape(&clouds_of(&borrowed, *tint), CLOUD_SIZE, turn, form, &scene), &folder.join(format!("clouds-{}.png", mood.name)));
     }
 }
 
-const CLOUDS: [&[u8]; 5] = [
+/// The light of a picture of clouds, and in w how thick they are.
+fn clouds_of(png: &[u8], tint: Vec3) -> Vec<Vec4> {
+    image_from_png(png)
+        .chunks_exact(4)
+        .map(|c| {
+            let v = Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) / 255.0;
+            (v * v * 3.0 * tint).extend(c[3] as f32 / 255.0)
+        })
+        .collect()
+}
+
+/// A picture as it was marched.
+const PLAIN: Form = Form { cut: (0.0, 0.0), tall: 1.0, weave: Weave::Nothing, much: 0.0 };
+
+/// For each mood a tint for the light of its clouds, the mood they were marched for, and what becomes of them.
+const CLOUDS: [(Vec3, usize, Form); MOODS.len()] = [
+    (Vec3::ONE, 0, PLAIN),
+    (Vec3::ONE, 1, PLAIN),
+    (Vec3::ONE, 2, PLAIN),
+    (Vec3::ONE, 3, PLAIN),
+    (Vec3::ONE, DUSK, PLAIN),
+    (Vec3::new(0.42, 0.62, 0.86), NIGHT, PLAIN),
+    (Vec3::ONE, ASH, PLAIN),
+    (Vec3::ONE, 7, PLAIN),
+    (Vec3::new(0.80, 0.62, 0.86), DUSK, Form { cut: (0.10, 0.60), tall: 1.0, weave: Weave::Ripples, much: 0.7 }),
+    (Vec3::new(1.20, 0.84, 0.94), 1, Form { cut: (0.45, 0.95), tall: 0.8, weave: Weave::Threads, much: 0.9 }),
+    (Vec3::new(0.98, 1.02, 1.10), 1, Form { cut: (0.55, 1.0), tall: 0.7, weave: Weave::Threads, much: 0.6 }),
+    (Vec3::new(1.45, 0.90, 1.30), NIGHT, Form { cut: (0.0, 0.0), tall: 1.0, weave: Weave::Sheet, much: 0.45 }),
+    (Vec3::new(0.98, 1.0, 0.96), 7, Form { cut: (0.20, 0.75), tall: 1.0, weave: Weave::Bank, much: 0.9 }),
+    (Vec3::new(1.04, 0.97, 0.92), 2, Form { cut: (0.50, 0.98), tall: 0.85, weave: Weave::Threads, much: 0.5 }),
+    (Vec3::new(0.92, 0.97, 1.10), 7, Form { cut: (0.25, 0.80), tall: 0.8, weave: Weave::Ripples, much: 0.9 }),
+    (Vec3::ONE, 1, Form { cut: (0.15, 0.65), tall: 1.0, weave: Weave::Threads, much: 0.6 }),
+    (Vec3::new(1.0, 1.0, 1.03), 1, Form { cut: (0.45, 0.95), tall: 0.9, weave: Weave::Lenses, much: 0.9 }),
+    (Vec3::new(1.04, 1.0, 0.94), 0, Form { cut: (0.60, 1.0), tall: 0.75, weave: Weave::Threads, much: 0.45 }),
+    (Vec3::new(1.0, 0.98, 0.94), 2, Form { cut: (0.25, 0.80), tall: 0.9, weave: Weave::Bank, much: 0.85 }),
+    (Vec3::new(0.98, 0.99, 1.05), 1, Form { cut: (0.35, 0.90), tall: 0.7, weave: Weave::Sheet, much: 0.55 }),
+    (Vec3::ONE, 0, Form { cut: (0.05, 0.45), tall: 1.3, weave: Weave::Nothing, much: 0.0 }),
+    (Vec3::new(0.98, 1.0, 1.03), 3, Form { cut: (0.10, 0.60), tall: 1.0, weave: Weave::Sheet, much: 0.8 }),
+];
+
+/// What `--bake` made of them.
+const PICTURES: [&[u8]; MOODS.len()] = [
     include_bytes!("../assets/clouds-noon.png"),
     include_bytes!("../assets/clouds-morning.png"),
     include_bytes!("../assets/clouds-gold.png"),
     include_bytes!("../assets/clouds-rain.png"),
     include_bytes!("../assets/clouds-dusk.png"),
+    include_bytes!("../assets/clouds-night.png"),
+    include_bytes!("../assets/clouds-ash.png"),
+    include_bytes!("../assets/clouds-sunrise.png"),
+    include_bytes!("../assets/clouds-lantern.png"),
+    include_bytes!("../assets/clouds-mirror.png"),
+    include_bytes!("../assets/clouds-high.png"),
+    include_bytes!("../assets/clouds-neon.png"),
+    include_bytes!("../assets/clouds-pines.png"),
+    include_bytes!("../assets/clouds-ember.png"),
+    include_bytes!("../assets/clouds-first-light.png"),
+    include_bytes!("../assets/clouds-breeze.png"),
+    include_bytes!("../assets/clouds-alpine.png"),
+    include_bytes!("../assets/clouds-desert.png"),
+    include_bytes!("../assets/clouds-harvest.png"),
+    include_bytes!("../assets/clouds-frost.png"),
+    include_bytes!("../assets/clouds-trade.png"),
+    include_bytes!("../assets/clouds-silver.png"),
 ];
 
 pub fn wrap_around() -> ImageSampler {
@@ -551,25 +956,20 @@ fn halves(c: Vec3, out: &mut Vec<u8>) {
 }
 
 impl Sky {
-    /// Takes a moment, so it runs on a thread of its own.
-    pub fn new(index: usize) -> Sky {
+    /// Takes a moment, so it runs on a thread of its own. With a `tone` it can be covered by clouds as bright as that.
+    pub fn new(index: usize, tone: Option<f32>) -> Sky {
         let mood = &MOODS[index];
         let (air, light) = dome_air(mood);
-        let png = image_from_png(CLOUDS[index]);
-        let clouds: Vec<Vec4> = png
-            .chunks_exact(4)
-            .map(|c| {
-                let v = Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) / 255.0;
-                (v * v * 3.0).extend(c[3] as f32 / 255.0)
-            })
-            .collect();
+        let mut dome = Dome { air, clouds: Vec::new(), small: Vec::new(), sun: light };
+        let (tint, from, _) = CLOUDS[index];
+        let clouds = clouds_of(PICTURES[index], if from == index { tint } else { Vec3::ONE });
         let mut small = clouds.clone();
         let (mut w, mut h) = CLOUD_SIZE;
         while w > SMALL.0 {
             small = halve(&small, w, h);
             (w, h) = (w / 2, h / 2);
         }
-        let dome = Dome { air, clouds, small, sun: light };
+        (dome.clouds, dome.small) = (clouds, small);
 
         let mut bytes = Vec::new();
         for c in &dome.air {
@@ -579,14 +979,24 @@ impl Sky {
         air_image.sampler = wrap_around();
         let strength = light.max_element().max(1e-3);
         let colour = |v: Vec3| LinearRgba::rgb(v.x, v.y, v.z);
-        let (diffuse, shiny) = mirror(mood, &dome);
+        let (diffuse, shiny) = mirror(mood, dome.sun, |dir| dome.seen(dir));
         Sky {
             sun: colour(light / strength),
             lux: strength * EXPOSURE,
             clouds: clouds_image(&dome.clouds, true),
             air: air_image,
-            diffuse,
-            shiny,
+            diffuse: cube(16, 1, &diffuse),
+            shiny: cube(FACE, LEVELS as u32, &shiny),
+            lid: tone.map(|tone| {
+                let over = lid(mood, &dome, tone);
+                let (w, h) = SKY_SIZE;
+                let grey = (0..w * h).map(|i| {
+                    let v = 1.0 - ((i / w) as f32 + 0.5) / h as f32 * 2.0;
+                    over(dir_of(((i % w) as f32 + 0.5) / w as f32, (v.signum() * v * v).max(0.0)))
+                });
+                let (dull, bright) = mirror(mood, dome.sun * 0.05, &over);
+                Lid { grey: Flat([grey.collect(), dull, bright]), clear: Flat([dome.air.clone(), diffuse, shiny]) }
+            }),
         }
     }
 }
@@ -604,8 +1014,8 @@ fn image_from_png(bytes: &[u8]) -> Vec<u8> {
     image.expect("the baked clouds are pictures").data.expect("with pixels")
 }
 
-const FACE: usize = 128;
-const LEVELS: usize = 6;
+pub const FACE: usize = 128;
+pub const LEVELS: usize = 6;
 
 /// The world direction of a spot on a cube map. Cube maps are left-handed, so z turns around.
 fn cube_dir(face: usize, x: f32, y: f32) -> Vec3 {
@@ -622,19 +1032,81 @@ fn cube_dir(face: usize, x: f32, y: f32) -> Vec3 {
 
 /// What shiny things and shadows see around them: the sky above, the sea to the sides and the road below. Blurred in
 /// steps for duller surfaces.
-fn mirror(mood: &Mood, dome: &Dome) -> (Image, Image) {
-    let sun = mood.sun_dir();
-    let up = dome.seen(Vec3::Y);
-    let road = (dome.sun * sun.y.max(0.05) / PI + up * 0.8) * 0.075;
+fn mirror(mood: &Mood, sun: Vec3, seen: impl Fn(Vec3) -> Vec3 + Sync) -> (Vec<Vec3>, Vec<Vec3>) {
+    let up = seen(Vec3::Y);
+    let road = (sun * mood.sun_dir().y.max(0.05) / PI + up * 0.8) * 0.075;
     let sea = Vec3::new(mood.deep.red, mood.deep.green, mood.deep.blue) * 1.2;
     let all = |dir: Vec3| {
         if dir.y >= 0.0 {
-            return dome.seen(dir);
+            return seen(dir);
         }
         let shine = (0.03 + 0.97 * (1.0 + dir.y).powi(5)).min(0.7);
-        let water = sea.lerp(dome.seen(Vec3::new(dir.x, 0.12 - dir.y, dir.z).normalize()), shine);
+        let water = sea.lerp(seen(Vec3::new(dir.x, 0.12 - dir.y, dir.z).normalize()), shine);
         water.lerp(road, smoothstep(0.10, 0.45, -dir.y))
     };
+    cube_light(all)
+}
+
+/// The light of a sky as plain numbers: the sky itself, for dull things and for shiny ones.
+pub struct Flat([Vec<Vec3>; 3]);
+
+/// The same sky without and with a lid of clouds on it. What lies between them is a mix.
+pub struct Lid {
+    clear: Flat,
+    grey: Flat,
+}
+
+impl Lid {
+    /// The bytes of the three pictures at this much of the lid.
+    pub fn mixed(&self, gloom: f32) -> [Vec<u8>; 3] {
+        [0, 1, 2].map(|i| {
+            let mut bytes = Vec::with_capacity(self.clear.0[i].len() * 8);
+            for (a, b) in self.clear.0[i].iter().zip(&self.grey.0[i]) {
+                halves(a.lerp(*b, gloom), &mut bytes);
+            }
+            bytes
+        })
+    }
+}
+
+/// Clouds from one end of the sky to the other: light from everywhere, a little more from where the sun is.
+fn lid(mood: &Mood, dome: &Dome, tone: f32) -> impl Fn(Vec3) -> Vec3 + Sync {
+    let sun = mood.sun_dir();
+    let count = 48;
+    let open = (0..count).map(|i| dome.seen(dir_of(i as f32 * 0.618, ((i as f32 + 0.5) / count as f32).asin() / (PI / 2.0)))).sum::<Vec3>() / count as f32;
+    let all = dome.sun * sun.y.max(0.03) / PI + open;
+    let grey = all.dot(Vec3::new(0.25, 0.65, 0.10));
+    let colour = (Vec3::new(0.90, 0.98, 1.08) * grey).lerp(all, 0.22) * 0.30 * tone;
+    // The eye opens in the dark, and a town is never quite black.
+    let colour = colour.max(Vec3::new(0.0055, 0.0070, 0.0095));
+    move |dir: Vec3| {
+        let low = (1.0 - dir.y.clamp(0.0, 1.0)).powi(4);
+        let to_sun = dir.dot(sun).max(0.0);
+        colour * (0.78 + 0.34 * low + 0.45 * to_sun * to_sun * (1.0 - sun.y))
+    }
+}
+
+/// Two cube maps of what is around, seen from the middle: one for dull things and one for shiny ones.
+pub fn cubes(all: impl Fn(Vec3) -> Vec3 + Sync) -> (Image, Image) {
+    let (dull, shiny) = cube_light(all);
+    (cube(16, 1, &dull), cube(FACE, LEVELS as u32, &shiny))
+}
+
+fn cube(size: usize, levels: u32, light: &[Vec3]) -> Image {
+    let mut bytes = Vec::with_capacity(light.len() * 8);
+    for c in light {
+        halves(*c, &mut bytes);
+    }
+    let mut image = picture((size, size), 6, TextureFormat::Rgba16Float, bytes, levels);
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    image
+}
+
+/// The light in both cube maps, face by face, each with all its smaller sizes.
+fn cube_light(all: impl Fn(Vec3) -> Vec3 + Sync) -> (Vec<Vec3>, Vec<Vec3>) {
     let blur = |size: usize, rough: f32, taps: usize, flat: bool| -> Vec<Vec3> {
         let mut out = vec![Vec3::ZERO; size * size * 6];
         rows(&mut out, size, |row, line| {
@@ -670,36 +1142,25 @@ fn mirror(mood: &Mood, dome: &Dome) -> (Image, Image) {
         });
         out
     };
-    let cube = |size: usize, levels: Vec<Vec<Vec3>>| {
-        // Face by face, each with all its smaller sizes.
-        let mut bytes = Vec::new();
-        for face in 0..6 {
-            for level in &levels {
-                let count = level.len() / 6;
-                for c in &level[face * count..(face + 1) * count] {
-                    halves(*c, &mut bytes);
-                }
-            }
-        }
-        let mut image = picture((size, size), 6, TextureFormat::Rgba16Float, bytes, levels.len() as u32);
-        image.texture_view_descriptor = Some(TextureViewDescriptor {
-            dimension: Some(TextureViewDimension::Cube),
-            ..default()
-        });
-        image
-    };
-    let shiny = (0..LEVELS)
+    let shiny: Vec<Vec<Vec3>> = (0..LEVELS)
         .map(|i| {
             let rough = i as f32 / (LEVELS - 1) as f32;
             blur(FACE >> i, rough, if i == 0 { 1 } else { 160 }, false)
         })
         .collect();
-    (cube(16, vec![blur(16, 1.0, 512, true)]), cube(FACE, shiny))
+    let faces = (0..6).flat_map(|face| shiny.iter().map(move |level| &level[face * level.len() / 6..(face + 1) * level.len() / 6]));
+    (blur(16, 1.0, 512, true), faces.flatten().copied().collect())
 }
 
 /// The sky on the screen.
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
 pub struct SkyLook {
+    /// How much of the sky is under a lid of clouds, the luck of a flash, how much of the sun gets through.
+    #[uniform(5)]
+    pub over: Vec4,
+    /// Where a flash is, and how bright.
+    #[uniform(6)]
+    pub flash: Vec4,
     #[texture(0)]
     #[sampler(1)]
     pub air: Handle<Image>,

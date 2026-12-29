@@ -2,6 +2,9 @@
 
 use bevy::prelude::*;
 
+use super::Stuff::*;
+use super::cockpit::furnish;
+use super::skin::{area, block, path};
 use super::*;
 
 const HULL: [[f32; 17]; 13] = [
@@ -30,32 +33,93 @@ const CABIN: [[f32; 11]; 8] = [
     [1.99, 0.38, 0.312, 0.32, 0.322, 0.24, 0.332, 0.13, 0.338, 0.0, 0.340],
 ];
 
-pub fn car(color: LinearRgba) -> Model {
+pub static FORM: Form = Form {
+    hull: &HULL,
+    cabin: &CABIN,
+    round: (0.10, 0.12),
+    mouth: -0.07,
+    cuts: (-1.78, 1.76),
+    over: Form::cabin,
+    over_z: (-0.32, 1.99),
+    hole: (-0.16, 1.24),
+    door: Vec3::new(0.22, -0.045, 0.235),
+    top: Vec3::new(0.0, -1.10, 0.30),
+    marks,
+};
+
+fn marks(ink: &mut Ink, s: &Spot) {
+    if s.over {
+        let q = Vec2::new(s.u, s.z);
+        ink.window(area(q, &[(0.595, -0.16), (1.4, -0.24), (1.4, 0.24), (0.595, 0.24)], 0.016), 0.012);
+        ink.window(area(q, &[(0.09, -0.10), (0.09, 0.74), (0.37, 0.76), (0.38, 0.16)], 0.016), 0.010);
+        ink.window(area(q, &[(0.10, 0.84), (0.37, 0.86), (0.28, 1.24), (0.12, 1.06)], 0.016), 0.010);
+        ink.window(area(q, &[(0.59, 0.90), (1.4, 0.88), (1.4, 1.32), (0.64, 1.30)], 0.016), 0.012);
+        ink.gap(if q.x < 0.44 { q.y - 0.80 } else { 9.0 });
+        ink.gap(area(q, &[(0.55, 1.42), (1.4, 1.42), (1.4, 1.93), (0.60, 1.90)], 0.02));
+        ink.bolt((q - Vec2::new(0.98, 1.88)).length(), 0.014);
+        return;
+    }
+    let (side, top) = (s.side(), s.top());
+    ink.gap(if s.u < 0.70 { s.z - FORM.cuts.1 } else { 9.0 });
+    ink.gap(if s.u < 0.55 { s.z - FORM.cuts.0 } else { 9.0 });
+    if s.u < 0.60 {
+        ink.gap(path(side, &[(-0.20, 0.34), (-0.225, 0.0), (-0.18, -0.24), (-0.12, -0.295), (0.66, -0.295), (0.74, -0.22), (0.80, 0.02), (0.81, 0.34)]));
+        ink.handle(side - Vec2::new(0.64, 0.145));
+        for i in 0..4 {
+            let x = -0.79 + i as f32 * 0.105;
+            ink.hole(area(side, &[(x, 0.10), (x + 0.045, 0.10), (x + 0.030, -0.17), (x - 0.015, -0.17)], 0.010));
+        }
+        ink.gap(area(side, &[(-0.835, 0.13), (-0.40, 0.13), (-0.42, -0.20), (-0.835, -0.20)], 0.012));
+        ink.fold(path(side, &[(-0.90, 0.03), (0.85, 0.05)]), 0.004, 0.035);
+        ink.cap(side - Vec2::new(1.30, 0.345), 0.052);
+    } else {
+        // The whole nose opens forward.
+        ink.gap(path(top, &[(0.72, -1.78), (0.71, -1.30), (0.66, -0.60), (0.60, -0.42), (0.0, -0.40)]));
+        ink.gap(path(top, &[(0.72, -1.78), (0.62, -1.98), (0.40, -2.09), (0.0, -2.12)]));
+        ink.vent(area(top, &[(0.42, -0.92), (0.56, -0.90), (0.54, -0.66), (0.42, -0.66)], 0.012), top.y, 0.048);
+        for p in [(0.60, -1.70), (0.53, -0.50)] {
+            ink.bolt((top - Vec2::from(p)).length(), 0.014);
+        }
+        // Leather straps.
+        ink.step(block(top - Vec2::new(0.30, -2.09), Vec2::new(0.022, 0.12), 0.01), 0.006, 0.006);
+        ink.trim(block(top - Vec2::new(0.30, -2.09), Vec2::new(0.022, 0.12), 0.01));
+    }
+}
+
+pub fn car() -> Model {
     let mut m = Model::default();
-    let form = Form { hull: &HULL, cabin: &CABIN, round: (0.10, 0.12), mouth: -0.07 };
-    form.shell(&mut m, color);
+    let form = &FORM;
+    form.shell(&mut m);
     let (nose, tail) = (form.nose(), form.tail());
-
-    form.on_cabin(&mut m.glass, (0.0, 1.0), (-0.32, 1.30), (20, 40), 0.0, BLACK);
-    form.on_cabin(&mut m.paint, (0.0, 1.0), (1.28, 1.99), (20, 20), 0.003, color);
-    form.on_cabin(&mut m.paint, (0.40, 0.56), (-0.30, 1.32), (5, 40), 0.005, color);
-    form.on_cabin(&mut m.paint, (0.54, 1.0), (0.28, 0.84), (12, 16), 0.005, color);
-    form.on_cabin(&mut m.paint, (0.0, 0.50), (0.76, 0.86), (10, 4), 0.004, color);
+    form.on_over(&mut m.body[Paint], (0.0, 1.0), form.over_z, (32, 80), 0.0, ANY);
+    form.on_over(&mut m.glass[Glass], (0.0, 1.0), (-0.32, 1.40), (16, 32), -0.004, ANY);
+    furnish(&mut m, form, 3, 1.08);
+    trim::wipers(&mut m, form);
+    // A bright strip along the sill makes it longer.
+    patch(&mut m.body[Chrome], Patch { u: (0.050, 0.078), v: (-0.86, 0.86), lift: 0.005, ..whole(&|u, z| form.hull(u, z), (1, 24)) }, SILVER);
     // Bright frames around the glass.
-    form.on_cabin(&mut m.carbon, (0.0, 0.05), (-0.30, 1.30), (1, 40), 0.007, STEEL);
-    form.on_cabin(&mut m.carbon, (0.56, 1.0), (0.262, 0.282), (12, 1), 0.008, STEEL);
-    form.on_cabin(&mut m.carbon, (0.40, 1.0), (1.275, 1.295), (12, 1), 0.008, STEEL);
+    let frame = |to: &mut Shape, u: (f32, f32), z: (f32, f32)| patch(to, Patch { u, v: z, lift: 0.004, ..whole(&|u, z| form.cabin(u, z), (if u.1 - u.0 > 0.1 { 20 } else { 1 }, if z.1 - z.0 > 0.1 { 40 } else { 1 })) }, SILVER);
+    frame(&mut m.body[Chrome], (0.045, 0.066), (-0.26, 1.24));
+    frame(&mut m.body[Chrome], (0.408, 0.420), (0.12, 1.20));
+    frame(&mut m.body[Chrome], (0.56, 1.0), (0.268, 0.278));
 
-    // A ring of cream around the nose, and one wide stripe that starts there.
-    form.on_hull(&mut m.paint, (0.0, 1.0), (nose + 0.004, nose + 0.14), (30, 6), 0.003, CREAM);
-    form.on_hull(&mut m.paint, (0.90, 1.0), (nose + 0.13, -0.34), (4, 40), 0.003, CREAM);
-    form.on_cabin(&mut m.paint, (0.84, 1.0), (0.30, 0.83), (4, 12), 0.009, CREAM);
-    form.on_cabin(&mut m.paint, (0.78, 1.0), (1.31, 1.97), (4, 18), 0.007, CREAM);
-    form.number(&mut m.paint, 0.36, 0.24, 0.21);
-
-    // Bars across the mouth, a bulge on the bonnet and gills behind the wheels.
-    for y in [-0.14, -0.09, -0.04, 0.01] {
-        m.carbon.tube(Vec3::new(-0.44, y, nose + 0.05), Vec3::new(0.44, y, nose + 0.05), 0.007, STEEL);
+    // Bars across the mouth, a bulge on the bonnet and an oval of chrome around the nose.
+    for k in 0..7 {
+        let x = -0.36 + k as f32 * 0.12;
+        let high = 0.105 * (1.0 - (x / 0.46).powi(2)).max(0.0).sqrt();
+        m.front[Chrome].tube(Vec3::new(x, -0.065 - high, nose + 0.035), Vec3::new(x, -0.065 + high, nose + 0.035), 0.006, SILVER);
+    }
+    let ring: Vec<Vec3> = (0..=48).map(|i| {
+        let p = form.hull(((i as f32 / 24.0) - 1.0).abs(), nose);
+        let low = i <= 24;
+        // Along the lower edge the hull is open, so the ring closes there with a flat bow.
+        let x = if low { -p.x } else { p.x };
+        Vec3::new(x, p.y, p.z - 0.006)
+    }).collect();
+    for pair in ring.windows(2) {
+        if pair[0].distance(pair[1]) > 1e-4 {
+            m.front[Chrome].tube(pair[0], pair[1], 0.011, SILVER);
+        }
     }
     let bulge = |u: f32, v: f32| {
         let z = -1.75 + 1.30 * v;
@@ -63,28 +127,24 @@ pub fn car(color: LinearRgba) -> Model {
         let p = form.hull(0.86 + 0.14 * u, z);
         p + Vec3::Y * 0.045 * size * (u * std::f32::consts::FRAC_PI_2).sin().sqrt()
     };
-    patch(&mut m.paint, Patch { lift: 0.002, ..whole(&bulge, (10, 30)) }, color);
-    patch(&mut m.paint, Patch { u: (0.28, 1.0), lift: 0.005, ..whole(&bulge, (10, 30)) }, CREAM);
-    for i in 0..4 {
-        let z = -0.76 + i as f32 * 0.095;
-        let gill = |u: f32, v: f32| form.hull(0.24 + 0.20 * u, z + 0.05 * v + 0.03 * u);
-        patch(&mut m.carbon, Patch { lift: 0.004, ..whole(&gill, (8, 2)) }, BLACK);
-    }
-    for z in [-0.20, 0.72] {
-        form.on_hull(&mut m.carbon, (0.14, 0.62), (z, z + 0.007), (20, 1), 0.002, BLACK);
-    }
+    patch(&mut m.body[Paint], Patch { lift: 0.002, ..whole(&bulge, (12, 36)) }, ANY);
 
-    lamp(&mut m, Vec3::new(0.70, 0.10, -2.06), Vec3::new(0.16, 0.10, -1.0), 0.125, true);
-    lamp(&mut m, Vec3::new(0.40, -0.24, -2.22), Vec3::new(0.05, 0.0, -1.0), 0.060, true);
+    let (u, z) = (0.50, -2.02);
+    let spot = |du: f32, dz: f32| form.hull(u + du, z + dz);
+    let out = (spot(0.0, -0.05) - spot(0.0, 0.05)).cross(spot(0.05, 0.0) - spot(-0.05, 0.0)).normalize();
+    let out = if out.z > 0.0 { -out } else { out };
+    lamp(&mut m.front, &mut m.glass, spot(0.0, 0.0) + out * 0.022, (out + Vec3::NEG_Z * 0.7).normalize(), 0.125, true);
+    lamp(&mut m.front, &mut m.glass, Vec3::new(0.40, -0.24, -2.22), Vec3::new(0.05, 0.0, -1.0), 0.060, true);
     for x in [0.38, 0.60] {
-        lamp(&mut m, Vec3::new(x, 0.11, tail + form.bow(x, tail) + 0.01), Vec3::new(x * 0.15, 0.0, 1.0), 0.078, false);
+        lamp(&mut m.rear, &mut m.glass, Vec3::new(x, 0.11, tail + form.bow(x, tail) + 0.01), Vec3::new(x * 0.15, 0.0, 1.0), 0.078, false);
     }
     // Slim bumpers.
     for (z, y, way) in [(nose + 0.10, -0.20, -1.0f32), (tail + 0.02, -0.06, 1.0)] {
         for s in [-1.0f32, 1.0] {
             let line = [(0.34, 0.03), (0.60, 0.0), (0.80, -0.10), (0.93, -0.32)].map(|(x, out)| Vec3::new(s * x, y, z + way * out));
+            let to = if way < 0.0 { &mut m.front[Chrome] } else { &mut m.rear[Chrome] };
             for pair in line.windows(2) {
-                m.carbon.tube(pair[0], pair[1], 0.022, STEEL);
+                to.lathe(pair[0], pair[1], &[(0.0, 0.022), (1.0, 0.022)], 12, |_| SILVER);
             }
         }
     }
@@ -94,12 +154,14 @@ pub fn car(color: LinearRgba) -> Model {
         let edge = 1.0 - (x / 0.70).powi(4);
         Vec3::new(x, 0.315 - 0.05 * (x / 0.66).powi(2) + 0.085 * edge * v * v, 1.90 + 0.27 * v - 0.12 * x * x)
     };
-    patch(&mut m.paint, whole(&duck, (20, 8)), color);
-    patch(&mut m.paint, Patch { inside: true, lift: -0.012, ..whole(&duck, (20, 8)) }, color);
+    patch(&mut m.wing[Paint], whole(&duck, (20, 8)), ANY);
+    patch(&mut m.wing[Paint], Patch { inside: true, lift: -0.012, ..whole(&duck, (20, 8)) }, ANY);
+    let edge = |u: f32, v: f32| duck(u, 1.0) + Vec3::Y * (0.006 - 0.022 * v);
+    patch(&mut m.wing[Rim], Patch { lift: 0.002, ..whole(&edge, (20, 1)) }, ANY);
 
     lip(&mut m, -2.12, 0.34);
-    form.mirrors(&mut m, Vec3::new(0.82, 0.40, -0.98), STEEL);
-    pipes(&mut m, EXHAUST[3], 0.050);
-    pipes(&mut m, EXHAUST[3] - Vec3::X * 0.12, 0.050);
+    form.mirrors(&mut m, Vec3::new(0.80, 0.42, -0.62), Chrome);
+    pipes(&mut m.rear, EXHAUST[3], 0.050);
+    pipes(&mut m.rear, EXHAUST[3] - Vec3::X * 0.12, 0.050);
     m
 }

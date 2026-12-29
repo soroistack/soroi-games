@@ -15,8 +15,47 @@ fn cloud(clouds: texture_2d<f32>, taps: sampler, dir: vec3<f32>, blur: f32) -> v
 // Far things take on the colour of the sky behind them.
 fn haze(sky: texture_2d<f32>, taps: sampler, colour: vec3<f32>, to: vec3<f32>, thick: f32) -> vec3<f32> {
     let dist = length(to);
-    let part = 1.0 - exp(-pow(dist * thick, 1.35));
     let dir = to / dist;
+    // Looking down from high above there is less air in between.
+    let thin = 1.0 - 0.72 * smoothstep(0.25, 0.7, -dir.y);
+    let part = 1.0 - exp(-pow(dist * thick * thin, 1.35));
     let far = air(sky, taps, normalize(vec3<f32>(dir.x, max(dir.y, 0.012), dir.z)));
     return mix(colour, far, part);
+}
+
+// One size of heaps in a sea of clouds: round tops with folds between them. `foot` is how wide a pixel is there.
+fn puff(detail: texture_2d_array<f32>, tiles: sampler, p: vec2<f32>, size: f32, foot: f32) -> f32 {
+    let level = log2(max(foot * 512.0 / size, 1.0));
+    let q = min(abs(textureSampleLevel(detail, tiles, p / size, 4, level).b * 2.0 - 1.0) * 1.7, 1.0);
+    // Where a pixel holds many heaps only their middle is left.
+    return mix(q * (2.0 - q), 0.62, smoothstep(2.0, 6.0, level));
+}
+
+fn billows(detail: texture_2d_array<f32>, tiles: sampler, p: vec2<f32>, time: f32, foot: f32) -> f32 {
+    return puff(detail, tiles, p + vec2<f32>(3.0, 1.2) * time, 760.0, foot) * 0.50
+        + puff(detail, tiles, p.yx + vec2<f32>(1.4, -2.2) * time, 270.0, foot) * 0.32
+        + puff(detail, tiles, p + vec2<f32>(-0.9, 1.9) * time, 84.0, foot) * 0.18;
+}
+
+// A sea of clouds from above. `v` goes to the eye.
+fn overcast(
+    sky: texture_2d<f32>, taps: sampler, detail: texture_2d_array<f32>, tiles: sampler,
+    p: vec2<f32>, v: vec3<f32>, sun: vec3<f32>, to_sun: vec3<f32>, time: f32, foot: f32,
+) -> vec3<f32> {
+    // The folds lie deeper, so they move behind the tops. The large heaps are enough to tell where.
+    let first = puff(detail, tiles, p + vec2<f32>(3.0, 1.2) * time, 760.0, foot);
+    let q = p - v.xz / max(v.y, 0.30) * (1.0 - first) * 20.0;
+    let large = puff(detail, tiles, q + vec2<f32>(3.0, 1.2) * time, 760.0, foot);
+    let small = puff(detail, tiles, q.yx + vec2<f32>(1.4, -2.2) * time, 270.0, foot);
+    let high = large * 0.50 + small * 0.32 + puff(detail, tiles, q + vec2<f32>(-0.9, 1.9) * time, 84.0, foot) * 0.18;
+    // The smallest heaps are too low to throw a shade on the next one.
+    let r = q + normalize(to_sun.xz) * 15.0;
+    let ahead = puff(detail, tiles, r.yx + vec2<f32>(1.4, -2.2) * time, 270.0, foot);
+    let lit = clamp(0.62 + (small - ahead) * 1.35, 0.0, 1.0);
+    let day = smoothstep(0.0, 0.45, to_sun.y);
+    let up = air(sky, taps, vec3<f32>(0.0, 1.0, 0.0));
+    let level = air(sky, taps, normalize(vec3<f32>(-v.x, 0.05, -v.z)));
+    let through = pow(max(dot(-v, to_sun), 0.0), 8.0) * (1.0 - high) * 0.25;
+    return sun * (mix(0.30, 0.58, day) * mix(0.30, 1.0, lit) * (0.55 + 0.45 * high) + through)
+        + (up * 0.60 + level * 0.30) * (0.50 + 0.50 * high);
 }

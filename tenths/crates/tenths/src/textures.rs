@@ -6,8 +6,10 @@ use bevy::render::render_resource::{TextureFormat, TextureViewDescriptor, Textur
 
 use crate::noise::{cells, fbm, rows, smoothstep};
 use crate::sky::picture;
+use crate::world::done;
 
 const SIZE: usize = 512;
+const LAYERS: usize = 9;
 
 /// One spot of a surface: its height for the bumps, how light it is and how rough, the last two around 0.5.
 type Spot = (f32, f32, f32);
@@ -57,12 +59,114 @@ fn grass(p: Vec2) -> Spot {
     (clump * 0.03 + blade * 0.02, 0.5 + (clump - 0.5) * 0.9 + (blade - 0.5) * 0.9, 0.5)
 }
 
+/// The same number between 0 and 1 for the same three whole numbers.
+fn luck(x: i32, y: i32, k: i32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77) ^ (k as u32).wrapping_mul(0xc2b2_ae3d);
+    h = (h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d);
+    h = (h ^ (h >> 12)).wrapping_mul(0x297a_2d39);
+    ((h ^ (h >> 15)) >> 8) as f32 / 16_777_215.0
+}
+
+/// Rock that broke into blocks: beds that lie on top of each other, each split by cracks of its own.
+fn crag(p: Vec2) -> Spot {
+    const BEDS: f32 = 6.0;
+    let q = Vec3::new(p.x, 0.0, p.y);
+    let bend = fbm(q * 3.0, 3, 3) - 0.5;
+    let small = fbm(q * 24.0, 4, 24) - 0.5;
+    let y = p.y * BEDS + bend * 1.5 + small * 0.16;
+    let bed = y.floor();
+    let row = (bed as i32).rem_euclid(BEDS as i32);
+    let count = 2 + (luck(row, 0, 1) * 4.0) as i32;
+    let x = (p.x + bend * 0.10 + luck(row, 0, 2)) * count as f32 + small * 0.10;
+    let block = luck(row, (x.floor() as i32).rem_euclid(count), 3);
+    let (fx, fy) = (x - x.floor(), y - bed);
+    let edge = (fx.min(1.0 - fx) / count as f32).min(fy.min(1.0 - fy) / BEDS);
+    let round = smoothstep(0.0, 0.016 + block * 0.012, edge);
+    let (near, next) = cells(q * Vec3::new(9.0, 1.0, 9.0), 9, true);
+    let chip = 1.0 - smoothstep(0.0, 0.07, next - near);
+    let grain = fbm(q * 9.0, 5, 9) - 0.5;
+    let high = round * (0.020 + block * 0.030) + grain * 0.045 + small * 0.010 - chip * 0.007 + fy * 0.012;
+    (high, 0.5 + (block - 0.5) * 0.26 + grain * 0.75 + small * 0.25 - (1.0 - round) * 0.30 - chip * 0.10, 0.5 + (block - 0.5) * 0.5)
+}
+
+/// Round pebbles that lie apart: how high this spot of one is, and its luck. Zero is the earth between them.
+fn pebbles(p: Vec2, count: i32, share: f32, k: i32) -> (f32, f32) {
+    let q = p * count as f32;
+    let base = q.floor();
+    let mut best = (0.0f32, 0.0);
+    for (x, y) in (-1..=1).flat_map(|x| (-1..=1).map(move |y| (x, y))) {
+        let cell = (base.x as i32 + x, base.y as i32 + y);
+        let l = |n: i32| luck(cell.0.rem_euclid(count), cell.1.rem_euclid(count), k + n);
+        if l(0) > share {
+            continue;
+        }
+        let d = q - Vec2::new(cell.0 as f32 + 0.2 + l(1) * 0.6, cell.1 as f32 + 0.2 + l(2) * 0.6);
+        let d = Vec2::from_angle(l(3) * 6.3).rotate(d) / Vec2::new(1.0, 0.72 + l(4) * 0.2);
+        let far = d.length() / (0.16 + l(5) * 0.30);
+        if far < 1.0 {
+            let high = (1.0 - far * far).sqrt() * (0.4 + l(5) * 0.6);
+            best = if high > best.0 { (high, l(6)) } else { best };
+        }
+    }
+    best
+}
+
+/// Packed earth with grit in it, and a few pebbles on top.
+fn scree(p: Vec2) -> Spot {
+    let q = Vec3::new(p.x, 0.0, p.y);
+    let soft = fbm(q * 7.0, 4, 7) - 0.5;
+    let grit = fbm(q * 74.0, 3, 74) - 0.5;
+    let (big, who) = pebbles(p, 19, 0.20, 10);
+    let (small, other) = pebbles(p, 53, 0.42, 30);
+    let (stone, luck, tall) = if big > 0.0 { (big, who, 0.0085) } else { (small, other, 0.0032) };
+    let on = smoothstep(0.0, 0.25, stone);
+    let earth = 0.45 + soft * 0.55 + grit * 0.42;
+    (soft * 0.016 + grit * 0.0045 + stone * tall, earth + (0.40 + luck * 0.36 + stone * 0.10 - earth) * on, 0.25 + on * (0.15 + luck * 0.6))
+}
+
+/// Fallen leaves that lie over each other. The last value says which colour a leaf has.
+fn litter(p: Vec2) -> Spot {
+    const COUNT: i32 = 17;
+    let q = p * COUNT as f32;
+    let base = q.floor();
+    let mut top = (0.0f32, 0.26 + (fbm(Vec3::new(p.x, 0.0, p.y) * 50.0, 2, 50) - 0.5) * 0.4, 0.0);
+    for pass in 0..3 {
+        for y in -1..=1 {
+            for x in -1..=1 {
+                let cell = (base.x as i32 + x, base.y as i32 + y);
+                let l = |k: i32| luck(cell.0.rem_euclid(COUNT), cell.1.rem_euclid(COUNT), 40 + pass * 9 + k);
+                let level = (pass as f32 + l(0)) / 3.0;
+                if level < top.0 {
+                    continue;
+                }
+                let d = q - Vec2::new(cell.0 as f32 + l(1), cell.1 as f32 + l(2));
+                let (s, c) = (l(3) * 6.3).sin_cos();
+                let (u, v) = ((d.x * c + d.y * s) / (0.42 + l(4) * 0.25), (d.y * c - d.x * s) / 0.30);
+                // A point at one end, round at the other, with teeth.
+                let wide = (1.0 - u * u).max(0.0).sqrt() * (0.80 - 0.45 * u) * (0.88 + 0.12 * (u * 21.0).sin());
+                if u.abs() < 1.0 && v.abs() < wide {
+                    let rib = 1.0 - smoothstep(0.0, 0.07, v.abs());
+                    let curl = v.abs() / wide.max(0.05);
+                    top = (level, 0.36 + l(5) * 0.36 + curl * 0.10 - rib * 0.12, l(6));
+                }
+            }
+        }
+    }
+    (top.0 * 0.016, top.1, top.2)
+}
+
 /// Wide soft patches in the light value, thin wandering lines in the roughness value.
 fn patches(p: Vec2) -> Spot {
     let q = Vec3::new(p.x, 0.0, p.y);
     let bend = fbm(q * 6.0 + 9.0, 3, 6);
     let line = (fbm(q * 5.0 + Vec3::splat(bend * 0.0) + 3.0, 4, 5) - 0.5).abs() * 2.0;
     (0.0, 0.5 + (fbm(q * 4.0, 5, 4) - 0.5) * 1.7, 1.0 - smoothstep(0.0, 0.035, line))
+}
+
+/// Two more fields of patches for the same layer: as wide ones in other places, and small ones.
+fn other_patches(p: Vec2) -> (f32, f32) {
+    let field = |cells: f32, octaves: u32, off: f32| 0.5 + (fbm(Vec3::new(p.x, 0.0, p.y) * cells + off, octaves, cells as i32) - 0.5) * 1.7;
+    (field(7.0, 4, 21.0), field(23.0, 3, 5.0))
 }
 
 fn waves() -> Vec<f32> {
@@ -88,56 +192,68 @@ fn waves() -> Vec<f32> {
     high
 }
 
-/// Layers: asphalt, concrete, rock, grass, patches, waves. Red and green hold the slope, blue how light the spot is,
-/// alpha how rough. Comes in all sizes down to one pixel, so nothing shimmers far away.
-pub fn detail() -> Image {
-    let kinds: [(fn(Vec2) -> Spot, f32); 5] = [(asphalt, 1.0), (concrete, 1.0), (rock, 1.0), (grass, 1.0), (patches, 0.0)];
+/// One layer in all sizes down to one pixel.
+fn layer(layer: usize, kind: fn(Vec2) -> Spot) -> Vec<u8> {
     let mut bytes = Vec::new();
-    let mut levels = 0;
-    for layer in 0..6 {
-        let mut spots = vec![(0.0f32, 0.5f32, 0.5f32); SIZE * SIZE];
-        if layer == 5 {
-            let high = waves();
-            let (lo, hi) = high.iter().fold((9.0f32, -9.0f32), |(a, b), h| (a.min(*h), b.max(*h)));
-            for (s, h) in spots.iter_mut().zip(high) {
-                *s = (h, (h - lo) / (hi - lo), 0.5);
-            }
-        } else {
-            rows(&mut spots, SIZE, |y, row| {
-                for (x, out) in row.iter_mut().enumerate() {
-                    *out = kinds[layer].0(Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / SIZE as f32);
-                }
-            });
+    let mut spots = vec![(0.0f32, 0.5f32, 0.5f32); SIZE * SIZE];
+    if layer == 5 {
+        let high = waves();
+        let (lo, hi) = high.iter().fold((9.0f32, -9.0f32), |(a, b), h| (a.min(*h), b.max(*h)));
+        for (s, h) in spots.iter_mut().zip(high) {
+            *s = (h, (h - lo) / (hi - lo), 0.5);
         }
-        let high = |x: usize, y: usize| spots[y % SIZE * SIZE + x % SIZE].0;
-        let mut level: Vec<Vec4> = (0..SIZE * SIZE)
+    } else {
+        rows(&mut spots, SIZE, |y, row| {
+            for (x, out) in row.iter_mut().enumerate() {
+                *out = kind(Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / SIZE as f32);
+            }
+        });
+    }
+    let high = |x: usize, y: usize| spots[y % SIZE * SIZE + x % SIZE].0;
+    let mut level: Vec<Vec4> = (0..SIZE * SIZE)
+        .map(|i| {
+            let (x, y) = (i % SIZE, i / SIZE);
+            let across = (high(x + 1, y) - high(x + SIZE - 1, y)) * SIZE as f32 / 2.0;
+            let along = (high(x, y + 1) - high(x, y + SIZE - 1)) * SIZE as f32 / 2.0;
+            Vec4::new(0.5 + across * 0.25, 0.5 + along * 0.25, spots[i].1, spots[i].2)
+        })
+        .collect();
+    if layer == 4 {
+        // Patches have no slope, so there is room for more of them.
+        rows(&mut level, SIZE, |y, row| {
+            for (x, c) in row.iter_mut().enumerate() {
+                (c.x, c.y) = other_patches(Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / SIZE as f32);
+            }
+        });
+    }
+    let mut size = SIZE;
+    loop {
+        for c in &level {
+            bytes.extend((*c * 255.0 + 0.5).to_array().map(|v| v.clamp(0.0, 255.0) as u8));
+        }
+        if size == 1 {
+            break;
+        }
+        level = (0..size / 2 * (size / 2))
             .map(|i| {
-                let (x, y) = (i % SIZE, i / SIZE);
-                let across = (high(x + 1, y) - high(x + SIZE - 1, y)) * SIZE as f32 / 2.0;
-                let along = (high(x, y + 1) - high(x, y + SIZE - 1)) * SIZE as f32 / 2.0;
-                Vec4::new(0.5 + across * 0.25, 0.5 + along * 0.25, spots[i].1, spots[i].2)
+                let (x, y) = (i % (size / 2) * 2, i / (size / 2) * 2);
+                (level[y * size + x] + level[y * size + x + 1] + level[(y + 1) * size + x] + level[(y + 1) * size + x + 1]) / 4.0
             })
             .collect();
-        let mut size = SIZE;
-        levels = 0;
-        loop {
-            for c in &level {
-                bytes.extend((*c * 255.0 + 0.5).to_array().map(|v| v.clamp(0.0, 255.0) as u8));
-            }
-            levels += 1;
-            if size == 1 {
-                break;
-            }
-            level = (0..size / 2 * (size / 2))
-                .map(|i| {
-                    let (x, y) = (i % (size / 2) * 2, i / (size / 2) * 2);
-                    (level[y * size + x] + level[y * size + x + 1] + level[(y + 1) * size + x] + level[(y + 1) * size + x + 1]) / 4.0
-                })
-                .collect();
-            size /= 2;
-        }
+        size /= 2;
     }
-    let mut image = picture((SIZE, SIZE), 6, TextureFormat::Rgba8Unorm, bytes, levels);
+    bytes
+}
+
+/// Layers: asphalt, concrete, rock, grass, patches, waves, crags, loose stones, fallen leaves. Red and green hold the slope, blue how light the spot is,
+/// alpha how rough. The patches have no slope: there red and green are two more fields of patches. Comes in all sizes down to one pixel, so nothing shimmers far away.
+pub fn detail() -> Image {
+    let kinds: [fn(Vec2) -> Spot; LAYERS] = [asphalt, concrete, rock, grass, patches, patches, crag, scree, litter];
+    let layers = std::thread::scope(|scope| {
+        let work: Vec<_> = kinds.into_iter().enumerate().map(|(i, kind)| scope.spawn(move || layer(i, kind))).collect();
+        work.into_iter().map(done).collect::<Vec<_>>()
+    });
+    let mut image = picture((SIZE, SIZE), LAYERS, TextureFormat::Rgba8Unorm, layers.concat(), SIZE.ilog2() + 1);
     image.sampler = tiled();
     image.texture_view_descriptor = Some(TextureViewDescriptor {
         dimension: Some(TextureViewDimension::D2Array),
@@ -158,54 +274,16 @@ pub fn tiled() -> ImageSampler {
     })
 }
 
-/// A spruce branch from above, with needles, on nothing.
-pub fn branch() -> Image {
-    const W: usize = 256;
-    let mut dice = fastrand::Rng::with_seed(5);
-    let mut px = vec![Vec4::new(0.035, 0.075, 0.035, 0.0); W * W];
-    let mut stroke = |from: Vec2, to: Vec2, wide: f32, color: Vec3| {
-        let steps = (from.distance(to) * W as f32 * 1.5) as usize + 1;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let p = from.lerp(to, t) * W as f32;
-            let r = wide * (1.0 - t * 0.6);
-            for y in (p.y - r - 1.0) as i32..=(p.y + r + 1.0) as i32 {
-                for x in (p.x - r - 1.0) as i32..=(p.x + r + 1.0) as i32 {
-                    if x >= 0 && y >= 0 && x < W as i32 && y < W as i32 {
-                        let a = (r + 0.7 - Vec2::new(x as f32 + 0.5, y as f32 + 0.5).distance(p)).clamp(0.0, 1.0);
-                        let spot = &mut px[y as usize * W + x as usize];
-                        *spot = color.extend(1.0) * a + Vec4::new(spot.x, spot.y, spot.z, spot.w) * (1.0 - a);
-                    }
-                }
-            }
-        }
-    };
-    // The stem runs from the bottom to the top. Twigs leave it on both sides, needles leave the twigs.
-    let bark = Vec3::new(0.10, 0.065, 0.04);
-    stroke(Vec2::new(0.5, 1.0), Vec2::new(0.5, 0.04), 3.2, bark);
-    for i in 0..15 {
-        let t = i as f32 / 15.0;
-        for side in [-1.0f32, 1.0] {
-            let root = Vec2::new(0.5, 0.95 - t * 0.86);
-            let long = 0.42 * (1.0 - t * 0.78) * (0.8 + dice.f32() * 0.3);
-            let tip = root + Vec2::new(side * long, -long * (0.45 + dice.f32() * 0.2));
-            stroke(root, tip, 1.5, bark);
-            let count = (long * 95.0) as usize + 5;
-            for k in 0..count {
-                let u = k as f32 / count as f32;
-                let at = root.lerp(tip, u);
-                for way in [-1.0f32, 1.0] {
-                    let along = (tip - root).normalize();
-                    let out = Vec2::new(-along.y, along.x) * way;
-                    let len = (0.045 + dice.f32() * 0.03) * (1.0 - u * 0.4);
-                    let light = 0.7 + dice.f32() * 0.7 + u * 0.35;
-                    let green = Vec3::new(0.040, 0.095, 0.040) * light;
-                    stroke(at, at + (out * 0.75 + along * 0.65) * len, 1.35, green);
-                }
-            }
-        }
-    }
-    cutout(px)
+/// The same for soft patches: a flat view costs one look and not eight.
+pub fn soft() -> ImageSampler {
+    ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        ..default()
+    })
 }
 
 /// A twig full of round leaves, grey, so each tree brings its own colour.
@@ -281,12 +359,12 @@ pub fn puffs() -> Image {
             let thick = |p: Vec2| {
                 let q = Vec3::new(p.x * 1.6, kind as f32 * 7.7, p.y * 1.6);
                 let bend = fbm(q * 1.3, 3, 0) - 0.5;
-                let n = fbm(q * 1.7 + bend * 1.6, 5, 0);
+                let n = fbm(q * 1.7 + bend * 1.6, 4, 0);
                 let round = 1.0 - p.length();
-                (round * 1.30 + (n - 0.5) * 1.15 - 0.06).clamp(0.0, 1.0) * smoothstep(0.0, 0.45, round)
+                (round * 1.25 + (n - 0.5) * 0.90 - 0.04).clamp(0.0, 1.0) * smoothstep(0.0, 0.45, round)
             };
             let here = thick(p);
-            let lean = |d: Vec2| (0.5 + (here - thick(p + d * 0.16)) * 0.9 + p.dot(-d) * -0.22).clamp(0.0, 1.0);
+            let lean = |d: Vec2| (0.5 + (here - thick(p + d * 0.16)) * 0.65 + p.dot(-d) * -0.22).clamp(0.0, 1.0);
             *out = [lean(Vec2::X), lean(Vec2::NEG_Y), 0.0, smoothstep(0.0, 0.95, here)].map(|v| (v * 255.0) as u8);
         }
     });

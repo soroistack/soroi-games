@@ -1,7 +1,10 @@
-//! A low coupe with its engine in the middle.
+//! A low coupe with its engine in the middle, under glass.
 
 use bevy::prelude::*;
 
+use super::Stuff::*;
+use super::cockpit::furnish;
+use super::skin::{area, block, path};
 use super::*;
 
 const NOSE: f32 = -2.24;
@@ -35,82 +38,154 @@ const CABIN: [[f32; 11]; 9] = [
     [2.05, 0.34, 0.310, 0.28, 0.325, 0.20, 0.340, 0.10, 0.346, 0.0, 0.348],
 ];
 
+pub static FORM: Form = Form {
+    hull: &HULL,
+    cabin: &CABIN,
+    round: (0.30, 0.15),
+    mouth: -0.275,
+    cuts: (-1.74, 1.76),
+    over: Form::cabin,
+    over_z: (-0.98, 2.05),
+    hole: (-0.80, 1.66),
+    door: Vec3::new(-0.20, -0.055, 0.245),
+    top: Vec3::new(0.0, 0.40, 0.33),
+    marks,
+};
 
-pub fn car(color: LinearRgba) -> Model {
+/// The opening for a lamp on the shoulder, seen from above on the unrolled skin.
+const LAMP_HOLE: [(f32, f32); 4] = [(0.70, -2.075), (1.01, -1.985), (1.02, -1.86), (0.72, -1.80)];
+
+fn marks(ink: &mut Ink, s: &Spot) {
+    if s.over {
+        let q = Vec2::new(s.u, s.z);
+        ink.window(area(q, &[(0.575, -0.76), (1.4, -0.90), (1.4, -0.02), (0.585, 0.00)], 0.012), 0.016);
+        ink.window(area(q, &[(0.10, -0.66), (0.10, 0.34), (0.36, 0.44), (0.375, -0.52)], 0.012), 0.013);
+        ink.window(area(q, &[(0.11, 0.42), (0.35, 0.52), (0.29, 0.78), (0.13, 0.62)], 0.010), 0.012);
+        // Glass over the engine with blades across it, and the cover it sits in.
+        let glass = area(q, &[(0.60, 0.96), (1.4, 0.94), (1.4, 1.50), (0.64, 1.46)], 0.02);
+        ink.window(glass, 0.014);
+        ink.gap(area(q, &[(0.53, 0.88), (1.4, 0.87), (1.4, 1.66), (0.58, 1.62)], 0.02));
+        for i in 0..4 {
+            ink.hole(block(q - Vec2::new(0.90, 1.76 + i as f32 * 0.055), Vec2::new(0.20, 0.012), 0.010));
+        }
+        ink.gap(if q.x > 0.52 { q.y - 0.86 } else { 9.0 });
+        // A flap for air on the roof.
+        ink.step(block(q - Vec2::new(1.0, 0.70), Vec2::new(0.13, 0.055), 0.02), 0.012, 0.02);
+        ink.hole(block(q - Vec2::new(1.0, 0.640), Vec2::new(0.11, 0.009), 0.006));
+        return;
+    }
+    let (side, top) = (s.side(), s.top());
+    let q = Vec2::new(s.u * 1.6, s.z);
+    ink.gap(s.z - FORM.cuts.0);
+    ink.gap(s.z - FORM.cuts.1);
+    if s.u < 0.60 {
+        ink.gap(path(side, &[(-0.72, 0.30), (-0.755, 0.02), (-0.70, -0.24), (-0.62, -0.300), (0.16, -0.300), (0.24, -0.25), (0.36, 0.00), (0.40, 0.34)]));
+        ink.handle(side - Vec2::new(0.235, 0.105));
+        ink.vent(area(side, &[(0.47, 0.085), (0.70, 0.125), (0.64, -0.17), (0.55, -0.17)], 0.015), side.x - side.y * 0.35, 0.052);
+        ink.hole(area(side, &[(-0.835, 0.055), (-0.785, 0.060), (-0.800, -0.215), (-0.835, -0.215)], 0.010));
+        ink.fold(path(side, &[(-0.88, 0.045), (0.0, 0.035), (0.50, 0.135), (0.90, 0.20)]), 0.0045, 0.030);
+        ink.gap(if side.x > -0.86 && side.x < 0.86 { side.y + 0.322 } else { 9.0 });
+        ink.cap(side - Vec2::new(0.80, 0.255), 0.058);
+        ink.trim(block(side - Vec2::new(-1.80, 0.02), Vec2::new(0.040, 0.011), 0.010));
+        ink.hole(block(side - Vec2::new(1.89, -0.05), Vec2::new(0.045, 0.075), 0.02));
+    } else {
+        ink.gap(path(top, &[(0.665, -1.74), (0.630, -1.40), (0.560, -1.10), (0.50, -1.035), (0.0, -1.030)]));
+        ink.vent(area(top, &[(0.13, -1.56), (0.40, -1.53), (0.36, -1.30), (0.17, -1.31)], 0.015), top.y + top.x * 0.2, 0.052);
+        ink.fold(path(top, &[(0.46, -2.05), (0.47, -1.60), (0.43, -1.05)]), 0.005, 0.045);
+        for p in [(0.575, -1.66), (0.50, -1.12)] {
+            ink.bolt((top - Vec2::from(p)).length(), 0.013);
+        }
+        for i in 0..5 {
+            ink.hole(block(top - Vec2::new(0.80 + 0.008 * i as f32, -1.44 + i as f32 * 0.062), Vec2::new(0.075, 0.013), 0.010));
+        }
+        ink.fold(path(top, &[(0.92, 0.30), (0.90, 1.70)]), 0.004, 0.05);
+        ink.gap(path(top, &[(0.74, 1.76), (0.70, 1.10), (0.68, 0.70)]));
+    }
+    ink.hole(area(q, &LAMP_HOLE, 0.012));
+    ink.gap(area(q, &LAMP_HOLE, 0.012) - 0.008);
+}
+
+pub fn car() -> Model {
     let mut m = Model::default();
-    let form = Form { hull: &HULL, cabin: &CABIN, round: (0.30, 0.15), mouth: -0.275 };
-    form.shell(&mut m, color);
-    let hull = |u: f32, z: f32| form.hull(u, z);
-    let cabin = |u: f32, z: f32| form.cabin(u, z);
+    let form = &FORM;
+    form.shell(&mut m);
     let bow = |x: f32, z: f32| form.bow(x, z);
-    let on_hull = |u: (f32, f32), v: (f32, f32), steps, lift| Patch { u, v, lift, ..whole(&hull, steps) };
-    for y in [-0.315, -0.265, -0.215] {
+    for (y, back) in [(-0.315, 0.02), (-0.215, 0.02)] {
         let slat = |u: f32, v: f32| {
             let x = 0.76 * (1.0 - u);
-            Vec3::new(x, y + 0.010 * v, NOSE + 0.030 + bow(x, NOSE) + 0.02 * v)
+            Vec3::new(x, y + 0.012 * v, NOSE + 0.030 + bow(x, NOSE) + back * v)
         };
-        patch(&mut m.carbon, Patch { inside: true, ..whole(&slat, (16, 1)) }, LinearRgba::rgb(0.05, 0.052, 0.056));
+        patch(&mut m.front[Carbon], Patch { inside: true, ..whole(&slat, (16, 1)) }, CARBON);
+    }
+    form.on_over(&mut m.body[Paint], (0.0, 1.0), form.over_z, (30, 90), 0.0, ANY);
+    form.on_over(&mut m.glass[Glass], (0.0, 1.0), (-0.98, 1.60), (15, 36), -0.004, ANY);
+    furnish(&mut m, form, 0, 0.66);
+    trim::wipers(&mut m, form);
+    trim::dives(&mut m, Vec3::new(0.965, -0.215, -1.87));
+    engine(&mut m.body);
+
+    // Lamps lie deep in the shoulders: a dark bowl, three lenses and a line of light that hooks down.
+    let deep = |u: f32, z: f32| {
+        let p = form.hull(u, z);
+        Vec3::new(p.x - 0.03, p.y - 0.085, p.z + 0.01)
+    };
+    patch(&mut m.front[Trim], Patch { u: (0.42, 0.66), v: (-2.12, -1.77), ..whole(&deep, (10, 12)) }, BLACK);
+    let hull = |u: f32, z: f32| form.hull(u, z);
+    let lamp = |u: f32, v: f32| hull(0.44 + 0.195 * u, (-2.070 + 0.085 * u) + (0.262 - 0.125 * u) * v);
+    let brow = |u: f32, v: f32| lamp(0.03 + 0.94 * u, 0.80 + 0.10 * v) - Vec3::Y * 0.010;
+    patch(&mut m.front[Head], whole(&brow, (14, 1)), ANY);
+    let hook = |u: f32, v: f32| lamp(0.03 + 0.10 * u, 0.06 + 0.88 * v) - Vec3::Y * 0.010;
+    patch(&mut m.front[Head], whole(&hook, (1, 12)), ANY);
+    patch(&mut m.glass[Lens], Patch { u: (-0.04, 1.04), v: (-0.05, 1.05), lift: -0.003, ..whole(&lamp, (12, 12)) }, LinearRgba::BLACK);
+    for s in [-1.0f32, 1.0] {
+        for (u, v, wide) in [(0.26, 0.42, 0.024), (0.50, 0.42, 0.022), (0.72, 0.43, 0.019)] {
+            let at = (lamp(u, v) - Vec3::new(0.01, 0.040, 0.0)) * Vec3::new(s, 1.0, 1.0);
+            let way = Vec3::new(s * 0.10, 0.10, -1.0).normalize();
+            m.front[Chrome].lathe(at - way * 0.05, at + way * 0.012, &[(0.0, wide * 0.7), (0.8, wide * 1.2), (1.0, wide * 1.12), (0.9, wide)], 20, |_| SILVER * 0.5);
+            m.front[Head].lathe(at, at + way * 0.014, &[(0.0, wide), (0.6, wide * 0.75), (1.0, 0.0)], 20, |_| ANY * 0.8);
+        }
     }
 
-    // Glass all around, then the roof, its long arch and the engine cover over it.
-    let on_cabin = |u: (f32, f32), v: (f32, f32), steps, lift| Patch { u, v, lift, ..whole(&cabin, steps) };
-    patch(&mut m.glass, on_cabin((0.0, 1.0), (-0.98, 0.86), (20, 40), 0.0), BLACK);
-    patch(&mut m.paint, on_cabin((0.0, 1.0), (0.84, 2.05), (20, 26), 0.003), color);
-    patch(&mut m.paint, on_cabin((0.42, 0.53), (-0.96, 0.86), (4, 40), 0.005), color);
-    patch(&mut m.paint, on_cabin((0.53, 1.0), (0.02, 0.86), (12, 20), 0.005), color);
-    for i in 0..6 {
-        let z = 0.96 + i as f32 * 0.095;
-        patch(&mut m.carbon, on_cabin((0.60, 1.0), (z, z + 0.050), (8, 2), 0.006), BLACK);
+    // One line of light across the tail, with hooks at its ends and the brakes inside them.
+    let tail = |x: f32, y: f32| Vec3::new(x, y, TAIL + bow(x, TAIL) - 0.016);
+    let bar = |u: f32, v: f32| tail(0.90 * (1.0 - v), 0.236 + 0.020 * u);
+    patch(&mut m.rear[Tail], whole(&bar, (1, 24)), ANY);
+    let hooks = |u: f32, v: f32| tail(0.90 - 0.022 * v, 0.095 + 0.16 * u);
+    patch(&mut m.rear[Tail], whole(&hooks, (4, 1)), ANY);
+    for k in 0..3 {
+        let stop = |u: f32, v: f32| tail(0.855 - k as f32 * 0.105 - 0.085 * v, 0.125 + 0.082 * u);
+        patch(&mut m.rear[Brake], whole(&stop, (2, 3)), ANY);
     }
-
-    // A stripe from nose to tail with a thin line beside it.
-    for (from, to) in [(0.955, 1.0), (0.915, 0.93)] {
-        patch(&mut m.paint, on_hull((from, to), (NOSE + 0.02, -0.96), (3, 30), 0.003), CREAM);
-    }
-    for (from, to) in [(0.885, 1.0), (0.79, 0.825)] {
-        patch(&mut m.paint, on_cabin((from, to), (0.05, 0.93), (4, 20), 0.008), CREAM);
-    }
-
-    // Joints of the doors and the bonnet.
-    for z in [-0.72, 0.36] {
-        patch(&mut m.carbon, on_hull((0.14, 0.60), (z, z + 0.007), (20, 1), 0.002), BLACK);
-    }
-    patch(&mut m.carbon, on_hull((0.725, 0.732), (-2.0, -0.95), (1, 24), 0.002), BLACK);
-    // Air for the engine goes in behind the doors, and out behind the front wheels.
-    let intake = |u: f32, v: f32| hull(0.20 + 0.27 * u, (0.40 + 0.16 * u) + (0.27 - 0.13 * u) * v);
-    patch(&mut m.carbon, Patch { lift: 0.004, ..whole(&intake, (10, 8)) }, BLACK);
-    let gill = |u: f32, v: f32| hull(0.17 + 0.20 * u, (-0.80 - 0.05 * u) + 0.10 * v - 0.02);
-    patch(&mut m.carbon, Patch { lift: 0.004, ..whole(&gill, (8, 3)) }, BLACK);
-    for i in 0..4 {
-        let z = -1.42 + i as f32 * 0.075;
-        patch(&mut m.carbon, on_hull((0.545, 0.66), (z, z + 0.038), (6, 2), 0.004), BLACK);
-    }
-
-    // Slim lamps that run back along the shoulders.
-    let lamp = |u: f32, v: f32| hull(0.44 + 0.20 * u, -2.10 + 0.10 * u + (0.30 - 0.14 * u) * v);
-    patch(&mut m.glass, Patch { lift: 0.004, ..whole(&lamp, (10, 10)) }, BLACK);
-    let blade = |u: f32, v: f32| lamp(0.10 + 0.78 * u, 0.12 + 0.16 * v);
-    patch(&mut m.head, Patch { lift: 0.008, ..whole(&blade, (10, 2)) }, LinearRgba::WHITE);
-    let hook = |u: f32, v: f32| lamp(0.10 + 0.12 * u, 0.12 + 0.70 * v);
-    patch(&mut m.head, Patch { lift: 0.008, ..whole(&hook, (2, 8)) }, LinearRgba::WHITE);
-
-    // One line of light across the tail, with hooks at its ends.
-    let tail = |x: f32, y: f32| Vec3::new(x, y, TAIL + bow(x, TAIL) - 0.018);
-    let bar = |u: f32, v: f32| tail(0.90 * (1.0 - v), 0.232 + 0.026 * u);
-    patch(&mut m.tail, whole(&bar, (1, 24)), LinearRgba::WHITE);
-    let hooks = |u: f32, v: f32| tail(0.90 - 0.026 * v, 0.095 + 0.14 * u);
-    patch(&mut m.tail, whole(&hooks, (4, 1)), LinearRgba::WHITE);
+    m.rear[Trim].cuboid(Transform::from_xyz(0.0, 0.165, TAIL - 0.028), Vec3::new(0.62, 0.075, 0.02), BLACK);
 
     lip(&mut m, -2.27, 0.30);
-    form.mirrors(&mut m, Vec3::new(0.84, 0.385, -0.62), color);
-    pipes(&mut m, EXHAUST[0], 0.078);
-
+    form.mirrors(&mut m, Vec3::new(0.86, 0.385, -0.60), Paint);
+    pipes(&mut m.rear, EXHAUST[0], 0.072);
     diffuser(&mut m, 2.14);
 
-    // A slim blade over the tail on two fins. It stays below the roof, so it hides nothing from behind.
+    // A slim blade over the tail on two necks. It stays below the roof, so it hides nothing from behind.
     let wing = Blade { at: Vec3::new(0.0, 0.545, 1.86), half: 0.90, long: 0.25, rise: 0.035, droop: 0.10, sweep: 0.13 };
-    wing.build(&mut m.carbon, CARBON);
-    wing.edge(&mut m.paint, CREAM);
-    plate(&mut m.carbon, 0.56, [(0.30, 1.72), (0.30, 2.05), (0.545, 2.02), (0.545, 1.86)], CARBON);
+    wing.build(&mut m.wing[Carbon], CARBON);
+    wing.edge(&mut m.wing[Rim], ANY);
+    plate(&mut m.wing[Carbon], 0.56, [(0.30, 1.72), (0.30, 2.05), (0.545, 2.02), (0.545, 1.86)], CARBON);
+    // Upright ends, so you know it from far behind.
+    plate(&mut m.wing[Paint], 0.905, [(0.375, 1.76), (0.385, 2.02), (0.565, 2.07), (0.525, 1.73)], ANY);
     m
+}
+
+/// Eight trumpets between two covers.
+fn engine(m: &mut Clay) {
+    m[Trim].cuboid(Transform::from_xyz(0.0, 0.10, 1.20), Vec3::new(1.05, 0.05, 0.90), DARK);
+    for s in [-1.0f32, 1.0] {
+        let lean = Transform::from_xyz(s * 0.225, 0.215, 1.20).with_rotation(Quat::from_rotation_z(-s * 0.5));
+        m[Rim].cuboid(lean, Vec3::new(0.15, 0.075, 0.56), ANY);
+        for k in 0..5 {
+            m[Metal].cuboid(lean * Transform::from_xyz(0.0, 0.040, -0.22 + k as f32 * 0.11), Vec3::new(0.11, 0.008, 0.020), STEEL);
+        }
+        for k in 0..4 {
+            let at = Vec3::new(s * 0.062, 0.20, 1.02 + k as f32 * 0.12);
+            m[Chrome].lathe(at, at + Vec3::new(s * 0.004, 0.125, 0.0), &[(0.0, 0.026), (0.7, 0.028), (0.92, 0.038), (1.0, 0.044), (0.96, 0.034), (0.2, 0.024), (0.2, 0.0)], 18, |k| if k > 5 { DARK } else { SILVER });
+        }
+        m[Rubber].tube(Vec3::new(s * 0.32, 0.20, 0.96), Vec3::new(s * 0.36, 0.17, 1.46), 0.016, BLACK);
+    }
 }
