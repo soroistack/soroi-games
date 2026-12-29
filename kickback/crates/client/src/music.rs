@@ -2,6 +2,7 @@ use std::f32::consts::{PI, TAU};
 
 use bevy::audio::Volume;
 use bevy::prelude::*;
+use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
 
 const SR: u32 = 22050;
 const SRF: f32 = SR as f32;
@@ -20,7 +21,7 @@ impl Plugin for MusicPlugin {
     fn build(&self, app: &mut App) {
         let saved = crate::config_file("music").and_then(|f| std::fs::read_to_string(f).ok());
         let song = Song::ALL.into_iter().find(|s| saved.as_deref().is_some_and(|v| v.trim() == s.name())).unwrap_or(Song::JingleBells);
-        app.insert_resource(Render { mix: Mix::new(), bar: 0, song })
+        app.insert_resource(Render::new(song))
             .init_resource::<Player>()
             .add_systems(Update, (render_step.run_if(resource_exists::<Render>), toggle_mute, next_song, level));
     }
@@ -48,7 +49,7 @@ impl Song {
 #[derive(Component)]
 struct Music;
 
-/// Rendered songs, so switching back plays at once. M mutes every song.
+/// Rendered songs, so switching back plays at once. K mutes every song.
 #[derive(Resource, Default)]
 struct Player {
     songs: std::collections::HashMap<Song, Handle<AudioSource>>,
@@ -61,6 +62,20 @@ struct Render {
     mix: Mix,
     bar: usize,
     song: Song,
+    making: Option<Task<Step>>,
+}
+
+/// A song is made bar by bar beside the game, so it does not stop for it.
+enum Step {
+    Bar(Mix),
+    /// The whole song as the bytes of its file.
+    Song(Vec<u8>),
+}
+
+impl Render {
+    fn new(song: Song) -> Render {
+        Render { mix: Mix::new(), bar: 0, song, making: None }
+    }
 }
 
 #[derive(Default)]
@@ -77,17 +92,27 @@ impl Mix {
 }
 
 fn render_step(mut commands: Commands, mut render: ResMut<Render>, mut sources: ResMut<Assets<AudioSource>>, mut player: ResMut<Player>, playing: Query<Entity, With<Music>>) {
-    if render.bar < BARS {
-        let (bar, song) = (render.bar, render.song);
-        render_bar(&mut render.mix, bar, song);
-        render.bar += 1;
-        return;
+    if let Some(making) = &mut render.making {
+        let Some(step) = check_ready(making) else { return };
+        match step {
+            Step::Bar(mix) => (render.mix, render.bar) = (mix, render.bar + 1),
+            Step::Song(bytes) => {
+                let handle = sources.add(AudioSource { bytes: bytes.into() });
+                player.songs.insert(render.song, handle.clone());
+                play(&mut commands, &player, handle, &playing);
+                commands.remove_resource::<Render>();
+                return;
+            }
+        }
     }
-    let samples = finish(std::mem::take(&mut render.mix));
-    let handle = sources.add(AudioSource { bytes: wav(&samples).into() });
-    player.songs.insert(render.song, handle.clone());
-    play(&mut commands, &player, handle, &playing);
-    commands.remove_resource::<Render>();
+    let (mut mix, bar, song) = (std::mem::take(&mut render.mix), render.bar, render.song);
+    render.making = Some(AsyncComputeTaskPool::get().spawn(async move {
+        if bar < BARS {
+            render_bar(&mut mix, bar, song);
+            return Step::Bar(mix);
+        }
+        Step::Song(wav(&finish(mix)))
+    }));
 }
 
 fn play(commands: &mut Commands, player: &Player, handle: Handle<AudioSource>, playing: &Query<Entity, With<Music>>) {
@@ -124,7 +149,7 @@ fn level(
 }
 
 fn toggle_mute(keys: Res<ButtonInput<KeyCode>>, mut player: ResMut<Player>, mut sinks: Query<&mut AudioSink, With<Music>>) {
-    if keys.just_pressed(KeyCode::KeyM) {
+    if keys.just_pressed(KeyCode::KeyK) {
         player.muted = !player.muted;
         for mut sink in &mut sinks {
             if player.muted { sink.mute() } else { sink.unmute() }
@@ -149,7 +174,7 @@ fn next_song(
     *current = Some(next);
     match player.songs.get(&next) {
         Some(handle) => play(&mut commands, &player, handle.clone(), &playing),
-        None => commands.insert_resource(Render { mix: Mix::new(), bar: 0, song: next }),
+        None => commands.insert_resource(Render::new(next)),
     }
     if let Some(file) = crate::config_file("music") {
         // A setting that cannot be saved only resets next time.
@@ -582,7 +607,7 @@ fn finish(mut mix: Mix) -> Vec<[f32; 2]> {
     out
 }
 
-fn wav(samples: &[[f32; 2]]) -> Vec<u8> {
+pub(crate) fn wav(samples: &[[f32; 2]]) -> Vec<u8> {
     let data = (samples.len() * 4) as u32;
     let mut b = Vec::with_capacity(44 + data as usize);
     b.extend_from_slice(b"RIFF");

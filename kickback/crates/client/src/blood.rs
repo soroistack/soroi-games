@@ -6,7 +6,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::sprite::Anchor;
 use fastrand::f32 as rand;
 use kickback_sim::map::{Platform, RayHit};
-use kickback_sim::{Event, HitZone, Map};
+use kickback_sim::{Event, HitZone, Map, horde::dead::What};
 
 use crate::{Sim, SimEvent, z};
 
@@ -96,6 +96,13 @@ fn spawn_from_events(mut events: MessageReader<SimEvent>, mut blood: ResMut<Bloo
                 }
             }
             Event::Killed { pos, vel, zone, .. } => burst(blood, &mut drops, pos, vel, zone == Some(HitZone::Head)),
+            Event::Farm(news) => match news.what {
+                What::Hit if fastrand::u8(..) < 90 => spray(blood, &mut drops, news.pos, Vec2::X * news.dir, 12.0, false),
+                What::Limb => spray(blood, &mut drops, news.pos, Vec2::X * news.dir, 40.0, false),
+                What::Head => spray(blood, &mut drops, news.pos, Vec2::X * news.dir, 30.0, true),
+                What::Torn => burst(blood, &mut drops, news.pos, Vec2::ZERO, false),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -104,15 +111,15 @@ fn spawn_from_events(mut events: MessageReader<SimEvent>, mut blood: ResMut<Bloo
 fn spray(blood: &mut Blood, drops: &mut Query<DropItem>, pos: Vec2, dir: Vec2, damage: f32, head: bool) {
     let dir = dir.try_normalize().unwrap_or(Vec2::X);
     let angle = dir.to_angle();
-    let mut count = (8.0 + damage * 0.55).clamp(15.0, 40.0);
+    let mut count = (6.0 + damage * 0.35).clamp(10.0, 24.0);
     if head {
-        count *= 1.6;
+        count *= 1.4;
     }
     for _ in 0..count as usize {
         // Most droplets stay in a tight cone, a few fly wide.
         let spread = (rand() - 0.5) * 0.8 * (0.25 + rand() * rand() * 1.5);
         let size = 1.2 + 3.2 * rand() * rand();
-        let speed = (180.0 + 520.0 * rand().sqrt()) * (1.25 - size * 0.08);
+        let speed = (140.0 + 400.0 * rand().sqrt()) * (1.25 - size * 0.08);
         let vel = Vec2::from_angle(angle + spread) * speed + Vec2::new(0.0, 30.0);
         spawn_drop(blood, drops, pos + dir * rand() * 6.0, vel, size, false);
     }
@@ -130,7 +137,7 @@ fn spray(blood: &mut Blood, drops: &mut Query<DropItem>, pos: Vec2, dir: Vec2, d
 fn burst(blood: &mut Blood, drops: &mut Query<DropItem>, pos: Vec2, vel: Vec2, head: bool) {
     let center = pos + Vec2::new(0.0, if head { 39.0 } else { 28.0 });
     let push = vel.clamp_length_max(300.0) * 0.6;
-    for _ in 0..45 + fastrand::usize(0..25) {
+    for _ in 0..28 + fastrand::usize(0..16) {
         let size = 1.2 + 3.6 * rand() * rand();
         let vel = Vec2::from_angle(rand() * TAU) * (60.0 + rand() * 380.0) + push + Vec2::new(0.0, 140.0);
         spawn_drop(blood, drops, center + Vec2::new(rand() - 0.5, rand() - 0.5) * 12.0, vel, size, false);
@@ -208,7 +215,7 @@ fn update_drops(
         tf.translation = next.extend(tf.translation.z);
         tf.rotation = Quat::from_rotation_z(d.vel.to_angle());
         // Stretched along the motion, like a camera streak.
-        sprite.custom_size = Some(Vec2::new(d.size + d.vel.length() * 0.018, d.size * 0.85));
+        sprite.custom_size = Some(Vec2::new(d.size * 0.6 + d.vel.length() * 0.014, d.size * 0.5));
     }
 }
 
@@ -237,12 +244,17 @@ fn add_splat(blood: &mut Blood, splats: &mut Query<SplatItem, SplatFilter>, map:
         return;
     }
     let underside = normal.y < -0.6;
+    // Earth soaks it up, so it hardly runs. On walls and stone it runs far.
+    let earth = (map.ground_height(point.x) - point.y).abs() < 3.0;
+    if earth && rand() < 0.7 {
+        return;
+    }
     let top = point - normal * if underside { 0.8 } else { 1.5 };
     let depth = (1..=20).map(|i| i as f32 * 2.0).find(|l| !solid(map, top - Vec2::Y * *l)).unwrap_or(40.0);
     let (max_len, falls) = if underside {
         (3.0 + rand() * 6.0, 1 + fastrand::u8(0..3))
     } else {
-        let len = (8.0 + rand() * 30.0).min(depth);
+        let len = (if earth { 3.0 + rand() * 5.0 } else { 8.0 + rand() * 30.0 }).min(depth);
         (len, if len >= depth { fastrand::u8(0..2) } else { 0 })
     };
     let width = 4.0 + rand() * 2.5;

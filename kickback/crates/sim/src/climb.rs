@@ -26,7 +26,7 @@ impl ClimbKind {
 
     pub fn seconds(self) -> f32 {
         match self {
-            ClimbKind::Vault => 0.68,
+            ClimbKind::Vault => 0.56,
             ClimbKind::Mount => 0.6,
             ClimbKind::PullUp => 1.15,
             ClimbKind::LadderTop => 0.9,
@@ -94,9 +94,9 @@ impl Climb {
             ClimbKind::Vault => {
                 let top = e.y + 1.0;
                 let up = mix(a.y, top, smooth(p / 0.36));
-                Vec2::new(mix(a.x, b.x, 0.25 * smooth(p) + 0.75 * p), mix(up, b.y, ((p - 0.6) / 0.4).max(0.0).powi(2)))
+                Vec2::new(mix(a.x, b.x, 0.8 * p + 0.2 * p * p), mix(up, b.y, ((p - 0.6) / 0.4).max(0.0).powi(2)))
             }
-            ClimbKind::Mount => Vec2::new(mix(a.x, b.x, smooth((p - 0.25) / 0.75)), mix(a.y, b.y, smooth(p / 0.62))),
+            ClimbKind::Mount => Vec2::new(mix(a.x, b.x, ((p - 0.25) / 0.75).max(0.0).powi(2)), mix(a.y, b.y, smooth(p / 0.62))),
             ClimbKind::PullUp => {
                 let wall = e.x - (b.x - a.x).signum() * (BODY_RADIUS + 1.0);
                 let hang = a.y.max(e.y - HANG);
@@ -140,7 +140,7 @@ pub(crate) fn step(map: &Map, s: &mut Soldier, run: f32) -> bool {
     let keep = s.input.move_x.signum() as f32 * c.dir() > 0.0;
     s.vel = match c.kind {
         ClimbKind::Vault => Vec2::new(c.dir() * run * if keep { 0.8 } else { 0.25 }, 0.0),
-        ClimbKind::Mount if keep => Vec2::new(c.dir() * run * 0.45, 0.0),
+        ClimbKind::Mount if keep => Vec2::new(c.dir() * run * 0.6, 0.0),
         _ => Vec2::ZERO,
     };
     if c.kind == ClimbKind::LadderDown {

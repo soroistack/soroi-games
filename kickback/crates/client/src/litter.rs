@@ -126,7 +126,7 @@ fn blow(
         *left -= dt;
         *left > 0.0 && (p.pos.x - center).abs() < REACH
     });
-    let blasts: Vec<Vec2> = events.read().filter_map(|e| if let Event::Explosion { pos, .. } | Event::StrikeLanded { pos } = e.0 { Some(pos) } else { None }).collect();
+    let blasts: Vec<Vec2> = events.read().filter_map(|e| if let Event::Explosion { pos, .. } = e.0 { Some(pos) } else { None }).collect();
     let runners: Vec<(Vec2, f32)> = sim.0.soldiers.iter().filter(|s| s.alive && s.vel.x.abs() > 90.0).map(|s| (s.pos, s.vel.x)).collect();
     for p in pieces.iter_mut() {
         let off = p.pos.x - center;
@@ -169,12 +169,12 @@ fn blow(
             p.pos.y = ground;
             if ball {
                 // It hops along and rolls as fast as it runs.
-                p.vel.y = p.vel.y.abs() * 0.45 + wind * 40.0 * fastrand::f32();
+                p.vel.y = p.vel.y.abs() * 0.45 + wind.abs() * 40.0 * fastrand::f32();
                 p.spin = -p.vel.x / 9.0;
                 p.rests = p.vel.x.abs() < 14.0;
             } else {
-                p.rests = fastrand::f32() < 0.6 || wind < 0.3;
-                p.vel.y = 25.0 + 30.0 * wind;
+                p.rests = fastrand::f32() < 0.6 || wind.abs() < 0.3;
+                p.vel.y = 25.0 + 30.0 * wind.abs();
             }
         }
     }

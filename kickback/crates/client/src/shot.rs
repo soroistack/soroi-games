@@ -3,7 +3,7 @@ use std::time::Duration;
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::prelude::*;
 use bevy::camera::RenderTarget;
-use bevy::render::render_resource::TextureFormat;
+use bevy::render::render_resource::{PollType, TextureFormat};
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
@@ -83,9 +83,27 @@ impl Plugin for ShotPlugin {
         if !app.world().contains_resource::<Shot>() {
             return;
         }
+        one_picture_at_a_time(app);
         app.add_systems(PreStartup, (make_target, warmup))
             .add_systems(PostUpdate, (redirect_cameras, take_shot));
     }
+}
+
+/// Waits for the graphics chip after each picture. No window slows an offscreen run down, so without this pictures pile up
+/// until the chip hangs and takes the desktop with it. A picture that needs over 2 s ends the run.
+fn one_picture_at_a_time(app: &mut App) {
+    let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) else { return };
+    render.add_systems(
+        bevy::render::Render,
+        (|device: Res<bevy::render::renderer::RenderDevice>| {
+            let wait = PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(2)) };
+            if device.poll(wait).is_err() {
+                eprintln!("a picture took over 2 s, the run ends");
+                std::process::exit(3);
+            }
+        })
+        .in_set(bevy::render::RenderSystems::Cleanup),
+    );
 }
 
 fn make_target(mut commands: Commands, shot: Res<Shot>, mut images: ResMut<Assets<Image>>) {

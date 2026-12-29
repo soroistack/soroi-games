@@ -257,7 +257,6 @@ fn shake(sim: Res<Sim>, camera: Single<&Transform, With<MainCamera>>, mut events
         .read()
         .filter_map(|e| match e.0 {
             Event::Explosion { pos, .. } => Some((pos, 1.0)),
-            Event::StrikeLanded { pos } => Some((pos, 1.9)),
             _ => None,
         })
         .collect();
@@ -368,14 +367,18 @@ fn toss(sim: Res<Sim>, time: Res<Time>, mut rooms: ResMut<Rooms>, mut fires: Res
                 _ => item.pos = next,
             }
         }
-        if item.strength > 0.0 && item.pos.y > -1500.0 {
+        // Without a word: a board that breaks here would leave four more down here, on every frame.
+        if item.pos.y < -1500.0 {
+            return false;
+        }
+        if item.strength > 0.0 {
             return true;
         }
         let c = item.wood().truncate();
         let half = item.size * 0.5;
         scatter.write(Scatter { kind: ScatterKind::Splinters(c), min: item.pos - half, max: item.pos + half, push: item.vel * 0.3 + Vec2::Y * 110.0 });
         noise.write(Noise { kind: NoiseKind::Crack, pos: item.pos, volume: 0.35 });
-        if !item.kind.hangs() {
+        if !item.kind.hangs() && item.kind != Kind::Board {
             for _ in 0..4 {
                 let mut b = Item::new(Kind::Board, item.room, item.pos + Vec2::new(rand(-0.5, 0.5), rand(-0.5, 0.5)) * item.size, item.luck);
                 b.size = Vec2::new(rand(14.0, item.size.max_element().min(46.0)), rand(2.6, 5.0));

@@ -2,7 +2,7 @@
 //! Kept in `leaderboard.tsv` in `$KICKBACK_DATA`, else in `$XDG_DATA_HOME/kickback` or `~/.local/share/kickback`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use kickback_sim::{PlayerId, World};
 
@@ -81,16 +81,13 @@ impl Leaderboard {
         self.seen.retain(|id, _| world.soldiers.iter().any(|s| s.id == *id));
     }
 
-    pub fn save(&mut self) {
+    /// What to write and where.
+    pub fn file(&mut self) -> Option<(PathBuf, String)> {
         self.dirty = false;
-        let Some(path) = &self.path else { return };
+        let path = self.path.clone()?;
         let mut text: String = self.days.iter().map(|((day, name), t)| format!("{day}\t{}\t{}\t{name}\n", t.points, t.kills)).collect();
         text.extend(self.ranks.iter().map(|(name, rank)| format!("rank\t{rank}\t{name}\n")));
-        // Written beside it first, so a crash mid-write leaves the old file whole.
-        let fresh = path.with_extension("tsv.new");
-        if let Err(e) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&fresh, text)).and_then(|_| std::fs::rename(&fresh, path)) {
-            eprintln!("leaderboard save failed: {e}");
-        }
+        Some((path, text))
     }
 
     /// The best players over the last `days` days up to `today`, or of all time.
@@ -147,6 +144,14 @@ fn quote(s: &str) -> String {
     out
 }
 
+/// Written beside it first, so a crash mid-write leaves the old file whole.
+pub fn write(path: &Path, text: &str) {
+    let fresh = path.with_extension("tsv.new");
+    if let Err(e) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&fresh, text)).and_then(|_| std::fs::rename(&fresh, path)) {
+        eprintln!("leaderboard save failed: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,7 +183,8 @@ mod tests {
         let mut board = Leaderboard::load(Some(path.clone()));
         board.days.insert((3, "a\"b c".to_string()), Tally { points: 7, kills: 1 });
         board.ranks.insert("a\"b c".to_string(), 12);
-        board.save();
+        let (file, text) = board.file().unwrap();
+        write(&file, &text);
         let back = Leaderboard::load(Some(path.clone()));
         let _ = std::fs::remove_file(path);
         assert_eq!(back.table(3, None), board.table(3, None));

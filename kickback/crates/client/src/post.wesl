@@ -7,7 +7,6 @@ struct PostSettings {
     low_health: f32,
     hit_dir: vec2<f32>,
     smoke: f32,
-    whiteout: f32,
     cinematic: f32,
     sun: vec2<f32>,
     aspect: f32,
@@ -17,10 +16,12 @@ struct PostSettings {
     night: f32,
     dawn: f32,
     arrive: f32,
+    film: f32,
     shadows: vec4<f32>,
     highlights: vec4<f32>,
     heat: array<vec4<f32>, 4>,
     haze: array<vec4<f32>, 6>,
+    line: array<vec4<f32>, 32>,
 }
 
 @group(0) @binding(0) var screen: texture_2d<f32>;
@@ -81,6 +82,46 @@ fn edge_luma(c: vec3<f32>) -> f32 {
     return sqrt(max(luma(c), 0.0));
 }
 
+fn line_point(k: u32) -> vec2<f32> {
+    let pair = settings.line[k / 2u];
+    return select(pair.xy, pair.zw, (k & 1u) == 1u);
+}
+
+// Water has less than full alpha, see surface.wesl. Its surface mirrors the picture above the far shore, drawn out in
+// streaks by the waves. Below the line the picture bends, and bright things over the water glow down into it.
+fn mirror(lin: vec3<f32>, uv: vec2<f32>, wet: f32) -> vec3<f32> {
+    let f = clamp(uv.x, 0.0, 1.0) * 63.0;
+    let k = min(u32(f), 62u);
+    let line = mix(line_point(k), line_point(k + 1u), f - f32(k));
+    let t = settings.time;
+    let x = uv.x * settings.aspect;
+    if uv.y < line.x {
+        let deep = max(line.x - line.y, 1e-4);
+        let p = clamp((line.x - uv.y) / deep, 0.0, 1.0);
+        let away = p / (1.12 - p);
+        let wave = noise(vec2(x * 34.0 * (0.6 + p), away * 6.0 - t * 1.1)) - 0.5;
+        let small = noise(vec2(x * 90.0, away * 15.0 + t * 1.9)) - 0.5;
+        let shove = (wave * 0.014 + small * 0.006) * (1.25 - p);
+        // One unit of the surface shows many of what stands behind it.
+        let up = (1.0 - p) * deep * 7.0;
+        var sum = vec3(0.0);
+        for (var i = 0; i < 4; i++) {
+            let s = f32(i) - 1.5;
+            let y = line.y - up * (1.0 + 0.3 * s) - deep * (0.15 + wave * 1.6);
+            sum += tame(vec2(uv.x + shove * (1.0 + 0.25 * s), max(y, 0.004)));
+        }
+        let shown = sum * 0.25;
+        return mix(lin, shown / (1.0 - min(shown, vec3(0.97))), wet);
+    }
+    let down = uv.y - line.x;
+    let bend = vec2(noise(vec2(x * 26.0, uv.y * 60.0 - t * 0.9)) - 0.5, noise(vec2(x * 21.0 + 7.0, uv.y * 48.0 + t * 0.7)) - 0.5);
+    let behind = tame(uv + bend * vec2(0.0042, 0.003) * smoothstep(0.0, 0.012, down));
+    let y = line.x - down * 2.4 + bend.y * 0.03;
+    let above = tame(vec2(uv.x + bend.x * 0.02, max(y, 0.004))) * 0.5 + tame(vec2(uv.x - bend.x * 0.03, max(y - 0.02, 0.004))) * 0.5;
+    let glow = above / (1.0 - min(above, vec3(0.95)));
+    return behind / (1.0 - min(behind, vec3(0.99))) + glow * vec3(0.5, 0.62, 0.66) * wet * wet * 0.42;
+}
+
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let size = vec2<f32>(textureDimensions(screen));
@@ -134,7 +175,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     uv = 0.5 + (uv - 0.5) * (1.0 - settings.snap * 0.006);
 
     // Three taps: red and blue pulled apart toward the edges, more on a hit or a near miss.
-    let ca = c * dot(c, c) * (0.007 + settings.damage * 0.03 + settings.snap * 0.03 + settings.cinematic * 0.004);
+    let ca = c * dot(c, c) * (0.002 + settings.damage * 0.03 + settings.snap * 0.03 + settings.cinematic * 0.004);
     var lin = smooth_edges(uv, texel);
     if dot(ca, ca) > dot(texel, texel) * 0.09 {
         let raw = tame(uv);
@@ -144,9 +185,15 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     lin = clamp(lin, vec3(0.0), vec3(0.995));
     lin /= 1.0 - lin;
 
+    let wet = 1.0 - textureSampleLevel(screen, screen_sampler, uv, 0.0).a;
+    if wet > 0.01 {
+        lin = mirror(lin, uv, wet);
+    }
+
     // Pinned down: the edges blur, so the eye stays on the middle.
     if settings.pinned > 0.01 {
-        let r = settings.pinned * 0.0055 * smoothstep(0.45, 0.95, edge);
+        // Only the far corners: the enemy he fires at stands near the side of the picture.
+        let r = settings.pinned * 0.0045 * smoothstep(0.78, 1.08, edge);
         var sum = lin;
         for (var i = 0; i < 6; i++) {
             let a = f32(i) * 1.047 + 0.5;
@@ -164,7 +211,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         // God rays: march toward the sun and gather the bright sky. Walls, soldiers and smoke block it,
         // so shafts fall between houses, through windows and round the smoke.
         let to_sun = settings.sun - in.uv;
-        let steps = 48;
+        let steps = 20;
         let step = to_sun / f32(steps) * 0.95;
         let jitter = hash(in.position.xy + settings.time) ;
         var p = in.uv + step * jitter;
@@ -174,7 +221,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             p += step;
             let s = textureSampleLevel(screen, screen_sampler, clamp(p, vec2(0.0), vec2(1.0)), 0.0).rgb;
             rays += s * smoothstep(0.18, 0.7, luma(s)) * weight;
-            weight *= 0.965;
+            weight *= 0.918;
         }
         rays /= f32(steps);
         let toward = 1.0 - smoothstep(0.0, 1.3, length(to_sun * vec2(settings.aspect, 1.0)));
@@ -184,14 +231,14 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 
         // Anamorphic streaks: bright points smear sideways in a thin blue line, like a cinema lens.
         var streak = vec3(0.0);
-        for (var i = 1; i <= 14; i++) {
+        for (var i = 1; i <= 8; i++) {
             let o = vec2(f32(i) * 0.0045, 0.0);
             let a = textureSampleLevel(screen, screen_sampler, uv + o, 0.0).rgb;
             let b = textureSampleLevel(screen, screen_sampler, uv - o, 0.0).rgb;
-            let fall = pow(1.0 - f32(i) / 15.0, 2.0);
+            let fall = pow(1.0 - f32(i) / 9.0, 2.0);
             streak += (max(a - 0.72, vec3(0.0)) + max(b - 0.72, vec3(0.0))) * fall;
         }
-        lin += luma(streak) * vec3(0.35, 0.55, 1.2) * 0.32;
+        lin += luma(streak) * vec3(0.35, 0.55, 1.2) * 0.5;
 
         // Lens dirt lights up where the light is strongest.
         let dp = in.uv * vec2(settings.aspect, 1.0);
@@ -199,31 +246,22 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         lin += dirt * (shafts * 1.6 + luma(streak) * vec3(0.6, 0.5, 0.4) * 0.5);
     }
 
-    // Inside smoke: the view smears in a slow swirl and drowns in drifting grey.
+    // Inside smoke: drifting grey closes in from the edges, so the soldier and what is near stay clear.
     if settings.smoke > 0.01 {
-        let r = settings.smoke * 0.012;
-        var sum = lin;
-        for (var i = 0; i < 8; i++) {
-            let a = f32(i) * 0.785 + settings.time * 0.7;
-            sum += textureSample(screen, screen_sampler, in.uv + vec2(cos(a), sin(a)) * r * vec2(size.y / size.x, 1.0)).rgb;
-        }
-        lin = sum / 9.0;
         let p = in.uv * vec2(size.x / size.y, 1.0) * 3.5;
         let drift = noise(p + vec2(settings.time * 0.18, settings.time * 0.05)) * 0.6 + noise(p * 2.3 - vec2(settings.time * 0.11, 0.0)) * 0.4;
-        let clear = mix(0.6, 1.0, smoothstep(0.04, 0.3, edge));
-        let thick = clamp(settings.smoke * clear * (0.62 + 0.38 * drift), 0.0, 0.94);
+        let thick = settings.smoke * smoothstep(0.08, 0.7, edge) * (0.3 + 0.4 * drift);
         lin = mix(lin, vec3(0.2, 0.2, 0.19) * (0.8 + 0.4 * drift), thick);
     }
-
-    // An artillery strike burns the picture out white, then the colour bleeds back in.
-    let burn = settings.whiteout * settings.whiteout;
-    lin = mix(lin, vec3(1.0, 0.95, 0.85) * 1.2, burn * 0.85) + lin * burn * 2.0;
 
     // Grade in gamma space: teal shadows, warm highlights, a soft S-curve.
     var col = pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2));
     let tone = luma(col);
     let night = settings.night / 0.62;
     let dusk = 1.0 - max(0.7 * settings.day, max(0.55 * settings.dawn, night));
+    // The dusk opens its shadows, so men stand out from the ground they cross.
+    let low = clamp((dusk - 0.3) / 0.7, 0.0, 1.0);
+    col *= 1.0 + 0.3 * low * smoothstep(0.02, 0.12, tone) * (1.0 - smoothstep(0.22, 0.55, tone));
     // Each time of day has its own grade: cool moonlight with neutral lamps, rose and lilac at dawn.
     col += vec3(-0.02, 0.0, 0.03) * smoothstep(0.0, 0.08, tone) * (1.0 - smoothstep(0.1, 0.45, tone)) * night;
     col += (vec3(0.016, -0.004, 0.022) * (1.0 - smoothstep(0.15, 0.6, tone)) + vec3(0.02, 0.004, -0.008) * smoothstep(0.4, 0.9, tone)) * smoothstep(0.0, 0.1, tone) * settings.dawn;
@@ -234,8 +272,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     col = mix(vec3(luma(col)), col, settings.highlights.w - settings.dead * 0.92 - settings.low_health * 0.5);
     col *= 1.0 - settings.dead * 0.18;
 
-    let vignette = smoothstep(0.42, 1.05, edge);
-    col *= 1.0 - vignette * (0.38 - settings.day * 0.14 + settings.dead * 0.25);
+    let vignette = smoothstep(0.55, 1.12, edge);
+    col *= 1.0 - vignette * (0.26 - settings.day * 0.14 - settings.dawn * 0.06 + settings.dead * 0.3);
     // The red is strongest on the side the shot came from.
     let toward = c * vec2(size.x / size.y, -1.0);
     let side = pow(max(dot(normalize(toward + vec2(1e-4)), settings.hit_dir), 0.0), 2.0);
@@ -248,6 +286,17 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 
     // Pinned down by near misses: the colour drains toward the edges.
     col = mix(col, vec3(luma(col)), settings.pinned * (0.1 + 0.5 * smoothstep(0.35, 0.95, edge)));
+
+    // A replay film: deep shade, clean light on the middle, and the colour of the sides drained.
+    if settings.film > 0.001 {
+        let l = luma(col);
+        let rim = smoothstep(0.35, 1.0, length(c * vec2(1.25, 1.5)));
+        let curve = col * col * (3.0 - 2.0 * col);
+        var cine = mix(col, curve, 0.35);
+        cine += vec3(-0.012, 0.002, 0.018) * smoothstep(0.0, 0.08, l) * (1.0 - smoothstep(0.1, 0.45, l)) + vec3(0.03, 0.012, -0.02) * smoothstep(0.4, 0.9, l);
+        cine = mix(cine, vec3(luma(cine)), 0.35 * rim) * (1.06 - 0.5 * rim);
+        col = mix(col, cine, settings.film);
+    }
 
     // A new life opens from black.
     col *= 1.0 - settings.arrive * settings.arrive;

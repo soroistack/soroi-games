@@ -1,9 +1,19 @@
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use crate::audio::bus::Share;
+
 use bevy::{
     audio::{ChannelCount, Decodable, SampleRate, Source},
     prelude::*,
 };
+
+/// How much a sound matters. What warns you is always heard: it pushes the rest down. See `audio::mix`.
+#[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Rank {
+    Vital,
+    Fight,
+    Ground,
+}
 
 /// A sound as the ear gets it: dulled by distance and walls, and coloured by the place it was made in.
 #[derive(Asset, TypePath, Clone)]
@@ -20,16 +30,25 @@ pub struct Space {
     pub cutoff: f32,
     /// Slap off the walls of a room, 0..1.
     pub room: f32,
+    /// Slap between the houses of a street, 0..1.
+    pub street: f32,
+    /// The soft scatter of trunks, 0..1.
+    pub woods: f32,
     /// Echo rolling off the hills, 0..1.
     pub hills: f32,
+    pub rank: Rank,
+    /// For a sound that never ends: its cutoff now, as bits of an f32 in Hz. One of `OPEN`.
+    pub live: Option<&'static AtomicU32>,
     /// Your own ears make it, so deafness does not dull it.
     pub inner: bool,
     /// Starts over when it ends. Bevy's own loop keeps a copy of the first pass, volume and all.
     pub looped: bool,
+    /// The volume it plays with, for the count of `audio::bus`. 0 for beds and motors.
+    pub loud: f32,
 }
 
 impl Space {
-    pub const CLEAR: Space = Space { delay: 0.0, cutoff: 20000.0, room: 0.0, hills: 0.0, inner: true, looped: false };
+    pub const CLEAR: Space = Space { delay: 0.0, cutoff: 20000.0, room: 0.0, street: 0.0, woods: 0.0, hills: 0.0, rank: Rank::Fight, live: None, inner: true, looped: false, loud: 0.0 };
 }
 
 /// The ears right now, read by every playing sound. The audio thread reads it, so it is not a resource.
@@ -37,20 +56,37 @@ pub struct Ears {
     volume: AtomicU32,
     /// 1 is stone deaf after a close blast.
     deaf: AtomicU32,
+    /// How much of each `Rank` comes through now.
+    share: [AtomicU32; 3],
 }
 
-pub static EARS: Ears = Ears { volume: AtomicU32::new(0x3f80_0000), deaf: AtomicU32::new(0) };
+const ONE: u32 = 0x3f80_0000;
+
+pub static EARS: Ears = Ears { volume: AtomicU32::new(ONE), deaf: AtomicU32::new(0), share: [const { AtomicU32::new(ONE) }; 3] };
+
+/// The cutoffs of the sounds that never end: they get dull while they play. Beds first, then motors, then cars.
+pub static OPEN: [AtomicU32; 24] = [const { AtomicU32::new(0x469c_4000) }; 24];
 
 impl Ears {
     pub fn set(&self, volume: f32, deaf: f32) {
         self.volume.store(volume.to_bits(), Relaxed);
         self.deaf.store(deaf.to_bits(), Relaxed);
     }
+
+    pub fn mix(&self, share: [f32; 3]) {
+        for (to, s) in self.share.iter().zip(share) {
+            to.store(s.to_bits(), Relaxed);
+        }
+    }
 }
 
 /// Echo taps: (seconds, gain).
 const ROOM: [(f32, f32); 6] = [(0.011, 0.5), (0.019, 0.42), (0.031, 0.36), (0.043, 0.28), (0.059, 0.22), (0.083, 0.18)];
+const STREET: [(f32, f32); 6] = [(0.052, 0.34), (0.087, 0.3), (0.131, 0.26), (0.19, 0.22), (0.26, 0.16), (0.36, 0.1)];
+const WOODS: [(f32, f32); 7] = [(0.037, 0.16), (0.061, 0.18), (0.098, 0.2), (0.144, 0.17), (0.213, 0.15), (0.3, 0.11), (0.42, 0.08)];
 const HILLS: [(f32, f32); 5] = [(0.13, 0.3), (0.21, 0.26), (0.34, 0.24), (0.5, 0.18), (0.71, 0.13)];
+/// All echoes together never get louder than this, or they would feed themselves.
+const MOST: f32 = 1.5;
 /// The echo keeps sounding this long after the sound itself ends.
 const TAIL: f32 = 1.6;
 
@@ -70,8 +106,13 @@ pub struct Filtered {
     past: Vec<f32>,
     /// Echo taps: (samples back, gain).
     taps: Vec<(usize, f32)>,
+    /// How bright the echo is: walls throw back more of the high notes than hills.
+    tone: f32,
+    /// Where the volume is on its way to, so a push of the mix never clicks.
+    goal: f32,
     volume: f32,
     k: f32,
+    share: Share,
 }
 
 impl Decodable for Heard {
@@ -80,10 +121,20 @@ impl Decodable for Heard {
     fn decoder(&self) -> Filtered {
         let inner = self.source.decoder();
         let (channels, rate) = (inner.channels().get() as usize, inner.sample_rate().get() as f32);
-        let echo = self.space.room > 0.0 || self.space.hills > 0.0;
         let per_second = rate as usize * channels;
-        let tap = |t: f32| (t * rate) as usize * channels;
-        let taps = ROOM.iter().map(|&(t, g)| (tap(t), g * self.space.room)).chain(HILLS.iter().map(|&(t, g)| (tap(t), g * self.space.hills)));
+        let mut taps: Vec<(usize, f32)> = Vec::new();
+        let mut tone = (0.0, 0.13);
+        for (list, share, bright) in [(ROOM.as_slice(), self.space.room, 0.45), (STREET.as_slice(), self.space.street, 0.3), (WOODS.as_slice(), self.space.woods, 0.16), (HILLS.as_slice(), self.space.hills, 0.13)] {
+            if share > 0.02 {
+                taps.extend(list.iter().map(|&(t, g)| ((t * rate) as usize * channels, g * share)));
+            }
+            if share > tone.0 {
+                tone = (share, bright);
+            }
+        }
+        let sum: f32 = taps.iter().map(|t| t.1).sum();
+        taps.iter_mut().for_each(|t| t.1 *= MOST / sum.max(MOST));
+        let echo = !taps.is_empty();
         Filtered {
             source: self.source.clone(),
             inner,
@@ -95,9 +146,12 @@ impl Decodable for Heard {
             tail: if echo { (TAIL * per_second as f32) as usize } else { 0 },
             low: [[0.0; 3]; 2],
             past: vec![0.0; if echo { per_second.next_power_of_two() } else { 0 }],
-            taps: taps.filter(|t| t.1 > 0.0).collect(),
+            taps,
+            tone: tone.1,
+            goal: 0.0,
             volume: 0.0,
             k: 1.0,
+            share: Share::new(),
         }
     }
 }
@@ -111,10 +165,17 @@ impl Iterator for Filtered {
             return Some(0.0);
         }
         if self.at % 256 == 0 {
-            self.volume = f32::from_bits(EARS.volume.load(Relaxed));
+            self.goal = f32::from_bits(EARS.volume.load(Relaxed)) * f32::from_bits(EARS.share[self.space.rank as usize].load(Relaxed));
             let deaf = if self.space.inner { 0.0 } else { f32::from_bits(EARS.deaf.load(Relaxed)) };
-            self.volume *= 1.0 - 0.45 * deaf;
-            let cutoff = self.space.cutoff.min(20000.0 * 0.025f32.powf(deaf));
+            self.goal *= 1.0 - 0.45 * deaf;
+            if self.at == 0 {
+                self.volume = self.goal;
+                // Far and dull sounds never reach their full height.
+                let bright = self.space.cutoff / (self.space.cutoff + 1200.0);
+                self.share.announce(self.space.loud * self.goal * bright);
+            }
+            let open = self.space.live.map_or(self.space.cutoff, |l| f32::from_bits(l.load(Relaxed)));
+            let cutoff = open.min(20000.0 * 0.025f32.powf(deaf));
             self.k = 1.0 - (-std::f32::consts::TAU * cutoff / self.rate).exp();
         }
         let mut x = self.inner.next();
@@ -138,13 +199,14 @@ impl Iterator for Filtered {
             let mask = self.past.len() - 1;
             let echo: f32 = self.taps.iter().map(|&(back, g)| self.past[self.at.wrapping_sub(back) & mask] * g).sum();
             // Air and earth swallow the high notes first.
-            low[2] += (echo - low[2]) * if self.space.room > self.space.hills { 0.45 } else { 0.13 };
+            low[2] += (echo - low[2]) * self.tone;
             self.past[self.at & mask] = out + low[2] * 0.55;
             // The last of the echo fades, so it never ends in a click.
             out += low[2] * (self.tail as f32 / (0.4 * self.rate * self.channels as f32)).min(1.0);
         }
         self.at += 1;
-        Some(out * self.volume)
+        self.volume += (self.goal - self.volume) * 0.003;
+        Some(self.share.pass(out * self.volume, self.space.loud))
     }
 }
 
@@ -172,11 +234,13 @@ mod tests {
 
     #[test]
     fn echoes_die_out_and_loops_go_on() {
-        let source = AudioSource { bytes: include_bytes!("../sounds/crow_0.ogg").as_slice().into() };
+        let mut rng = fastrand::Rng::with_seed(3);
+        let burst: Vec<[f32; 2]> = (0..9000).map(|i| [(rng.f32() * 2.0 - 1.0) * (-i as f32 / 1500.0).exp(); 2]).collect();
+        let source = AudioSource { bytes: crate::music::wav(&burst).into() };
         let dry = source.decoder().count();
         // The loudest rooms and hills in the game.
-        for (room, hills) in [(0.7, 0.0), (0.35, 0.8)] {
-            let space = Space { room, hills, inner: false, ..Space::CLEAR };
+        for (room, street, woods, hills) in [(0.7, 0.0, 0.0, 0.0), (0.35, 0.0, 0.0, 0.8), (0.0, 0.7, 0.6, 0.8)] {
+            let space = Space { room, street, woods, hills, inner: false, ..Space::CLEAR };
             let wet: Vec<f32> = Heard { source: source.clone(), space }.decoder().collect();
             assert!(wet.len() > dry && wet.iter().all(|x| x.abs() < 3.0));
             assert!(wet[wet.len() - 500..].iter().all(|x| x.abs() < 0.02), "the echo is still loud when it is cut off");

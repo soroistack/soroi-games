@@ -14,7 +14,7 @@ use bevy::{
 };
 use kickback_sim::{Event, Team, WeaponKind, map::Map};
 
-use crate::{Sim, SimEvent, camera::MainCamera, graphics::Graphics, weather::{Daylight, Weather}, z};
+use crate::{Sim, SimEvent, camera::MainCamera, graphics::Graphics, struck::struck, weather::{Daylight, Weather}, z};
 
 const MAX_LIGHTS: usize = 64;
 /// Ground heights around the camera that the shader gets, so light does not shine deep into the earth.
@@ -234,13 +234,14 @@ fn collect_flashes(
                     WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => (220.0, 5.0),
                     WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => (260.0, 6.0),
                     WeaponKind::Shotgun | WeaponKind::SawnOff => (300.0, 7.0),
-                    WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => (340.0, 8.0),
+                    WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket | WeaponKind::Tools => (340.0, 8.0),
                 };
                 let power = power * fastrand::f32().mul_add(0.3, 0.85);
                 let color = LinearRgba::rgb(1.0, 0.58, 0.24) * power;
                 flashes.0.push((LightFlash { pos: muzzle + dir * 12.0, color, radius, life: 0.06, cone: Vec2::ZERO }, 0.0));
             }
-            Event::Impact { pos, normal, .. } => {
+            // Only what is hard enough for sparks lights up.
+            Event::Impact { pos, normal, .. } if struck(&sim.0.map, pos, normal).hard() => {
                 let color = LinearRgba::rgb(1.0, 0.68, 0.36) * 3.0;
                 flashes.0.push((LightFlash { pos: pos + normal * 6.0, color, radius: 110.0, life: 0.08, cone: Vec2::ZERO }, 0.0));
             }
@@ -301,7 +302,7 @@ fn draw_lights(
         steady.push(Lit { pos: *fob + Vec2::Y * crate::FOB_POLE, radius: 300.0, color, cone: Vec2::ZERO, shadows: true });
     }
     let b = sim.0.bounds;
-    for edge in [b.left, b.right] {
+    for edge in [b.left, b.right].into_iter().filter(|_| !sim.0.scripted()) {
         steady.push(Lit { pos: Vec2::new(edge, center.y), radius: 700.0, color: LinearRgba::rgb(0.55, 0.05, 0.03) * 1.2, cone: Vec2::ZERO, shadows: false });
     }
     let mut sudden: Vec<Lit> = Vec::new();
@@ -335,7 +336,7 @@ fn draw_lights(
     let corner = ((center - Vec2::new(OCC_W as f32, OCC_H as f32) * OCC_CELL / 2.0) / OCC_CELL).floor() * OCC_CELL;
     let map = &sim.0.map;
     let w = weather.0;
-    let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - 0.3 * w.snow) * (1.0 - 0.4 * w.dust) * (1.0 - night) * (1.0 + 0.3 * daylight.day);
+    let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - 0.3 * w.snow) * (1.0 - 0.4 * w.dust) * (1.0 - night) * (1.0 + 0.3 * daylight.day - 0.35 * daylight.dusk());
     // A narrow beam lights what it points at, not every edge near it.
     scene.0 = lights.iter().filter(|l| l.cone.y == 0.0 || l.cone.y > 0.5).map(|l| (l.pos, l.radius, l.color.to_vec3())).collect();
     for (mut transform, material) in &mut layers {

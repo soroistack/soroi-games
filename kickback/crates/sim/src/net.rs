@@ -2,17 +2,25 @@
 
 use std::f32::consts::TAU;
 
-use crate::{Bounds, Cause, map::TerrainHit, Bullet, Event, Grenade, GrenadeKind, HitZone, Input, Mods, PlayerId, Smoke, Team, Vec2, WeaponKind, World};
+use crate::{Boom, Bounds, Cause, map::TerrainHit, Bullet, Event, Grenade, GrenadeKind, HitZone, Input, Look, Mods, PlayerId, Smoke, Team, Vec2, WeaponKind, World};
+
+mod extra;
+pub use extra::Extra;
 
 pub const MAX_SOLDIERS: usize = 64;
 pub const MAX_BULLETS: usize = 512;
 pub const MAX_GRENADES: usize = 128;
 pub const MAX_SMOKES: usize = 32;
-use crate::artillery::{Spectator, Strike};
+use crate::calls::{self, Call, CallKind};
 use crate::climb::{Climb, ClimbKind};
 use crate::drops::{DroppedGun, MAX_DROPS};
+use crate::engineer::{Site, Work};
+use crate::horde::{self, Act, Horde};
+use crate::modes::{Play, vote::Ballot, wire};
 use crate::squads::{self, Order, OrderKind, Signal, Squad};
-pub const MAX_STRIKES: usize = 16;
+use crate::Spectator;
+pub const MAX_CALLS: usize = 32;
+const MAX_SITES: usize = 48;
 /// Ground columns of the widest map.
 const MAX_WATER: usize = 2048;
 /// Snapshots on ticks that divide by this carry the water. Clients run the same water in between.
@@ -30,30 +38,33 @@ const RECOIL_SCALE: f32 = 256.0;
 const TIME_SCALE: f32 = 60.0;
 
 /// Goes up whenever the wire format changes. The server turns away clients with another one.
-pub const PROTOCOL: u16 = 25;
+pub const PROTOCOL: u16 = 34;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMsg {
     Join { name: String, protocol: u16 },
     /// The newest inputs, oldest first. Several per packet so one lost packet loses no input.
     Inputs { first_tick: u32, inputs: Vec<Input> },
-    Buy { item: u16 },
     BuyWeapon { weapon: WeaponKind },
     /// The parts the player wants on this gun, kept on their device. Sent after joining and on each change.
     Fit { weapon: WeaponKind, mods: Mods },
     Ping { t: u32 },
-    /// `slot` is the `shop::Slot` index, `style` the style number in that slot.
-    Equip { slot: u8, style: u8 },
+    /// What the player wears and how the guns are finished, kept on their device. Sent after joining and on each change.
+    Look(Look),
     /// Joins as a spectator, with no soldier.
     Spectate { name: String, protocol: u16 },
-    /// A spectator calls artillery on this x.
-    Strike { x: f32 },
     /// A round winner picks the team flag.
     Banner(crate::rules::Banner),
     /// The player's rank, kept on their device. Sent after joining and on each rank up.
     Rank { rank: u16 },
     /// A squad leader's order. None lets the squad go its own way.
     Order(Option<Order>),
+    /// Only in a farm.
+    Farm(Act),
+    /// A ping or a word to the own team.
+    Call { kind: CallKind, at: Vec2 },
+    /// A vote for the next round: the number of the choice.
+    Vote(u8),
 }
 
 #[derive(Clone, Debug)]
@@ -87,7 +98,6 @@ pub struct Snapshot {
     pub grenades: Vec<GrenadeState>,
     pub smokes: Vec<Smoke>,
     pub drops: Vec<DroppedGun>,
-    pub strikes: Vec<Strike>,
     /// Only the spectator of the player who gets this snapshot, if they spectate.
     pub spectators: Vec<Spectator>,
     /// Water depth per ground column in half units, or empty when this snapshot does not carry it.
@@ -96,8 +106,14 @@ pub struct Snapshot {
     pub banners: Option<BannerState>,
     /// The order the squad of the player who gets this snapshot is under.
     pub order: Option<Order>,
-    pub train: Option<crate::train::Train>,
-    pub dam: Option<crate::dam::Dam>,
+    /// Only in a farm. `Farmer::offer` is set only for the player who gets this snapshot.
+    pub horde: Option<Horde>,
+    /// Only what the team of the player who gets this snapshot said.
+    pub calls: Vec<Call>,
+    pub sites: Vec<Site>,
+    pub play: Play,
+    pub ballot: Option<Ballot>,
+    pub extra: Extra,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,15 +167,15 @@ pub struct SoldierState {
     pub kit: Option<crate::Kit>,
     pub secondary_reload_left: f32,
     pub grenades: [u8; 3],
-    /// The FOB gun this soldier mans. The weapon fields then describe that gun.
+    /// The fixed gun this soldier mans. The weapon fields then describe that gun.
     pub mount: Option<u8>,
     pub aiming: bool,
     pub holding: Option<GrenadeKind>,
     pub flashed: f32,
     pub recoil: f32,
     pub limp: f32,
-    /// Only set for the soldier of the player who gets this snapshot.
-    pub spree: Option<u32>,
+    /// The soldier of the player who gets this snapshot.
+    pub own: bool,
     /// The number of its squad in the team, and whether it leads it.
     pub squad: u8,
     pub leads: bool,
@@ -194,6 +210,7 @@ pub struct PlayerInfo {
     pub score: u32,
     pub is_bot: bool,
     pub rank: u16,
+    pub look: Look,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +285,7 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
                 flashed: s.flashed,
                 recoil: s.recoil,
                 limp: s.limp,
-                spree: (s.id == you).then_some(s.spree),
+                own: s.id == you,
                 squad: squads::squad_of(world, s.id).map_or(0, |q| q.id.min(15)),
                 leads: world.squads.iter().any(|q| q.leader == s.id),
                 signal: s.signal,
@@ -278,13 +295,16 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
         grenades: world.grenades.iter().map(|g| GrenadeState { id: g.id, pos: g.pos, vel: g.vel, fuse: g.fuse, weapon: g.weapon, kind: g.kind }).collect(),
         smokes: world.smokes.iter().take(MAX_SMOKES).cloned().collect(),
         drops: world.drops.clone(),
-        strikes: world.strikes.iter().take(MAX_STRIKES).cloned().collect(),
         spectators: world.spectator(you).into_iter().cloned().collect(),
         water: if world.tick % WATER_EVERY == 0 { world.water.iter().map(|d| (d * 2.0).round().clamp(0.0, 255.0) as u8).collect() } else { Vec::new() },
         banners: (world.tick % WATER_EVERY == 0).then(|| BannerState { banners: world.banners, maker: world.maker }),
         order: squads::squad_of(world, you).and_then(|q| q.order),
-        train: world.train,
-        dam: world.dam,
+        horde: world.horde.as_deref().map(|h| horde::seen_by(h, you)),
+        calls: calls::heard(world, you).take(MAX_CALLS).copied().collect(),
+        sites: world.sites.iter().take(MAX_SITES).copied().collect(),
+        play: world.play.clone(),
+        ballot: world.ballot.clone(),
+        extra: Extra::of(world),
     }
 }
 
@@ -309,10 +329,11 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         // The server keeps the time of what must follow and sends it as more hits.
         world.map.structure.queue.clear();
     }
-    (world.train, world.dam) = (snap.train.filter(|_| world.map.track.is_some()), snap.dam);
-    if let Some(train) = &world.train {
-        crate::train::place(&mut world.map, train);
-    }
+    world.horde = snap.horde.clone().map(Box::new);
+    horde::place_guns(world);
+    crate::emplacements::settle(world);
+    world.sites = snap.sites.clone();
+    (world.play, world.ballot) = (snap.play.clone(), snap.ballot.clone());
     world.bounds = snap.bounds;
     world.score = snap.score;
     world.attackers = snap.attackers;
@@ -321,6 +342,7 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
     world.round_points = snap.round_points;
     world.round_over_in = snap.round_over_in;
     world.territory = snap.territory;
+    crate::rules::settle_owners(world);
     let mut old = std::mem::take(&mut world.soldiers);
     let mut soldiers = Vec::with_capacity(snap.soldiers.len());
     for st in &snap.soldiers {
@@ -372,13 +394,11 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         s.flashed = st.flashed;
         s.recoil = st.recoil;
         s.limp = st.limp;
-        if let Some(spree) = st.spree {
-            s.spree = spree;
-        }
         s.signal = st.signal;
         soldiers.push(s);
     }
     world.soldiers = soldiers;
+    snap.extra.apply(world);
     world.squads.clear();
     for st in &snap.soldiers {
         let at = world.squads.iter().position(|q| (q.team, q.id) == (st.team, st.squad)).unwrap_or_else(|| {
@@ -390,8 +410,7 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         if st.leads {
             q.leader = st.id;
         }
-        // Only the player's own soldier carries its spree points.
-        if st.spree.is_some() {
+        if st.own {
             q.order = snap.order;
         }
     }
@@ -433,8 +452,8 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         .collect();
     world.smokes = snap.smokes.clone();
     world.drops = snap.drops.clone();
-    world.strikes = snap.strikes.clone();
     world.spectators = snap.spectators.clone();
+    world.calls.live = snap.calls.clone();
 }
 
 pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
@@ -465,11 +484,8 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
                 w.u8(flags);
                 w.u8(i.prone as u8 | (i.switch_weapon as u8) << 1 | (i.sprint as u8) << 2 | (i.use_key as u8) << 3 | i.select.min(5) << 4 | (i.melee as u8) << 7);
                 w.pos(i.aim);
+                w.u8(i.work as u8);
             }
-        }
-        ClientMsg::Buy { item } => {
-            w.u8(3);
-            w.u16(*item);
         }
         ClientMsg::BuyWeapon { weapon } => {
             w.u8(4);
@@ -483,19 +499,14 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             w.u8(5);
             w.u32(*t);
         }
-        ClientMsg::Equip { slot, style } => {
+        ClientMsg::Look(look) => {
             w.u8(6);
-            w.u8(*slot);
-            w.u8(*style);
+            w.look(look);
         }
         ClientMsg::Spectate { name, protocol } => {
             w.u8(8);
             w.name(name);
             w.u16(*protocol);
-        }
-        ClientMsg::Strike { x } => {
-            w.u8(9);
-            w.pos(Vec2::new(*x, 0.0));
         }
         ClientMsg::Banner(banner) => {
             w.u8(10);
@@ -509,6 +520,23 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
         ClientMsg::Order(order) => {
             w.u8(12);
             w.order(*order);
+        }
+        ClientMsg::Farm(act) => {
+            w.u8(14);
+            w.u8(match act {
+                Act::Pick(i) => *i,
+                Act::Ready => 3,
+                Act::Again => 4,
+            });
+        }
+        ClientMsg::Call { kind, at } => {
+            w.u8(15);
+            w.u8(*kind as u8);
+            w.pos(*at);
+        }
+        ClientMsg::Vote(choice) => {
+            w.u8(60);
+            w.u8(*choice);
         }
     }
     w.0
@@ -550,23 +578,30 @@ pub fn decode_client(bytes: &[u8]) -> Res<ClientMsg> {
                     melee: more & 1 << 7 != 0,
                     use_key: more & 8 != 0,
                     aim: r.pos()?,
+                    work: r.work()?,
                 });
             }
             ClientMsg::Inputs { first_tick, inputs }
         }
-        3 => ClientMsg::Buy { item: r.u16()? },
         4 => ClientMsg::BuyWeapon { weapon: r.weapon()? },
         5 => ClientMsg::Ping { t: r.u32()? },
-        6 => ClientMsg::Equip { slot: r.u8()?, style: r.u8()? },
+        6 => ClientMsg::Look(r.look()?),
         8 => ClientMsg::Spectate { name: r.name()?, protocol: r.u16().unwrap_or(0) },
-        9 => ClientMsg::Strike { x: r.pos()?.x },
         10 => ClientMsg::Banner(crate::rules::Banner { style: r.u8()?, color: r.u8()? }),
         11 => ClientMsg::Rank { rank: r.u16()? },
         12 => ClientMsg::Order(r.order()?),
+        15 => ClientMsg::Call { kind: r.call_kind()?, at: r.pos()? },
+        60 => ClientMsg::Vote(r.u8()?),
         13 => {
             let (weapon, mods) = r.gun()?;
             ClientMsg::Fit { weapon, mods }
         }
+        14 => ClientMsg::Farm(match r.u8()? {
+            i @ 0..=2 => Act::Pick(i),
+            3 => Act::Ready,
+            4 => Act::Again,
+            _ => return Err(DecodeError),
+        }),
         _ => return Err(DecodeError),
     };
     r.end()?;
@@ -605,6 +640,7 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
                 w.var(p.deaths);
                 w.var(p.score);
                 w.u16(p.rank);
+                w.look(&p.look);
             }
         }
         ServerMsg::Pong { t } => {
@@ -652,6 +688,7 @@ pub fn decode_server(bytes: &[u8]) -> Res<ServerMsg> {
                     deaths: r.var()?,
                     score: r.var()?,
                     rank: r.u16()?,
+                    look: r.look()?,
                 });
             }
             ServerMsg::PlayerList(players)
@@ -670,7 +707,8 @@ const ON_STAIRS: u8 = 1 << 3;
 const BOT: u8 = 1 << 4;
 const BLUE: u8 = 1 << 5;
 const FACING_LEFT: u8 = 1 << 6;
-const HAS_SPREE: u8 = 1 << 7;
+/// It is the soldier of the player who gets this.
+const OWN: u8 = 1 << 7;
 /// In the mount byte: aiming down the sights.
 const AIMING: u8 = 1 << 7;
 
@@ -683,7 +721,8 @@ const RELOADING: u8 = 1 << 4;
 const SECONDARY_RELOADING: u8 = 1 << 5;
 const HOT: u8 = 1 << 6;
 const OVERHEATED: u8 = 1 << 7;
-/// Each grenade count takes two bits.
+/// Each grenade count takes two bits. This many frags or more go in a byte of their own: a farm fills the bag.
+const MANY_FRAGS: u8 = 3;
 /// Flash time goes in fiftieths of a second, so one byte holds five seconds.
 const FLASH_SCALE: f32 = 50.0;
 
@@ -728,7 +767,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
             | if s.is_bot { BOT } else { 0 }
             | if s.team == Team::Blue { BLUE } else { 0 }
             | if s.facing < 0.0 { FACING_LEFT } else { 0 }
-            | if s.spree.is_some() { HAS_SPREE } else { 0 };
+            | if s.own { OWN } else { 0 };
         w.u8(flags);
         let (roll, reload, secondary_reload) = (ticks(s.roll_left), ticks(s.reload_left), ticks(s.secondary_reload_left));
         let moves = [s.slide_left, s.settle, s.swing_left, s.stagger].map(ticks);
@@ -742,7 +781,10 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
             | if s.overheated { OVERHEATED } else { 0 };
         w.u8(more);
         let [frag, flash, smoke] = s.grenades;
-        w.u8(frag | flash << 2 | smoke << 4 | s.holding.map_or(0, |k| k as u8 + 1) << 6);
+        w.u8(frag.min(MANY_FRAGS) | flash << 2 | smoke << 4 | s.holding.map_or(0, |k| k as u8 + 1) << 6);
+        if frag >= MANY_FRAGS {
+            w.u8(frag);
+        }
         w.u8((s.flashed * FLASH_SCALE).round().min(255.0) as u8);
         w.u8((ticks(s.coyote_left).min(15) | (if s.jump_buffer < 0.0 { 15 } else { ticks(s.jump_buffer).min(14) }) << 4) as u8);
         w.u8(s.mount.map_or(0, |at| at + 1) | if s.aiming { AIMING } else { 0 });
@@ -766,9 +808,6 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         }
         if s.heat > 0.0 {
             w.u8((s.heat * 255.0).round().clamp(1.0, 255.0) as u8);
-        }
-        if let Some(m) = s.spree {
-            w.var(m);
         }
         if !s.alive {
             w.u8((s.revive * 255.0).round() as u8);
@@ -808,6 +847,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
     }
     let n = w.len(snap.smokes.len(), MAX_SMOKES);
     for smoke in &snap.smokes[..n] {
+        w.var(smoke.id);
         w.pos(smoke.pos);
         w.var(ticks(smoke.left));
     }
@@ -818,15 +858,9 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.u16(d.weapon.ammo);
         w.u16(d.weapon.spare);
     }
-    let n = w.len(snap.strikes.len(), MAX_STRIKES);
-    for strike in &snap.strikes[..n] {
-        w.pos(strike.pos);
-        w.var(ticks(strike.left));
-    }
     let n = w.len(snap.spectators.len(), 1);
     for sp in &snap.spectators[..n] {
         w.var(sp.id);
-        w.var(ticks(sp.strike_in));
     }
     // Most columns are dry, so runs of zeros go as one count: (dry run, wet run, wet depths) until the end.
     let n = w.len(snap.water.len(), MAX_WATER);
@@ -852,10 +886,32 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         }
     }
     w.order(snap.order);
-    w.moment(snap.train.map(|t| t.clock));
-    w.moment(snap.train.and_then(|t| t.wreck));
-    w.moment(snap.dam.and_then(|d| d.burst));
-    w.u8(snap.dam.is_some() as u8);
+    w.u8(snap.horde.is_some() as u8);
+    if let Some(h) = &snap.horde {
+        let farm = horde::wire::pack(h);
+        w.len(farm.len(), horde::wire::MAX);
+        w.0.extend_from_slice(&farm);
+    }
+    let n = w.len(snap.calls.len(), MAX_CALLS);
+    for c in &snap.calls[..n] {
+        w.var(c.from);
+        w.u8(c.kind as u8);
+        w.pos(c.at);
+        w.var(ticks(c.age));
+    }
+    let n = w.len(snap.sites.len(), MAX_SITES);
+    for q in &snap.sites[..n] {
+        w.u8(q.work as u8 | (q.team.index() as u8) << 3 | ((q.dir < 0.0) as u8) << 4);
+        w.u8(q.done);
+        w.pos(q.at);
+        w.u16(q.size.x.round() as u16);
+        w.u16(q.size.y.round() as u16);
+        w.var(ticks(q.left));
+    }
+    let round = wire::pack(&snap.play, snap.ballot.as_ref());
+    w.len(round.len(), wire::MAX);
+    w.0.extend_from_slice(&round);
+    snap.extra.write(w);
 }
 
 fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
@@ -888,11 +944,12 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         let flags = r.u8()?;
         let more = r.u8()?;
         let kit = r.u8()?;
+        let frags = if kit & 3 == MANY_FRAGS { r.u8()? } else { kit & 3 };
         let flashed = r.u8()? as f32 / FLASH_SCALE;
         let jump = r.u8()?;
         let mount = r.u8()?;
         let aiming = mount & AIMING != 0;
-        let mount = match mount & !AIMING {
+        let mount = match mount & 63 {
             0 => None,
             at if (at as usize) <= crate::emplacements::MOST => Some(at - 1),
             _ => return Err(DecodeError),
@@ -925,7 +982,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
             is_bot: flags & BOT != 0,
             facing: if flags & FACING_LEFT != 0 { -1.0 } else { 1.0 },
             using_secondary: more & SECONDARY != 0,
-            grenades: [kit & 3, kit >> 2 & 3, kit >> 4 & 3],
+            grenades: [frags, kit >> 2 & 3, kit >> 4 & 3],
             holding: match kit >> 6 {
                 0 => None,
                 k => Some(GrenadeKind::ALL[k as usize - 1]),
@@ -950,7 +1007,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
             secondary_reload_left: r.secs_if(more & SECONDARY_RELOADING)?,
             heat: if more & HOT != 0 { r.u8()? as f32 / 255.0 } else { 0.0 },
             overheated: more & OVERHEATED != 0,
-            spree: if flags & HAS_SPREE != 0 { Some(r.var()?) } else { None },
+            own: flags & OWN != 0,
             revive: if flags & ALIVE == 0 { r.u8()? as f32 / 255.0 } else { 0.0 },
             respawn_in: if flags & ALIVE == 0 { r.secs()? } else { 0.0 },
             kit: if flags & ALIVE == 0 { Some(crate::Kit { primary: r.weapon()?, secondary: r.weapon()? }) } else { None },
@@ -989,7 +1046,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
     let n = r.len(MAX_SMOKES)?;
     let mut smokes = Vec::with_capacity(n);
     for _ in 0..n {
-        smokes.push(Smoke { pos: r.pos()?, left: r.secs()? });
+        smokes.push(Smoke { id: r.var()?, pos: r.pos()?, left: r.secs()? });
     }
     let n = r.len(MAX_DROPS)?;
     let mut drops = Vec::with_capacity(n);
@@ -999,15 +1056,10 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         let (ammo, spare) = (r.u16()?, r.u16()?);
         drops.push(DroppedGun { pos, vel: Vec2::ZERO, weapon: crate::WeaponState { ammo, spare, mods, ..crate::WeaponState::new(kind) } });
     }
-    let n = r.len(MAX_STRIKES)?;
-    let mut strikes = Vec::with_capacity(n);
-    for _ in 0..n {
-        strikes.push(Strike { pos: r.pos()?, left: r.secs()?, caller: None });
-    }
     let n = r.len(1)?;
     let mut spectators = Vec::with_capacity(n);
     for _ in 0..n {
-        spectators.push(Spectator { id: r.var()?, name: String::new(), strike_in: r.secs()? });
+        spectators.push(Spectator { id: r.var()?, name: String::new() });
     }
     let n = r.len(MAX_WATER)?;
     let mut water = Vec::with_capacity(n);
@@ -1032,9 +1084,37 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         Some(BannerState { banners, maker: Some(r.var()?).filter(|&id| id != 0) })
     };
     let order = r.order()?;
-    let (clock, wreck, burst) = (r.moment()?, r.moment()?, r.moment()?);
-    let train = clock.map(|clock| crate::train::Train { clock, wreck });
-    let dam = (r.u8()? != 0).then_some(crate::dam::Dam { burst });
+    let horde = if r.u8()? != 0 {
+        let n = r.len(horde::wire::MAX)?;
+        let farm = r.b.get(r.i..r.i + n).and_then(horde::wire::unpack).ok_or(DecodeError)?;
+        r.i += n;
+        Some(farm)
+    } else {
+        None
+    };
+    let n = r.len(MAX_CALLS)?;
+    let mut calls = Vec::with_capacity(n);
+    for _ in 0..n {
+        calls.push(Call { from: r.var()?, kind: r.call_kind()?, at: r.pos()?, age: r.secs()? });
+    }
+    let n = r.len(MAX_SITES)?;
+    let mut sites = Vec::with_capacity(n);
+    for _ in 0..n {
+        let bits = r.u8()?;
+        sites.push(Site {
+            work: *Work::ALL.get(bits as usize & 7).ok_or(DecodeError)?,
+            team: team(bits & 8 != 0),
+            dir: if bits & 16 != 0 { -1.0 } else { 1.0 },
+            done: r.u8()?,
+            at: r.pos()?,
+            size: Vec2::new(r.u16()? as f32, r.u16()? as f32),
+            left: r.secs()?,
+        });
+    }
+    let n = r.len(wire::MAX)?;
+    let (play, ballot) = r.b.get(r.i..r.i + n).and_then(wire::unpack).ok_or(DecodeError)?;
+    r.i += n;
+    let extra = Extra::read(r)?;
     Ok(Snapshot {
         tick,
         last_input_tick_for_you,
@@ -1054,13 +1134,16 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         grenades,
         smokes,
         drops,
-        strikes,
         spectators,
         water,
         banners,
         order,
-        train,
-        dam,
+        horde,
+        calls,
+        sites,
+        play,
+        ballot,
+        extra,
     })
 }
 
@@ -1173,23 +1256,16 @@ fn write_event(w: &mut Writer, e: &Event) {
             w.pos(*pos);
             w.u16(speed.round() as u16);
         }
-        Event::Explosion { owner, pos } => {
+        Event::Explosion { owner, pos, kind } => {
             w.u8(14);
             w.var(*owner);
             w.pos(*pos);
+            w.u8(*kind as u8);
         }
         Event::Captured { fob, team } => {
             w.u8(15);
             w.u8(*fob);
             w.u8(team.index() as u8);
-        }
-        Event::StrikeCalled { pos } => {
-            w.u8(16);
-            w.pos(*pos);
-        }
-        Event::StrikeLanded { pos } => {
-            w.u8(17);
-            w.pos(*pos);
         }
         Event::Suppressed { by, victim } => {
             w.u8(18);
@@ -1211,6 +1287,36 @@ fn write_event(w: &mut Writer, e: &Event) {
         Event::GunPickedUp { id } => {
             w.u8(23);
             w.var(*id);
+        }
+        Event::Plate { pos, normal } => {
+            w.u8(29);
+            w.pos(*pos);
+            w.angle(normal.to_angle());
+        }
+        Event::Stroke { id, pos, work, done } => {
+            w.u8(43);
+            w.var(*id);
+            w.pos(*pos);
+            w.u8(*work as u8);
+            w.u8(*done as u8);
+        }
+        Event::Mode(news) => {
+            w.u8(60);
+            w.0.extend_from_slice(&wire::pack_news(*news));
+        }
+        Event::Farm(news) => {
+            w.u8(61);
+            w.0.extend_from_slice(&horde::wire::pack_news(*news));
+        }
+        Event::Cue { id, what } => {
+            w.u8(49);
+            w.var(*id);
+            w.u8(*what as u8);
+        }
+        Event::Spotted { by, foe } => {
+            w.u8(50);
+            w.var(*by);
+            w.var(*foe);
         }
         Event::Doused { pos, kind } => {
             w.u8(24);
@@ -1258,10 +1364,8 @@ fn read_event(r: &mut Reader) -> Res<Event> {
         11 => Event::WeaponSwitched { id: r.var()?, secondary: r.u8()? != 0 },
         12 => Event::GrenadeThrown { id: r.var()?, pos: r.pos()? },
         13 => Event::GrenadeBounced { pos: r.pos()?, speed: r.u16()? as f32 },
-        14 => Event::Explosion { owner: r.var()?, pos: r.pos()? },
+        14 => Event::Explosion { owner: r.var()?, pos: r.pos()?, kind: *Boom::ALL.get(r.u8()? as usize).ok_or(DecodeError)? },
         15 => Event::Captured { fob: r.u8()?, team: r.team()? },
-        16 => Event::StrikeCalled { pos: r.pos()? },
-        17 => Event::StrikeLanded { pos: r.pos()? },
         18 => Event::Suppressed { by: r.var()?, victim: r.var()? },
         19 => Event::RoundOver { winner: r.team()? },
         21 => Event::Flashbang { pos: r.pos()? },
@@ -1275,6 +1379,12 @@ fn read_event(r: &mut Reader) -> Res<Event> {
             Event::Struck { by, victim, pos, dir: if bits & 1 != 0 { -1.0 } else { 1.0 }, knife: bits & 2 != 0 }
         }
         28 => Event::Clashed { pos: r.pos()? },
+        29 => Event::Plate { pos: r.pos()?, normal: r.dir()? },
+        43 => Event::Stroke { id: r.var()?, pos: r.pos()?, work: r.work()?, done: r.u8()? != 0 },
+        60 => Event::Mode(wire::unpack_news(r.take()?).ok_or(DecodeError)?),
+        61 => Event::Farm(horde::wire::unpack_news(r.take()?).ok_or(DecodeError)?),
+        49 => Event::Cue { id: r.var()?, what: *crate::roles::Act::ALL.get(r.u8()? as usize).ok_or(DecodeError)? },
+        50 => Event::Spotted { by: r.var()?, foe: r.var()? },
         _ => return Err(DecodeError),
     })
 }
@@ -1286,6 +1396,10 @@ fn team(blue: bool) -> Team {
 struct Writer(Vec<u8>);
 
 impl Writer {
+    /// 0..1 in a byte. Only 0 itself arrives as 0, so what still stands does not look lost.
+    fn share(&mut self, v: f32) {
+        self.u8(if v > 0.0 { (v * 255.0).round().clamp(1.0, 255.0) as u8 } else { 0 });
+    }
     fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
@@ -1294,10 +1408,6 @@ impl Writer {
     }
     fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
-    }
-    /// A time in the round to the full bit, so clients put the train on the same spot.
-    fn moment(&mut self, v: Option<f32>) {
-        self.u32(v.map_or(u32::MAX, f32::to_bits));
     }
     fn i32(&mut self, v: i32) {
         self.0.extend_from_slice(&v.to_le_bytes());
@@ -1349,6 +1459,16 @@ impl Writer {
             self.u8(mods.0);
         }
     }
+    /// Most guns keep the plain finish, so only the others are named.
+    fn look(&mut self, look: &Look) {
+        self.0.extend_from_slice(&look.parts);
+        let painted = look.finish.iter().enumerate().filter(|f| *f.1 != 0);
+        self.u8(painted.clone().count() as u8);
+        for (kind, finish) in painted {
+            self.u8(kind as u8);
+            self.u8(*finish);
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -1357,6 +1477,9 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    fn share(&mut self) -> Res<f32> {
+        Ok(self.u8()? as f32 / 255.0)
+    }
     fn take<const N: usize>(&mut self) -> Res<[u8; N]> {
         let end = self.i.checked_add(N).ok_or(DecodeError)?;
         let bytes = self.b.get(self.i..end).ok_or(DecodeError)?;
@@ -1371,9 +1494,6 @@ impl Reader<'_> {
     }
     fn u32(&mut self) -> Res<u32> {
         Ok(u32::from_le_bytes(self.take()?))
-    }
-    fn moment(&mut self) -> Res<Option<f32>> {
-        Ok(Some(self.u32()?).filter(|&v| v != u32::MAX).map(f32::from_bits).filter(|v| v.is_finite()))
     }
     fn i32(&mut self) -> Res<i32> {
         Ok(i32::from_le_bytes(self.take()?))
@@ -1410,6 +1530,9 @@ impl Reader<'_> {
     fn pos(&mut self) -> Res<Vec2> {
         Ok(Vec2::new(self.i32()? as f32 / POS_SCALE, self.i32()? as f32 / POS_SCALE))
     }
+    fn call_kind(&mut self) -> Res<CallKind> {
+        CallKind::ALL.get(self.u8()? as usize).copied().ok_or(DecodeError)
+    }
     fn order(&mut self) -> Res<Option<Order>> {
         Ok(match self.u8()? {
             0 => None,
@@ -1445,6 +1568,21 @@ impl Reader<'_> {
         let kind = WeaponKind::EVERY.get(k as usize & 0x7F).copied().ok_or(DecodeError)?;
         Ok((kind, if k & 0x80 != 0 { Mods(self.u8()?) } else { Mods::NONE }))
     }
+    fn look(&mut self) -> Res<Look> {
+        let mut look = Look { parts: self.take()?, ..Look::default() };
+        let painted = self.u8()? as usize;
+        if painted > look.finish.len() {
+            return Err(DecodeError);
+        }
+        for _ in 0..painted {
+            let kind = self.weapon()?;
+            look.finish[kind as usize] = self.u8()?;
+        }
+        Ok(look.known())
+    }
+    fn work(&mut self) -> Res<Work> {
+        Work::ALL.get(self.u8()? as usize).copied().ok_or(DecodeError)
+    }
     fn team(&mut self) -> Res<Team> {
         match self.u8()? {
             0 => Ok(Team::Red),
@@ -1455,13 +1593,10 @@ impl Reader<'_> {
     fn cause(&mut self) -> Res<Cause> {
         match self.u8()? {
             0 => Ok(Cause::Grenade),
-            1 => Ok(Cause::Artillery),
             2 => Ok(Cause::Bleeding),
-            3 => Ok(Cause::Drowned),
             4 => Ok(Cause::Butt),
             5 => Ok(Cause::Knife),
             6 => Ok(Cause::Crushed),
-            7 => Ok(Cause::Train),
             _ => Err(DecodeError),
         }
     }
@@ -1508,26 +1643,33 @@ mod tests {
 
     #[test]
     fn client_messages_round_trip() {
-        let input = Input { move_x: -1, jump: true, crouch: true, fire: true, prone: true, sprint: true, aim_down: true, select: 4, use_key: true, throw: true, melee: true, aim: Vec2::new(1234.625, -80.5), ..Input::default() };
+        let input = Input { move_x: -1, jump: true, crouch: true, fire: true, prone: true, sprint: true, aim_down: true, select: 4, use_key: true, throw: true, melee: true, aim: Vec2::new(1234.625, -80.5), work: Work::Wire, ..Input::default() };
+        let mut look = Look::bot(3);
+        (look.finish[0], look.finish[WeaponKind::EVERY.len() - 1]) = (6, 1);
         let msgs = [
-            ClientMsg::Join { name: "Kärt".into(), protocol: PROTOCOL },
+            ClientMsg::Join { name: "Zoë".into(), protocol: PROTOCOL },
             ClientMsg::Inputs { first_tick: 9001, inputs: vec![Input::default(), input, Input { move_x: 1, crouch: true, reload: true, ..input }] },
-            ClientMsg::Buy { item: 513 },
             ClientMsg::BuyWeapon { weapon: WeaponKind::Sniper },
             ClientMsg::Fit { weapon: WeaponKind::Ak, mods: Mods::GRIP.toggle(Mods::SUPPRESSOR) },
             ClientMsg::Fit { weapon: WeaponKind::Vector, mods: Mods::NONE },
             ClientMsg::Ping { t: u32::MAX },
-            ClientMsg::Equip { slot: 1, style: 4 },
+            ClientMsg::Look(Look::default()),
+            ClientMsg::Look(look),
             ClientMsg::Spectate { name: "eye".into(), protocol: PROTOCOL },
-            ClientMsg::Strike { x: 7200.5 },
             ClientMsg::Banner(crate::rules::Banner { style: 5, color: 2 }),
             ClientMsg::Rank { rank: 23 },
             ClientMsg::Order(None),
+            ClientMsg::Farm(Act::Pick(2)),
+            ClientMsg::Farm(Act::Again),
+            ClientMsg::Call { kind: CallKind::Down, at: Vec2::new(-12.5, 640.0) },
+            ClientMsg::Vote(2),
             ClientMsg::Order(Some(Order { kind: OrderKind::Attack, at: Vec2::new(4210.5, 96.25) })),
         ];
         for m in msgs {
             assert_eq!(decode_client(&encode_client(&m)), Ok(m));
         }
+        assert_eq!(decode_client(&[6, 0, 0, 0, 0, 0, 0, 0, 0, 255]), Err(DecodeError), "more finishes than guns");
+        assert_eq!(decode_client(&[6, 0, 0, 0, 0, 0, 0, 0, 0, 1, 200, 1]), Err(DecodeError), "a finish of no gun");
         let long = ClientMsg::Join { name: "abcdefghijklmnopqrstuvwxyz".into(), protocol: PROTOCOL };
         assert_eq!(decode_client(&encode_client(&long)), Ok(ClientMsg::Join { name: "abcdefghijklmnop".into(), protocol: PROTOCOL }));
     }
@@ -1536,20 +1678,40 @@ mod tests {
     fn server_messages_round_trip() {
         let mut w = busy_world();
         let eye = w.add_spectator("eye");
-        w.strikes.push(Strike { pos: Vec2::new(900.0, 40.0), left: 2.5, caller: None });
         let snap = make_snapshot(&w, 5, 1000, 0);
         assert!(snap.spectators.is_empty(), "a soldier gets no spectator");
         let ServerMsg::Snapshot(watcher) = server_round_trip(&ServerMsg::Snapshot(make_snapshot(&w, eye, 0, 0))) else { panic!() };
-        assert_eq!((watcher.spectators[0].id, watcher.spectators[0].strike_in), (eye, crate::artillery::FIRST_STRIKE));
-        assert_eq!(watcher.strikes, w.strikes);
+        assert_eq!(watcher.spectators[0].id, eye);
         let ServerMsg::Snapshot(back) = server_round_trip(&ServerMsg::Snapshot(snap.clone())) else { panic!() };
         assert_eq!(back.soldiers.len(), 32);
         assert_eq!(back.bullets.len(), snap.bullets.len());
         for (a, b) in snap.soldiers.iter().zip(&back.soldiers) {
             assert_eq!((a.id, a.team, a.alive, a.weapon, a.ammo), (b.id, b.team, b.alive, b.weapon, b.ammo));
             assert!(a.pos.distance(b.pos) < 0.1);
-            assert_eq!(b.spree.is_some(), a.id == 5);
+            assert_eq!(b.own, a.id == 5);
         }
+
+        let mut farm = horde::host(1);
+        for (id, name) in [(5, "Reed"), (6, "Hayes")] {
+            let made = farm.add_player(name, false);
+            farm.soldier_mut(made).unwrap().id = id;
+            horde::join(&mut farm, id);
+        }
+        let mut night = *farm.horde.take().unwrap();
+        night.dead.push(horde::dead::Zombie::new(300, horde::dead::Kind::Brute, Vec2::new(4210.5, 96.25), -1.0));
+        for f in &mut night.farmers {
+            f.offer = Some([horde::Perk::Carpenter, horde::Perk::HotRounds, horde::Perk::Grenadier]);
+        }
+        // As shares go over the wire.
+        night.jobs.fuel = 1.0;
+        w.horde = Some(Box::new(night.clone()));
+        w.soldier_mut(5).unwrap().grenades[0] = 7;
+        let ServerMsg::Snapshot(back) = server_round_trip(&ServerMsg::Snapshot(make_snapshot(&w, 5, 0, 0))) else { panic!() };
+        for f in night.farmers.iter_mut().filter(|f| f.id != 5) {
+            f.offer = None;
+        }
+        assert_eq!(back.horde, Some(night), "only the player's own upgrades come");
+        assert_eq!(back.soldiers.iter().find(|s| s.id == 5).unwrap().grenades[0], 7);
 
         let events = vec![
             Event::Shot { shooter: 3, muzzle: Vec2::new(10.0, 20.0), dir: Vec2::X, weapon: WeaponKind::Smg },
@@ -1563,21 +1725,18 @@ mod tests {
             Event::Jumped { id: 7 },
             Event::Landed { id: 7, speed: 612.0 },
             Event::Captured { fob: 3, team: Team::Blue },
-            Event::StrikeCalled { pos: Vec2::new(5.0, 6.0) },
-            Event::StrikeLanded { pos: Vec2::new(5.0, 6.0) },
             Event::RoundOver { winner: Team::Blue },
             Event::Suppressed { by: 4, victim: 70001 },
         ];
         let ServerMsg::Events { tick, events: back } = server_round_trip(&ServerMsg::Events { tick: 77, events }) else { panic!() };
-        assert_eq!((tick, back.len()), (77, 15));
-        assert!(matches!(back[14], Event::Suppressed { by: 4, victim: 70001 }));
-        assert!(matches!(back[11], Event::StrikeCalled { .. }));
-        assert!(matches!(back[13], Event::RoundOver { winner: Team::Blue }));
+        assert_eq!((tick, back.len()), (77, 13));
+        assert!(matches!(back[12], Event::Suppressed { by: 4, victim: 70001 }));
+        assert!(matches!(back[11], Event::RoundOver { winner: Team::Blue }));
         assert!(matches!(back[4], Event::Killed { killer: Some(300), weapon: None, zone: Some(HitZone::Head), cause: Some(Cause::Grenade), .. }));
 
         let players = vec![
-            PlayerInfo { id: 1, name: "Ann".into(), team: Team::Blue, kills: 12, deaths: 3, score: 20, is_bot: false, rank: 14 },
-            PlayerInfo { id: 70000, name: "Bot 2".into(), team: Team::Red, kills: 0, deaths: 999, score: 0, is_bot: true, rank: 0 },
+            PlayerInfo { id: 1, name: "Ann".into(), team: Team::Blue, kills: 12, deaths: 3, score: 20, is_bot: false, rank: 14, look: Look::default() },
+            PlayerInfo { id: 70000, name: "Bot 2".into(), team: Team::Red, kills: 0, deaths: 999, score: 0, is_bot: true, rank: 0, look: Look::bot(70000) },
         ];
         let ServerMsg::PlayerList(back) = server_round_trip(&ServerMsg::PlayerList(players.clone())) else { panic!() };
         assert_eq!(back, players);
@@ -1585,6 +1744,15 @@ mod tests {
         let ServerMsg::Welcome { your_id, seed, tick } = server_round_trip(&ServerMsg::Welcome { your_id: 42, seed: u64::MAX - 1, tick: 5 }) else { panic!() };
         assert_eq!((your_id, seed, tick), (42, u64::MAX - 1, 5));
         assert!(matches!(server_round_trip(&ServerMsg::Pong { t: 123 }), ServerMsg::Pong { t: 123 }));
+    }
+
+    #[test]
+    fn a_client_sees_what_engineers_began() {
+        let mut w = busy_world();
+        let (me, theirs) = (w.soldiers[0].id, w.soldiers[0].team.other());
+        w.sites = vec![Site { work: Work::Trench, team: theirs, at: Vec2::new(3040.0, 300.5), size: Vec2::new(200.0, 56.0), dir: -1.0, done: 3, left: 20.0 }];
+        let ServerMsg::Snapshot(back) = server_round_trip(&ServerMsg::Snapshot(make_snapshot(&w, me, 0, 0))) else { panic!() };
+        assert_eq!(back.sites, w.sites);
     }
 
     #[test]
@@ -1607,14 +1775,14 @@ mod tests {
         snap.water.clear();
         let size = encode_server(&ServerMsg::Snapshot(snap)).len();
         println!("32 soldiers: {size} bytes, with {bullets} bullets: {with_bullets} bytes, with water: {with_water} bytes");
-        assert!(size < 1100, "{size} bytes");
+        assert!(size < 1180, "{size} bytes");
         assert!(with_water < size + 600, "{with_water} bytes with water");
     }
 
     #[test]
     fn craters_reach_the_client_once_and_dig_the_same_hole() {
         let mut server = World::new(7);
-        let x = 1000.0;
+        let x = 1400.0;
         let top = Vec2::new(x, server.map.ground_height(x));
         server.map.hit(&[TerrainHit { pos: top + Vec2::new(0.3, 4.1), radius: 39.0, power: 1000.0 }]);
         let mut client = World::new(7);
@@ -1653,53 +1821,10 @@ mod tests {
             assert!(s.pos.distance(c.pos) < 0.1, "{} vs {}", s.pos, c.pos);
             assert!((s.health - c.health).abs() <= 0.5);
         }
-        assert_eq!(client.soldier(you).unwrap().spree, server.soldier(you).unwrap().spree);
         let ids = |w: &World| w.bullets.iter().map(|b| b.id).collect::<Vec<_>>();
         assert_eq!(ids(&client), ids(&server));
         let drop = &client.drops[0];
         assert_eq!((drop.weapon.kind, drop.weapon.ammo, drop.weapon.mods), (WeaponKind::Sniper, 7, Mods::BARREL));
-    }
-
-    fn follow(client: &mut World, server: &World) {
-        let bytes = encode_server(&ServerMsg::Snapshot(make_snapshot(server, 0, 0, 0)));
-        let Ok(ServerMsg::Snapshot(snap)) = decode_server(&bytes) else { panic!() };
-        apply_snapshot(client, &snap);
-    }
-
-    #[test]
-    fn a_blown_bay_wrecks_the_train_on_the_same_spot_for_the_server_and_the_client() {
-        let (mut server, mut client) = (World::new(6), World::new(6));
-        server.freeze_left = 0.0;
-        let mid = server.map.width * 0.5;
-        server.map.hit(&[crate::map::TerrainHit { pos: Vec2::new(mid, crate::train::RAIL - 10.0), radius: 60.0, power: 5000.0 }]);
-        client.map.hit(&[crate::map::TerrainHit { pos: Vec2::new(mid, crate::train::RAIL - 10.0), radius: 60.0, power: 5000.0 }]);
-        for _ in 0..90 * crate::TICK_HZ {
-            server.step();
-        }
-        let train = server.train.unwrap();
-        assert!(server.map.decks.iter().any(|d| d.down));
-        assert!(train.wreck.is_some() && train.next().is_none(), "it stops in the gap and no other comes");
-        follow(&mut client, &server);
-        assert_eq!(client.train, server.train);
-        for (s, c) in server.map.movers.iter().zip(&client.map.movers) {
-            assert!(s.on == c.on && s.at.distance(c.at) < 0.1, "{} vs {}", s.at, c.at);
-        }
-    }
-
-    #[test]
-    fn the_dam_breaks_late_in_the_round_and_the_client_sees_the_same_water() {
-        let (mut server, mut client) = (World::new(7), World::new(7));
-        (server.freeze_left, server.round_left) = (0.0, 164.0);
-        for _ in 0..30 * crate::TICK_HZ {
-            server.step();
-        }
-        follow(&mut client, &server);
-        assert_eq!(client.dam, server.dam);
-        let mid = server.map.width * 0.5;
-        for x in [mid - 900.0, mid + 300.0, mid + 900.0] {
-            let [s, c] = [&server, &client].map(|w| crate::water::water_at(&w.map, &w.water, x).expect("flooded"));
-            assert!((s - c).abs() < 1.5, "{s} vs {c}");
-        }
     }
 
     /// Server cost of a full 32-bot game. Run in release with `-- --ignored --nocapture`.
@@ -1736,7 +1861,7 @@ mod tests {
             let list: Vec<PlayerInfo> = w
                 .soldiers
                 .iter()
-                .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, score: s.score, is_bot: s.is_bot, rank: s.rank })
+                .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, score: s.score, is_bot: s.is_bot, rank: s.rank, look: s.look })
                 .collect();
             bytes += encode_server(&ServerMsg::PlayerList(list)).len();
             if !w.events.is_empty() {
@@ -1776,7 +1901,7 @@ mod tests {
         let valid = [
             encode_server(&ServerMsg::Snapshot(make_snapshot(&w, 1, 0, 0))),
             encode_server(&ServerMsg::Events { tick: 1, events: w.events.clone() }),
-            encode_server(&ServerMsg::PlayerList(vec![PlayerInfo { id: 1, name: "x".into(), team: Team::Red, kills: 0, deaths: 0, score: 0, is_bot: false, rank: 1 }])),
+            encode_server(&ServerMsg::PlayerList(vec![PlayerInfo { id: 1, name: "x".into(), team: Team::Red, kills: 0, deaths: 0, score: 0, is_bot: false, rank: 1, look: Look::bot(1) }])),
             encode_client(&ClientMsg::Inputs { first_tick: 1, inputs: vec![Input::default(); 3] }),
             encode_client(&ClientMsg::Join { name: "name".into(), protocol: PROTOCOL }),
         ];

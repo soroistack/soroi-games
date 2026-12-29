@@ -1,6 +1,6 @@
 use glam::Vec2;
 
-use crate::{DT, Event, Grenade, GrenadeKind, HitZone, Map, Smoke, Soldier, World, map::{RayHit, TerrainHit}};
+use crate::{Boom, DT, Event, Grenade, GrenadeKind, HitZone, Map, PlayerId, Smoke, Soldier, Team, WeaponKind, World, map::{RayHit, TerrainHit}};
 
 const FUSE_SECONDS: f32 = 2.5;
 const FLASH_FUSE_SECONDS: f32 = 1.6;
@@ -30,6 +30,9 @@ const WATER_DRAG: f32 = 4.0;
 const WATER_SINK: f32 = 0.25;
 const HARD_BOUNCE_SPEED: f32 = 150.0;
 const REST_SPEED: f32 = 15.0;
+/// How hard a full wind pushes a grenade in the air, and how fast it carries a smoke cloud along.
+const WIND_PUSH: f32 = 70.0;
+const SMOKE_DRIFT: f32 = 24.0;
 const BLAST_RADIUS: f32 = 180.0;
 const BLAST_DAMAGE: f32 = 150.0;
 const KNOCKBACK: f32 = 700.0;
@@ -43,8 +46,12 @@ pub fn step(world: &mut World) {
     for s in &mut world.soldiers {
         s.flashed = (s.flashed - DT).max(0.0);
     }
-    for smoke in &mut world.smokes {
-        smoke.left -= DT;
+    for k in 0..world.smokes.len() {
+        let Smoke { id, pos, left } = world.smokes[k];
+        let to = pos + Vec2::X * SMOKE_DRIFT * crate::weather::wind(world, pos.x) * DT;
+        let free = world.map.line_of_sight(pos + Vec2::Y * 20.0, to + Vec2::new(30.0, 20.0));
+        let at = if free { to.with_y(to.y.max(world.map.ground_height(to.x))) } else { pos };
+        world.smokes[k] = Smoke { id, pos: at, left: left - DT };
     }
     world.smokes.retain(|s| s.left > 0.0);
     throw(world);
@@ -61,7 +68,7 @@ pub fn step(world: &mut World) {
             GrenadeKind::Frag => explode(world, g),
             GrenadeKind::Flash => flash(world, g.pos),
             GrenadeKind::Smoke => {
-                world.smokes.push(Smoke { pos: g.pos, left: SMOKE_SECONDS });
+                world.smokes.push(Smoke { id: g.id, pos: g.pos, left: SMOKE_SECONDS });
                 world.events.push(Event::SmokePopped { pos: g.pos });
             }
         }
@@ -168,12 +175,12 @@ pub fn launch(map: &Map, from: Vec2, to: Vec2) -> Vec2 {
         .map_or(through(lob), through)
 }
 
-/// Where a thrown grenade flies, a point each tick, up to what it hits first.
-pub fn path(map: &Map, from: Vec2, mut vel: Vec2) -> Vec<Vec2> {
+/// Where a thrown grenade flies in this wind, a point each tick, up to what it hits first.
+pub fn path(map: &Map, from: Vec2, mut vel: Vec2, wind: f32) -> Vec<Vec2> {
     let mut path = vec![from];
     for _ in 0..(FUSE_SECONDS / DT) as usize {
         let at = path[path.len() - 1];
-        vel.y -= GRAVITY * DT;
+        vel += Vec2::new(WIND_PUSH * wind, -GRAVITY) * DT;
         let to = at + vel * DT;
         let hit = map.floor_ray(at, to);
         path.push(hit.map_or(to, |h| h.point));
@@ -204,12 +211,16 @@ fn bounce(pos: &mut Vec2, vel: &mut Vec2, hit: &RayHit, decel: f32) -> Option<f3
 }
 
 fn fly(world: &mut World) {
-    let World { map, grenades, events, soldiers, water, .. } = world;
-    for g in grenades.iter_mut() {
+    let winds: Vec<f32> = world.grenades.iter().map(|g| crate::weather::wind(world, g.pos.x)).collect();
+    let World { map, grenades, events, soldiers, water, horde, .. } = world;
+    for (g, wind) in grenades.iter_mut().zip(winds) {
         g.fuse -= DT;
         let blast = g.weapon.and_then(|k| k.stats().blast);
         let wet = crate::water::water_at(map, water, g.pos.x).is_some_and(|l| g.pos.y < l);
         let sink = if wet && blast.is_none() { WATER_SINK } else { 1.0 };
+        if g.weapon.is_none() && !wet {
+            g.vel.x += WIND_PUSH * wind * DT;
+        }
         g.vel.y -= GRAVITY * blast.as_ref().map_or(1.0, |b| b.gravity) * sink * DT;
         if sink < 1.0 {
             g.vel *= (1.0 - WATER_DRAG * DT).max(0.0);
@@ -225,7 +236,7 @@ fn fly(world: &mut World) {
         };
         if blast.is_some() {
             let enemy = soldiers.iter().any(|s| s.alive && s.team != g.team && (s.pos + Vec2::Y * s.height() * 0.5).distance(to) < 18.0);
-            if hit.is_some() || enemy {
+            if hit.is_some() || enemy || crate::horde::touches(horde.as_deref(), to) {
                 g.pos = hit.map_or(to, |h| h.point + h.normal * 2.0);
                 g.fuse = 0.0;
                 continue;
@@ -243,12 +254,33 @@ fn fly(world: &mut World) {
 }
 
 fn explode(world: &mut World, g: &Grenade) {
-    world.events.push(Event::Explosion { owner: g.owner, pos: g.pos });
-    let (radius, power) = g.weapon.and_then(|k| k.stats().blast).map_or((BLAST_RADIUS, BLAST_DAMAGE), |b| (b.radius, b.damage));
+    let kind = match g.weapon {
+        None => Boom::Frag,
+        Some(WeaponKind::Rocket) => Boom::Rocket,
+        Some(_) => Boom::Round,
+    };
+    let (radius, damage) = g.weapon.and_then(|k| k.stats().blast).map_or((BLAST_RADIUS, BLAST_DAMAGE), |b| (b.radius, b.damage));
+    burst(world, Burst { pos: g.pos, kind, radius, damage, owner: g.owner, team: Some(g.team), weapon: g.weapon });
+}
+
+pub(crate) struct Burst {
+    pub pos: Vec2,
+    pub kind: Boom,
+    pub radius: f32,
+    pub damage: f32,
+    pub owner: PlayerId,
+    /// The team it spares, but for its owner. None hurts everyone.
+    pub team: Option<Team>,
+    pub weapon: Option<WeaponKind>,
+}
+
+pub(crate) fn burst(world: &mut World, g: Burst) {
+    let (radius, power) = (g.radius, g.damage);
+    world.events.push(Event::Explosion { owner: g.owner, pos: g.pos, kind: g.kind });
     for i in 0..world.soldiers.len() {
         let s = &world.soldiers[i];
         // No friendly fire, but your own grenade still hurts you.
-        if !s.alive || (s.team == g.team && s.id != g.owner) {
+        if !s.alive || (Some(s.team) == g.team && s.id != g.owner) {
             continue;
         }
         let center = s.pos + Vec2::new(0.0, s.height() * 0.5);
@@ -257,18 +289,19 @@ fn explode(world: &mut World, g: &Grenade) {
         if near <= 0.0 || !world.map.line_of_sight(g.pos, center) {
             continue;
         }
-        let damage = power * near;
+        let damage = power * near * crate::horde::blast(world, i);
         let dir = off.normalize_or(Vec2::Y);
         let s = &mut world.soldiers[i];
         s.health -= damage;
         s.vel += dir * KNOCKBACK * near;
         world.events.push(Event::Hit { victim: s.id, attacker: g.owner, pos: center, dir, zone: HitZone::Torso, damage });
         if s.health <= 0.0 {
-            // A thrower who kills himself gets no kill and no spree point.
+            // A thrower who kills himself gets no kill.
             let killer = (s.id != g.owner).then_some(g.owner);
             crate::combat::kill(world, i, killer, g.weapon, None, g.weapon.is_none().then_some(crate::Cause::Grenade), Vec2::ZERO);
         }
     }
+    crate::horde::torn(world, g.pos, radius, power, g.owner);
     world.map.hit(&[TerrainHit { pos: g.pos, radius: radius * CRATER_SHARE, power: BLAST_POWER }]);
     crate::collapse::follow(world, Some(g.owner));
 }
@@ -359,7 +392,7 @@ mod tests {
             assert_eq!(w.grenades.len(), 1);
             let g = &w.grenades[0];
             assert_eq!(g.kind, GrenadeKind::Flash, "Space throws what the soldier has when the pick is used up");
-            let land = *path(&w.map, g.pos, g.vel).last().unwrap();
+            let land = *path(&w.map, g.pos, g.vel, 0.0).last().unwrap();
             assert!((land.x - 1000.0 - dx).abs() < 25.0, "{dx}: {land}");
         }
     }
@@ -377,7 +410,7 @@ mod tests {
         let (seen, behind) = (w.soldier(a).unwrap().flashed, w.soldier(b).unwrap().flashed);
         assert!(seen > 1.5 && behind < seen * 0.5, "{seen} {behind}");
 
-        w.smokes.push(Smoke { pos: Vec2::new(1100.0, 30.0), left: SMOKE_SECONDS - SMOKE_GROW_SECONDS });
+        w.smokes.push(Smoke { id: 1, pos: Vec2::new(1100.0, 30.0), left: SMOKE_SECONDS - SMOKE_GROW_SECONDS });
         w.soldier_mut(a).unwrap().flashed = 0.0;
         flash(&mut w, Vec2::new(1200.0, 30.0));
         assert_eq!(w.soldier(a).unwrap().flashed, 0.0);

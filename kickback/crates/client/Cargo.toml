@@ -21,7 +21,7 @@ post = ["lighting"]
 ragdoll = ["soldier_view"]
 scoreboard = []
 shop_ui = []
-soldier_view = ["lighting"]
+soldier_view = ["lighting", "ragdoll"]
 terrain = ["lighting"]
 
 [dependencies]
@@ -39,7 +39,9 @@ web-sys = { version = "0.3.107", features = ["BinaryType", "CloseEvent", "Locati
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
-tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync", "macros"] }
+# Bevy's own image crate. Clips need its JPEG encoder.
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync", "macros", "time"] }
 # rustls with ring only: tokio-tungstenite's TLS needs one crypto backend, and ring builds on every desktop target.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "connect", "rustls-tls-webpki-roots"] }

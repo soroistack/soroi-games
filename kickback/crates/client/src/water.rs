@@ -17,30 +17,23 @@ use kickback_sim::{
 use crate::{
     Sim, SimEvent,
     camera::MainCamera,
-    weather::{Daylight, Weather},
+    spout::Spout,
+    surface::{Air, STEP, Slice, Slices},
+    weather::{Biomes, Daylight, Weather},
     z,
 };
 
 const GRAVITY: f32 = 900.0;
 const MAX_DROPS: usize = 1500;
-/// Width of one slice of the drawn water, and the spacing of the wave springs.
-const STEP: f32 = 8.0;
 /// How fast a wave runs along the surface, in px per second.
 const WAVE_SPEED: f32 = 110.0;
 /// Pull of each spring back to the water line, and how fast its motion dies.
 const RESTORE: f32 = 40.0;
 const DAMPING: f32 = 7.0;
 const MAX_WAVE: f32 = 3.0;
+/// Open water lets a wave run on and stand higher.
 /// The fog of each biome, as in atmosphere.wesl. The water mirrors it.
 const FOG: [Vec3; 4] = [vec3(0.3, 0.29, 0.28), vec3(0.42, 0.42, 0.45), vec3(0.4, 0.29, 0.18), vec3(0.24, 0.27, 0.22)];
-/// Clear water and water full of stirred-up mud, at the top and deep down. Linear colour with alpha.
-const CLEAR_TOP: Vec4 = vec4(0.008, 0.014, 0.017, 0.94);
-const CLEAR_DEEP: Vec4 = vec4(0.004, 0.008, 0.01, 0.97);
-const MUD_TOP: Vec4 = vec4(0.06, 0.045, 0.026, 0.95);
-const MUD_DEEP: Vec4 = vec4(0.034, 0.025, 0.015, 0.98);
-/// Silty water out of the broken dam. It hides legs, but it is lighter than the ground.
-const FLOOD_TOP: Vec4 = vec4(0.062, 0.112, 0.122, 0.97);
-const FLOOD_DEEP: Vec4 = vec4(0.016, 0.036, 0.042, 0.98);
 /// Wet mud on the ground, at its foot and its top.
 const MUD_LOW: Vec4 = vec4(0.03, 0.021, 0.013, 0.98);
 const MUD_HIGH: Vec4 = vec4(0.062, 0.044, 0.027, 0.98);
@@ -100,6 +93,9 @@ struct Water {
     front: Option<Handle<Mesh>>,
     /// Roof and ledge corners that rain drips off, for this map and revision.
     drips: (Option<(u64, u32)>, Vec<Vec2>),
+    spouts: Vec<Spout>,
+    /// Seconds each soldier still drips.
+    soaked: HashMap<PlayerId, f32>,
 }
 
 fn rand(lo: f32, hi: f32) -> f32 {
@@ -178,8 +174,7 @@ fn settle(silt: &mut [f32], clarity: &[f32], wet: &[bool], dt: f32) {
 
 /// Moves the springs: each pulls on its neighbours, so a dent runs out as waves and bounces off the shores.
 fn ripple(waves: &mut [Vec2], wet: &[bool], dt: f32) {
-    let c2 = (WAVE_SPEED / STEP).powi(2);
-    let steps = 3;
+    let steps = 4;
     let h = dt / steps as f32;
     let mut heights = vec![0.0; waves.len()];
     for _ in 0..steps {
@@ -191,6 +186,7 @@ fn ripple(waves: &mut [Vec2], wet: &[bool], dt: f32) {
                 *p = Vec2::ZERO;
                 continue;
             }
+            let c2 = (WAVE_SPEED / STEP).powi(2);
             // A dry neighbour is a wall: the wave reflects.
             let side = |k: Option<usize>| k.filter(|&k| k < wet.len() && wet[k]).map_or(heights[j], |k| heights[k]);
             let a = c2 * (side(j.checked_sub(1)) + side(Some(j + 1)) - 2.0 * heights[j]) - RESTORE * heights[j] - DAMPING * p.y;
@@ -262,6 +258,7 @@ fn water(
     mut state: Local<Water>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
+    (mut slices, mut air, soaked): (ResMut<Slices>, ResMut<Air>, Res<Biomes>),
 ) {
     let dt = time.delta_secs().min(0.05);
     let t = time.elapsed_secs();
@@ -288,7 +285,6 @@ fn water(
         match *event {
             Event::Shot { muzzle, .. } => w.lights.push((muzzle, 0.0, 1.2, 0.06)),
             Event::Explosion { pos, .. } => w.lights.push((pos, 0.0, 5.0, 0.5)),
-            Event::StrikeLanded { pos } => w.lights.push((pos, 0.0, 14.0, 1.8)),
             _ => {}
         }
         match *event {
@@ -298,7 +294,22 @@ fn water(
                     stir(w, pos.x, 0.08, 10.0);
                 }
             }
-            Event::Explosion { pos, .. } | Event::StrikeLanded { pos } => {
+            Event::Explosion { pos, .. } => {
+                let size = if let Event::Explosion { kind, .. } = *event { crate::blast::size(kind) } else { 2.1 };
+                if let Some(level) = at(pos.x).filter(|&l| pos.y < l + 14.0 && l - map.ground_height(pos.x) > 14.0) {
+                    let top = Vec2::new(pos.x, level);
+                    if w.spouts.len() < 10 {
+                        w.spouts.push(Spout::new(top, size));
+                    }
+                    splash(w, top, 60, 900.0 * size.sqrt(), 12.0);
+                    foam(w, pos.x, 1.0, (9.0 * size) as isize);
+                    kick(w, pos.x, -260.0 * size);
+                    stir(w, pos.x, 0.8, 90.0 * size);
+                    for s in sim.0.soldiers.iter().filter(|s| s.pos.distance(pos) < 170.0 * size) {
+                        w.soaked.insert(s.id, 6.0);
+                    }
+                    continue;
+                }
                 // The nearest water within reach throws up a column.
                 let near = (-12..=12).map(|k| pos.x + k as f32 * 20.0).filter_map(|x| at(x).map(|l| Vec2::new(x, l))).filter(|p| p.distance(pos) < 260.0).min_by(|a, b| a.distance(pos).total_cmp(&b.distance(pos)));
                 if let Some(p) = near {
@@ -407,7 +418,19 @@ fn water(
         }
     }
     w.wading.retain(|id, _| sim.0.soldier(*id).is_some());
-
+    // Water runs off whoever climbs out.
+    for s in sim.0.soldiers.iter().filter(|s| s.alive) {
+        if at(s.pos.x).is_some_and(|l| l - s.pos.y > 26.0) {
+            w.soaked.insert(s.id, 7.0);
+            continue;
+        }
+        let Some(left) = w.soaked.get_mut(&s.id).filter(|left| **left > 0.0) else { continue };
+        *left -= dt;
+        if fastrand::f32() < *left * 9.0 * dt {
+            let from = s.pos + Vec2::new(rand(-7.0, 7.0), rand(6.0, 34.0));
+            add_drop(w, Drop { pos: from, vel: Vec2::new(s.vel.x * 0.6 + rand(-12.0, 12.0), rand(-30.0, 10.0)), life: 2.0, size: rand(1.0, 1.9), solid: true, brown: false });
+        }
+    }
     // Rain: rings on the pools, tiny splashes on the ground and the roofs.
     let view = cameras.iter().next().and_then(|(tf, p)| match p {
         Projection::Orthographic(o) => Some((tf.translation.truncate() + o.area.min, tf.translation.truncate() + o.area.max)),
@@ -513,22 +536,17 @@ fn water(
         m.3 -= dt;
         m.3 > 0.0
     });
+    let fell: Vec<(Vec2, f32)> = w.spouts.iter_mut().filter_map(|s| s.step(dt).then_some((s.at, s.size))).collect();
+    w.spouts.retain(|s| !s.over());
+    for (p, size) in fell {
+        for side in [-26.0, 0.0, 26.0] {
+            splash(w, p + Vec2::X * side * size, 8, 260.0, 4.5);
+        }
+        foam(w, p.x, 0.9, (8.0 * size) as isize);
+        kick(w, p.x, -110.0 * size);
+    }
     for (j, f) in w.foam.iter_mut().enumerate() {
         *f = if at(j as f32 * STEP).is_some() { (*f - dt * 0.5).max(0.0) } else { 0.0 };
-    }
-    // The flood from the dam runs outward in white waves that calm with the distance.
-    let flood = sim.0.dam.and_then(|d| d.front());
-    if let Some(front) = flood {
-        for (j, (f, wave)) in w.foam.iter_mut().zip(&mut w.waves).enumerate() {
-            let off = (j as f32 * STEP - map.width * 0.5).abs();
-            if off > front.min(1900.0) {
-                continue;
-            }
-            let run = (off * 0.021 - t * 3.1).sin() * 0.55 + (off * 0.057 - t * 5.2 + j as f32).sin() * 0.45;
-            let rough = (1.0 - off / 2100.0).max(0.12);
-            *f = f.max((run * 1.3 - 0.25).clamp(0.0, 1.0) * rough).max(1.0 - (front - off) / 160.0);
-            wave.y += run * 90.0 * rough * dt;
-        }
     }
     w.drops.extend(pops);
     let wet: Vec<bool> = (0..w.waves.len()).map(|j| at(j as f32 * STEP).is_some()).collect();
@@ -542,11 +560,18 @@ fn water(
     });
 
     let bright = 0.55 + 0.45 * light.day - 0.5 * light.night;
-    let (back, front) = build(map, &depth, w, t, weather.rain, bright, view, flood);
+    air.0 = Vec4::new(weather.rain, light.day, weather.wind, 0.0);
+    slices.0.clear();
+    if let Some((lo, hi)) = view {
+        slice(map, &depth, w, t, weather.rain, bright, lo.x - 60.0, hi.x + 60.0, &mut slices.0);
+    }
+    // Everything outside shines while it rains, and for a while after.
+    let shine = view.map_or(0.0, |(lo, hi)| 0.7 * soaked.ground((lo.x + hi.x) * 0.5).wet).max(weather.rain);
+    let (back, front) = build(map, &depth, w, shine, bright, view);
     w.shown = depth;
     // The water behind the ground, so the ground hides its edges. A thin veil of it in front of the soldiers,
     // so who wades in it is in it, with the drops and the wet edges.
-    for (mesh, slot, z) in [(back, &mut w.mesh, z::TERRAIN - 1.0), (front, &mut w.front, z::SOLDIERS + 3.0)] {
+    for (mesh, slot, z) in [(back, &mut w.mesh, z::TERRAIN - 0.9), (front, &mut w.front, z::SOLDIERS + 8.5)] {
         match slot {
             Some(handle) => {
                 meshes.insert(handle.id(), mesh).ok();
@@ -585,69 +610,92 @@ impl Quads {
     }
 }
 
-/// The water behind the ground, and what goes in front of the soldiers. `bright` scales the mirrored sky with the time of day.
+/// The haze over this part of the map, which the water mirrors.
+fn haze(map: &Map, x: f32) -> Vec3 {
+    biome::weights(map, x).iter().zip(FOG).map(|(&k, c)| c * k).sum()
+}
+
+/// Cuts all open water between `x0` and `x1` into slices.
 #[allow(clippy::too_many_arguments)]
-fn build(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, bright: f32, view: Option<(Vec2, Vec2)>, flood: Option<f32>) -> (Mesh, Mesh) {
+fn slice(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, bright: f32, x0: f32, x1: f32, out: &mut Vec<Slice>) {
+    let step = map.ground_step;
+    let wet = |i: usize| depth[i] >= SHOWS && !frozen(map, i as f32 * step);
+    let mut i = 0;
+    while i < depth.len() {
+        if !wet(i) {
+            i += 1;
+            continue;
+        }
+        let first = i;
+        while i < depth.len() && wet(i) {
+            i += 1;
+        }
+        let last = i - 1;
+        // Past its last wet column the water runs on at the same height to where the bank comes up.
+        let height = |k: usize| map.ground[k.clamp(first, last)] + depth[k.clamp(first, last)];
+        let line = |x: f32| {
+            let f = (x / step).clamp(0.0, (depth.len() - 1) as f32);
+            let k = (f as usize).min(depth.len() - 2);
+            height(k) + (height(k + 1) - height(k)) * (f - k as f32)
+        };
+        let deep = |x: f32| line(x) - map.ground_height(x);
+        let shore = |k: usize, way: f32| {
+            let mut x = k as f32 * step;
+            while deep(x) > 0.0 && (x - k as f32 * step).abs() < step {
+                x += way;
+            }
+            x.clamp(0.0, map.width)
+        };
+        let (a, b) = (shore(first, -1.0), shore(last, 1.0));
+        if b < x0 - 90.0 || a > x1 + 90.0 {
+            continue;
+        }
+        let mut cut = |x: f32| {
+            let d = deep(x).max(0.0);
+            let j = (x / STEP) as usize;
+            let part = |list: &[f32]| list.get(j).copied().unwrap_or(0.0) * (1.0 - (x / STEP).fract()) + list.get(j + 1).copied().unwrap_or(0.0) * (x / STEP).fract();
+            // Calm in the shallows and at the shores.
+            let wave = surface(x, t, 1.0 + rain * 1.5, &w.waves) * (d / 12.0).clamp(0.0, 1.0);
+            let edge = (x - a).min(b - x);
+            let far = ((b - a) * 0.016).min(5.0) * (edge / 24.0).clamp(0.0, 1.0);
+            let line = line(x) + wave;
+            out.push(Slice {
+                x,
+                line,
+                far: line - wave * 0.8 + far,
+                bed: map.ground_height(x),
+                sky: haze(map, x) * bright,
+                mud: part(&w.silt),
+                foam: part(&w.foam),
+                full: (d / 2.0).clamp(0.0, 1.0),
+            });
+        };
+        let mut x = ((a.max(x0) / STEP).ceil()) * STEP;
+        if a >= x0 {
+            cut(a);
+        }
+        while x < b.min(x1) {
+            cut(x);
+            x += STEP;
+        }
+        if b <= x1 {
+            cut(b);
+        }
+    }
+}
+
+/// The ice behind the ground, and what goes in front of the soldiers. `bright` scales the mirrored sky with the time of day.
+#[allow(clippy::too_many_arguments)]
+fn build(map: &Map, depth: &[f32], w: &Water, shine: f32, bright: f32, view: Option<(Vec2, Vec2)>) -> (Mesh, Mesh) {
     let mut back_quads = Quads::default();
     let mut front_quads = Quads::default();
     let mut quad = |p: [Vec2; 4], c: [Vec4; 4]| back_quads.quad(p, c);
     let mut front = |p: [Vec2; 4], c: [Vec4; 4]| front_quads.quad(p, c);
     let (lo, hi) = view.unwrap_or((Vec2::splat(-1e9), Vec2::splat(1e9)));
-    let rough = 1.0 + rain * 1.5;
     let lit = |p: Vec2| w.lights.iter().map(|&(at, age, power, last)| power * (-age / last).exp() * (-at.distance(p) / 260.0).exp()).sum::<f32>().min(3.0);
     let flash = Vec4::new(1.0, 0.62, 0.3, 0.0);
     // What the surface mirrors: the haze over this part of the map.
-    let sky = |x: f32| biome::weights(map, x).iter().zip(FOG).map(|(&k, c)| c * k).sum::<Vec3>() * bright;
-    // A roofed trench: the far wall of the cut runs from bank to bank at field height, so the trench reads as dug
-    // into the field and not as a box in a pit. Stakes hold the open part; planks, posts and a beam the covered part.
-    for &(a, b) in map.tunnels.iter().filter(|(a, b)| b.x > lo.x - 200.0 && a.x < hi.x + 200.0) {
-        let field = b.y + 20.0;
-        let bank = |from: f32, dir: f32| {
-            let mut x = from;
-            while map.ground_height(x) < field - 1.0 && (x - from).abs() < 160.0 {
-                x += dir * 4.0;
-            }
-            x
-        };
-        let (left, right) = (bank(a.x, -1.0), bank(b.x, 1.0));
-        let earth = |y: f32| {
-            let k = ((field - y) / (field - a.y)).clamp(0.0, 1.0);
-            Vec4::new(0.032, 0.024, 0.016, 1.0).lerp(Vec4::new(0.012, 0.009, 0.006, 1.0), k)
-        };
-        let mut x = left;
-        while x < right {
-            let nx = (x + 8.0).min(right);
-            let (g0, g1) = (map.ground_height(x).min(field), map.ground_height(nx).min(field));
-            let covered = |x: f32| x > a.x && x < b.x;
-            let dark = |c: Vec4, x: f32| if covered(x) { c * Vec4::new(0.45, 0.45, 0.45, 1.0) } else { c };
-            quad([Vec2::new(x, g0), Vec2::new(nx, g1), Vec2::new(nx, field), Vec2::new(x, field)], [dark(earth(g0), x), dark(earth(g1), nx), dark(earth(field), nx), dark(earth(field), x)]);
-            x = nx;
-        }
-        let wood = Vec4::new(0.045, 0.031, 0.02, 1.0);
-        let mut stake = left + 10.0;
-        while stake < right - 6.0 {
-            if stake < a.x - 4.0 || stake > b.x + 4.0 {
-                let g = map.ground_height(stake);
-                if g < field - 6.0 {
-                    quad([Vec2::new(stake - 1.5, g), Vec2::new(stake + 1.5, g), Vec2::new(stake + 1.5, field + 2.0), Vec2::new(stake - 1.5, field + 2.0)], [wood * 0.7, wood * 0.7, wood, wood].map(|c| c.with_w(1.0)));
-                }
-            }
-            stake += 22.0;
-        }
-        let mut y = a.y + 7.0;
-        while y < b.y - 4.0 {
-            let seam = Vec4::new(0.0, 0.0, 0.0, 0.4);
-            quad([Vec2::new(a.x, y), Vec2::new(b.x, y), Vec2::new(b.x, y + 1.0), Vec2::new(a.x, y + 1.0)], [seam; 4]);
-            y += 11.0;
-        }
-        let beam = wood.with_w(1.0);
-        quad([Vec2::new(a.x, b.y - 5.0), Vec2::new(b.x, b.y - 5.0), Vec2::new(b.x, b.y), Vec2::new(a.x, b.y)], [beam * 0.8, beam * 0.8, beam, beam].map(|c| c.with_w(1.0)));
-        let posts = ((b.x - a.x) / 90.0).ceil().max(1.0) as usize;
-        for k in 0..=posts {
-            let x = a.x + 4.0 + (b.x - a.x - 8.0) * k as f32 / posts as f32;
-            quad([Vec2::new(x - 3.0, a.y), Vec2::new(x + 3.0, a.y), Vec2::new(x + 3.0, b.y - 5.0), Vec2::new(x - 3.0, b.y - 5.0)], [wood * 0.8, wood * 0.8, wood, wood].map(|c| c.with_w(1.0)));
-        }
-    }
+    let sky = |x: f32| haze(map, x) * bright;
     let step = map.ground_step;
     let first = ((lo.x / step).floor().max(0.0)) as usize;
     let last = ((hi.x / step).ceil() as usize + 1).min(depth.len() - 1);
@@ -665,15 +713,9 @@ fn build(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, bright: f32, vi
         };
         let x0 = i as f32 * step;
         let mirror = sky(x0);
-        let mud = w.silt.get((x0 / STEP) as usize).copied().unwrap_or(0.0);
-        // Clear water shows the world behind it, tinted; muddy water hides it. The sky lights the top a little.
-        let off = |x: f32| (x - map.width * 0.5).abs();
-        let flooded = flood.map_or(0.0, |f| ((f - off(x0)) / 80.0).clamp(0.0, 1.0));
-        let top = CLEAR_TOP.lerp(MUD_TOP, mud).lerp(FLOOD_TOP, flooded);
-        let deep = CLEAR_DEEP.lerp(MUD_DEEP, mud).lerp(FLOOD_DEEP, flooded);
-        let mud = mud.max(0.75 * flooded);
-        let line = (mirror * 1.3 + Vec3::splat(0.04 + 0.16 * flooded)).extend(0.0);
-        let icy = frozen(map, x0);
+        if !frozen(map, x0) {
+            continue;
+        }
         let parts = (step / STEP).ceil() as usize;
         for k in 0..parts {
             let (mut x, mut nx) = (x0 + step * k as f32 / parts as f32, x0 + step * (k + 1) as f32 / parts as f32);
@@ -693,100 +735,30 @@ fn build(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, bright: f32, vi
             }
             let (dep0, dep1) = ((level(x) - ground(x)).max(0.0), (level(nx) - ground(nx)).max(0.0));
             // Winter water is a flat sheet of ice: pale at the top, dark blue below, with a glassy rim.
-            if icy {
-                let (y0, y1) = (level(x), level(nx));
-                let (b0, b1) = (ground(x).min(y0), ground(nx).min(y1));
-                let pale = (mirror * 0.55 + Vec3::new(0.05, 0.1, 0.14) * bright).extend(0.93);
-                let dark = Vec4::new(0.008, 0.02, 0.035, 0.97);
-                let body = |b: f32, y: f32| pale.lerp(dark, ((y - b) / 26.0).clamp(0.0, 1.0));
-                quad([Vec2::new(x, b0), Vec2::new(nx, b1), Vec2::new(nx, y1), Vec2::new(x, y0)], [body(b0, y0), body(b1, y1), pale, pale]);
-                // A hard glassy top edge, and slanted glints where the sheet catches the sky.
-                let rim = (mirror * 1.5 + Vec3::new(0.08, 0.1, 0.12)).extend(0.85);
-                quad([Vec2::new(x, y0 - 0.8), Vec2::new(nx, y1 - 0.8), Vec2::new(nx, y1 + 0.6), Vec2::new(x, y0 + 0.6)], [rim; 4]);
-                let glint = (x / 70.0).fract();
-                if glint < 0.25 && dep0.min(dep1) > 5.0 {
-                    let g = (mirror * 1.4 + Vec3::splat(0.08)).extend(0.22);
-                    let h = (dep0 * 0.7).min(12.0);
-                    quad([Vec2::new(x, y0 - 2.0 - h), Vec2::new(nx, y1 - 2.0 - h), Vec2::new(nx + h * 0.6, y1 - 2.0), Vec2::new(x + h * 0.6, y0 - 2.0)], [g.with_w(0.0), g.with_w(0.0), g, g]);
-                }
-                continue;
-            }
-            // Waves need depth: calm in the shallows and at the shores.
-            let wave = |x: f32, d: f32| surface(x, t, rough, &w.waves) * (d / 12.0).clamp(0.0, 1.0);
-            let (y0, y1) = (level(x) + wave(x, dep0), level(nx) + wave(nx, dep1));
-            // Down to the ground under the water, so the dirt below the pool floor is not tinted.
+            let (y0, y1) = (level(x), level(nx));
             let (b0, b1) = (ground(x).min(y0), ground(nx).min(y1));
-            let shade = |b: f32, y: f32| deep.lerp(top, 1.0 - ((y - b) / 60.0).clamp(0.0, 1.0));
-            quad([Vec2::new(x, b0), Vec2::new(nx, b1), Vec2::new(nx, y1), Vec2::new(x, y0)], [shade(b0, y0), shade(b1, y1), top, top]);
-            // The veil and the water line thin out to nothing at the bank, so they have no edge of their own.
-            // Legs in clear water still show; in brown water they are gone.
-            let veil = |d: f32| top.with_w((0.25 + 0.55 * mud) * (d / 20.0).clamp(0.0, 1.0));
-            let (v0, v1) = (veil(dep0), veil(dep1));
-            front([Vec2::new(x, b0), Vec2::new(nx, b1), Vec2::new(nx, y1 - 1.0), Vec2::new(x, y0 - 1.0)], [v0.with_w(v0.w * 1.4), v1.with_w(v1.w * 1.4), v1, v0]);
-            let edge = |d: f32| line.with_w(0.6 * (d / 3.0).clamp(0.0, 1.0));
-            let (n0, n1) = (edge(dep0), edge(dep1));
-            front([Vec2::new(x, y0 - 0.8), Vec2::new(nx, y1 - 0.8), Vec2::new(nx, y1 + 0.4), Vec2::new(x, y0 + 0.4)], [n0, n1, n1, n0]);
-            if dep0.max(dep1) < 1.0 {
-                continue;
-            }
-            // Crests facing up catch more of the sky than the slopes between them.
-            let slope = ((y1 - y0) / (nx - x)).abs();
-            let catch = 0.45 + 0.3 * (1.0 - slope * 3.0).clamp(0.0, 1.0);
-            let (l0, l1) = (lit(Vec2::new(x, y0)), lit(Vec2::new(nx, y1)));
-            let taper = |g: Vec4, d: f32| g.with_w(g.w * (d / 2.0).clamp(0.0, 1.0));
-            let (g0, g1) = (taper(line.with_w(catch) + flash * l0 * 0.4, dep0), taper(line.with_w(catch) + flash * l1 * 0.4, dep1));
-            // A flash nearby shows as a bright column mirrored down into the water.
-            if l0.max(l1) > 0.03 {
-                let column = |l: f32| (flash * 0.9).with_w((l * 0.5).min(0.85));
-                let (c0, c1) = (column(l0), column(l1));
-                quad([Vec2::new(x, b0.max(y0 - 70.0)), Vec2::new(nx, b1.max(y1 - 70.0)), Vec2::new(nx, y1), Vec2::new(x, y0)], [c0.with_w(0.0), c1.with_w(0.0), c1, c0]);
-            }
-            quad([Vec2::new(x, y0 - 0.9), Vec2::new(nx, y1 - 0.9), Vec2::new(nx, y1 + 0.6), Vec2::new(x, y0 + 0.6)], [g0, g1, g1, g0]);
-            // White water where something broke the surface, in front so it sits over a wader's legs.
-            let froth = w.foam.get((x / STEP) as usize).copied().unwrap_or(0.0);
-            if froth > 0.02 {
-                let white = (line.truncate() * 1.2 + Vec3::splat(0.06)).extend(0.55 * froth);
-                let thick = 2.5 + 5.0 * flooded;
-                front([Vec2::new(x, y0 - thick), Vec2::new(nx, y1 - thick), Vec2::new(nx, y1 + 0.8), Vec2::new(x, y0 + 0.8)], [white.with_w(0.0), white.with_w(0.0), white, white]);
-            }
-            // Foam drawn out into long streaks shows how the flood runs away from the wall.
-            if flooded > 0.0 {
-                for row in 0..4 {
-                    let r = row as f32;
-                    let streak = |x: f32| {
-                        let run = off(x) - t * (150.0 - 22.0 * r);
-                        ((run * 0.019 + r * 2.1).sin() * (run * 0.0083 + r * 4.3).sin() - 0.22).max(0.0) * flooded
-                    };
-                    let (s0, s1) = (streak(x), streak(nx));
-                    if s0.max(s1) <= 0.0 {
-                        continue;
-                    }
-                    let y = |b: f32, y: f32, x: f32| b + (y - b) * (0.84 - 0.23 * r) + (x * 0.017 + t + r).sin() * 1.5;
-                    let (c0, c1) = (y(b0, y0, x), y(b1, y1, nx));
-                    let pale = |s: f32| Vec4::new(0.34, 0.43, 0.45, 0.62 * s);
-                    let thick = 1.1 + 0.5 * r;
-                    front([Vec2::new(x, c0 - thick * s0), Vec2::new(nx, c1 - thick * s1), Vec2::new(nx, c1 + thick * s1), Vec2::new(x, c0 + thick * s0)], [pale(s0), pale(s1), pale(s1), pale(s0)]);
-                }
-            }
-            // The sky mirrored in the top of the water, fading with depth.
-            let band = (mirror * 0.8).extend(0.32);
-            let fade = |b: f32, y: f32| band.with_w(band.w * (1.0 - (y - 0.9 - b) / 10.0).clamp(0.0, 1.0));
-            quad([Vec2::new(x, b0.max(y0 - 10.0)), Vec2::new(nx, b1.max(y1 - 10.0)), Vec2::new(nx, y1 - 0.9), Vec2::new(x, y0 - 0.9)], [fade(b0.max(y0 - 10.0), y0), fade(b1.max(y1 - 10.0), y1), band, band]);
-            // Glints of sky that slide along the ripples.
-            let glint = ((x * 0.045 + t * 0.6).sin() * (x * 0.013 - t * 0.35).sin()).max(0.0);
-            if glint > 0.55 && dep0.min(dep1) > 2.0 {
-                let gl = (mirror * 1.8 + Vec3::splat(0.1)).extend(0.45 * (glint - 0.55) / 0.45);
-                front([Vec2::new(x, y0 - 0.6), Vec2::new(nx, y1 - 0.6), Vec2::new(nx, y1 + 0.7), Vec2::new(x, y0 + 0.7)], [gl; 4]);
+            let pale = (mirror * 0.55 + Vec3::new(0.05, 0.1, 0.14) * bright).extend(0.93);
+            let dark = Vec4::new(0.008, 0.02, 0.035, 0.97);
+            let body = |b: f32, y: f32| pale.lerp(dark, ((y - b) / 26.0).clamp(0.0, 1.0));
+            quad([Vec2::new(x, b0), Vec2::new(nx, b1), Vec2::new(nx, y1), Vec2::new(x, y0)], [body(b0, y0), body(b1, y1), pale, pale]);
+            // A hard glassy top edge, and slanted glints where the sheet catches the sky.
+            let rim = (mirror * 1.5 + Vec3::new(0.08, 0.1, 0.12)).extend(0.85);
+            quad([Vec2::new(x, y0 - 0.8), Vec2::new(nx, y1 - 0.8), Vec2::new(nx, y1 + 0.6), Vec2::new(x, y0 + 0.6)], [rim; 4]);
+            let glint = (x / 70.0).fract();
+            if glint < 0.25 && dep0.min(dep1) > 5.0 {
+                let g = (mirror * 1.4 + Vec3::splat(0.08)).extend(0.22);
+                let h = (dep0 * 0.7).min(12.0);
+                quad([Vec2::new(x, y0 - 2.0 - h), Vec2::new(nx, y1 - 2.0 - h), Vec2::new(nx + h * 0.6, y1 - 2.0), Vec2::new(x + h * 0.6, y0 - 2.0)], [g.with_w(0.0), g.with_w(0.0), g, g]);
             }
         }
     }
-    // Wet tops of the ground, roofs and ledges catch the sky in the rain.
-    if rain > 0.05 {
+    // Wet tops of the ground, roofs and ledges catch the sky.
+    if shine > 0.05 {
         for s in map.segments.iter().filter(|s| s.normal.y > 0.6 && s.a.x.max(s.b.x) > lo.x && s.a.x.min(s.b.x) < hi.x && s.a.y < hi.y && s.a.y > lo.y - 100.0) {
             if water_at(map, depth, (s.a.x + s.b.x) * 0.5).is_some_and(|l| s.a.y.max(s.b.y) < l) {
                 continue;
             }
-            let wet = (sky(s.a.x) * 1.3).extend(0.25 * rain);
+            let wet = (sky(s.a.x) * 1.3).extend(0.25 * shine);
             let d = -s.normal * 1.6;
             let (wa, wb) = (wet + flash * lit(s.a) * 0.35, wet + flash * lit(s.b) * 0.35);
             front([s.a + d, s.b + d, s.b, s.a], [wa.with_w(0.0), wb.with_w(0.0), wb, wa]);
@@ -817,39 +789,47 @@ fn build(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, bright: f32, vi
             front([Vec2::new(x, t0 - 0.8), Vec2::new(nx, t1 - 0.8), Vec2::new(nx, t1 + 0.3), Vec2::new(x, t0 + 0.3)], [shine(d0), shine(d1), shine(d1), shine(d0)]);
         }
     }
+    for s in &w.spouts {
+        s.draw(|p| sky(p.x) * 1.15 + Vec3::splat(0.13 * bright) + Vec3::splat(flash.truncate().element_sum() / 3.0) * lit(p) * 0.06, &mut front);
+    }
     for d in &w.drops {
         let drop = if d.brown { MUD_HIGH.with_w(0.95) } else { (sky(d.pos.x) * 1.4 + Vec3::splat(0.08)).extend(0.65) };
         let along = d.vel.normalize_or(Vec2::Y) * (d.size + d.vel.length() * (if d.brown { 0.004 } else { 0.0035 }));
-        let side = along.perp().normalize_or_zero() * d.size * 0.7;
+        let side = along.perp().normalize_or_zero() * d.size * 0.55;
         let c = drop.with_w(drop.w * (d.life * 4.0).min(1.0));
-        front([d.pos - along - side, d.pos - along + side, d.pos + along + side, d.pos + along - side], [c; 4]);
+        // Round at its head, with a tail that thins out.
+        let head = d.pos + along * 0.45;
+        front([d.pos - along * 1.3, head - side, d.pos + along, head + side], [c.with_w(0.0), c, (c * 1.25).with_w(c.w), c]);
     }
-    // A crown: a sheet of water flares up and out on both sides of the hole and falls back, brightest along its
-    // torn rim. A hard hit then throws a jet up the middle as the hole closes.
+    // A crown: thin tongues of water fan out round the hole and fall back. A hard hit then throws a jet up the middle
+    // as the hole closes.
+    let mut tongue = |path: [(Vec2, f32, f32); 4], c: Vec3| {
+        for k in 0..3 {
+            let ((a, wa, fa), (b, wb, fb)) = (path[k], path[k + 1]);
+            let n = (b - a).normalize_or(Vec2::Y).perp();
+            let (ca, cb) = (c * (0.8 + 0.12 * k as f32), c * (0.92 + 0.12 * k as f32));
+            front([a - n * wa, b - n * wb, b, a], [ca.extend(0.0), cb.extend(0.0), cb.extend(fb), ca.extend(fa)]);
+            front([a, b, b + n * wb, a + n * wa], [ca.extend(fa), cb.extend(fb), cb.extend(0.0), ca.extend(0.0)]);
+        }
+    };
     for &(p, ring, age) in &w.crowns {
         let t = age / crown_life(ring);
-        let water = sky(p.x) * 0.8 + Vec3::splat(0.22 * bright);
+        let water = sky(p.x) * 0.85 + Vec3::splat(0.18 * bright);
         let height = ring * 10.0 * (PI * t.powf(0.55)).sin().max(0.0);
-        let spread = ring * (2.0 + 5.0 * t);
-        let fade = (1.0 - t).powf(0.6);
-        for side in [-1.0, 1.0] {
-            let inner = |u: f32| p + Vec2::new(side * (1.5 + spread * 0.3 * u), height * u);
-            let outer = |u: f32| p + Vec2::new(side * (2.5 + spread * u.powf(1.3)), height * 0.75 * u);
-            let sheet = |u: f32| water.extend(fade * (0.2 + 0.35 * u));
-            for k in 0..6 {
-                let (u0, u1) = (k as f32 / 6.0, (k + 1) as f32 / 6.0);
-                front([inner(u0), inner(u1), outer(u1), outer(u0)], [sheet(u0), sheet(u1), sheet(u1), sheet(u0)]);
-            }
-            let rim = water.extend(fade * 0.85);
-            let (a, b) = (inner(1.0), outer(1.0));
-            let n = (b - a).normalize_or(Vec2::X).perp() * (0.6 + ring * 0.12);
-            front([a - n, b - n, b + n, a + n], [rim; 4]);
+        let fade = (1.0 - t).powf(0.7);
+        for i in 0..7 {
+            let lean = i as f32 / 3.0 - 1.0 + 0.16 * (p.x * 0.7 + i as f32 * 2.4).sin();
+            let tall = height * (1.0 - 0.45 * lean.abs()) * (0.75 + 0.35 * (p.x * 1.3 + i as f32 * 4.1).sin());
+            let wide = ring * (0.5 + 0.35 * t) * 0.9;
+            let at = |s: f32| p + Vec2::new(lean * ring * (1.0 + (2.0 + 5.0 * t) * s.powf(1.3)), tall * s * (1.6 - 0.6 * s) - 1.0);
+            tongue([(at(0.0), wide, 0.2 * fade), (at(0.4), wide * 0.8, 0.5 * fade), (at(0.75), wide * 0.55, 0.6 * fade), (at(1.0), wide * 0.2, 0.0)], water);
         }
         if ring >= 5.0 && t > 0.3 {
             let jt = (t - 0.3) / 0.7;
-            let top = p + Vec2::Y * ring * 12.0 * (PI * jt).sin();
-            let c = water.extend(0.6 * (1.0 - jt));
-            front([p - Vec2::X * 3.0, top - Vec2::X, top + Vec2::X, p + Vec2::X * 3.0], [c.with_w(0.2 * (1.0 - jt)), c, c, c.with_w(0.2 * (1.0 - jt))]);
+            let top = ring * 12.0 * (PI * jt).sin();
+            let at = |s: f32| p + Vec2::Y * top * s;
+            let f = 0.65 * (1.0 - jt);
+            tongue([(at(0.0), 4.5, f * 0.4), (at(0.4), 3.4, f), (at(0.8), 2.6, f), (at(1.0), 1.6, 0.0)], water);
         }
     }
     // A pressure wave: a pale ring that races out from the grenade and fades, kept under the water line.

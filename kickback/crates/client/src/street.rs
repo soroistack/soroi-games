@@ -44,11 +44,13 @@ pub(crate) struct Pole {
 /// Where the telegraph poles stand along the road. In the trenches only broken stumps are left.
 pub(crate) fn poles(map: &Map) -> Vec<Pole> {
     let place = Place::of(map.seed);
+    // The estate has street lamps, and its cables run under the ground.
     if place == Place::HighRise {
         return Vec::new();
     }
     let mut rng = fastrand::Rng::with_seed(map.seed ^ 0x901E);
-    let taken = |x: f32| map.backdrops.iter().chain(&map.bridges).chain(&map.tunnels).any(|(lo, hi)| x > lo.x - 60.0 && x < hi.x + 60.0) || map.decks.iter().any(|d| x > d.a - 60.0 && x < d.b + 60.0);
+    let taken = |x: f32| map.backdrops.iter().any(|(lo, hi)| x > lo.x - 60.0 && x < hi.x + 60.0) || map.decks.iter().any(|d| x > d.a - 60.0 && x < d.b + 60.0)
+        || kickback_sim::horde::here(map.seed) && (3300.0..6000.0).contains(&x);
     let mut poles = Vec::new();
     let mut x = 820.0;
     while x < map.width - 800.0 {
@@ -146,13 +148,13 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut props: Re
 fn fences(map: &Map) -> Vec<Picket> {
     let (share, every) = match Place::of(map.seed) {
         Place::Village => (0.9, 380.0),
-        Place::Hill | Place::Bridges => (0.7, 700.0),
+        Place::Hill => (0.7, 700.0),
         Place::OldTown => (0.5, 700.0),
-        Place::Trenches | Place::HighRise | Place::Yard | Place::Dam => return Vec::new(),
+        Place::Trenches | Place::HighRise | Place::Farm => return Vec::new(),
     };
     let mut rng = fastrand::Rng::with_seed(map.seed ^ 0xFE2C);
     let water = kickback_sim::water::initial_depth(map);
-    let free = |x: f32| open(map, x, 26.0) && water[(x / map.ground_step) as usize] <= 0.0 && map.fobs.iter().all(|f| (f.x - x).abs() > 190.0);
+    let free = |x: f32| open(map, x, 26.0) && water[(x / map.ground_step) as usize] <= 0.0 && !(map.fobs[1].x..map.fobs[2].x).contains(&x);
     let mut pickets = Vec::new();
     let mut x = 900.0;
     while x < map.width - 900.0 {

@@ -1,31 +1,39 @@
 //! Game rules. Plain Rust, no engine: the server and the client run the same code.
 
-pub mod artillery;
 pub mod biome;
 pub mod bots;
+pub mod calls;
 pub mod climb;
 pub mod collapse;
 pub mod combat;
-pub mod dam;
 pub mod decks;
+pub mod drill;
 pub mod drops;
 pub mod emplacements;
+pub mod engineer;
 pub mod grenades;
+pub mod horde;
+pub mod look;
 pub mod map;
 pub mod melee;
+pub mod modes;
 pub mod movement;
 pub mod net;
 pub mod place;
+pub mod roles;
+pub mod tally;
 pub mod rules;
+mod sappers;
 pub mod shop;
 pub mod squads;
-pub mod train;
+pub mod trench;
 pub mod water;
 pub mod weapons;
 pub mod weather;
-pub mod works;
+mod wits;
 
 pub use glam::Vec2;
+pub use look::{Look, Part};
 pub use map::Map;
 pub use weapons::{Mods, WeaponKind};
 
@@ -62,6 +70,8 @@ pub struct Input {
     pub use_key: bool,
     /// World point the player aims at.
     pub aim: Vec2,
+    /// What fire builds with the engineer's tools in hand.
+    pub work: engineer::Work,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,16 +96,27 @@ impl Team {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
     Grenade,
-    Artillery,
     Bleeding,
-    Drowned,
     /// A rifle butt.
     Butt,
     Knife,
     /// Under a falling house, chimney or tree.
     Crushed,
-    /// Run over.
-    Train,
+}
+
+/// What blew up. It sets how big a blast looks and sounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boom {
+    Frag,
+    /// A grenade from the launcher.
+    Round,
+    Rocket,
+    /// The mines of the farm.
+    Mine,
+}
+
+impl Boom {
+    pub const ALL: [Boom; 4] = [Boom::Frag, Boom::Round, Boom::Rocket, Boom::Mine];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +238,8 @@ impl GrenadeKind {
 /// A cloud from a smoke grenade. Nobody sees through it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Smoke {
+    /// The number of its grenade. Its shape comes from this and stays the same while it drifts.
+    pub id: u32,
     pub pos: Vec2,
     /// Seconds until it is gone.
     pub left: f32,
@@ -280,6 +303,10 @@ pub struct Soldier {
     pub using_secondary: bool,
     /// The FOB gun this soldier mans. It stands in for the guns carried until the soldier leaves it.
     pub mount: Option<emplacements::Mount>,
+    /// The trade of a bot in a match.
+    pub role: roles::Role,
+    /// How far a bot is with what it is about to do: the whistle, the setup of the gun, the glint, the bandage, the charge. 0..1.
+    pub cue: f32,
     /// A grenade in hand in place of a gun, while Space winds it up.
     pub holding: Option<GrenadeKind>,
     /// The grenade Space throws, while the soldier has one.
@@ -295,8 +322,6 @@ pub struct Soldier {
     pub law_aim: f32,
     /// Seconds of blindness left from a flashbang.
     pub flashed: f32,
-    /// Seconds the head has been under water, less while it is out.
-    pub under_water: f32,
     /// The hand signal shown now and the seconds left of it.
     pub signal: squads::Signal,
     pub signal_left: f32,
@@ -308,9 +333,8 @@ pub struct Soldier {
     pub limp: f32,
     /// 0..1, how far a teammate got reviving this dead soldier.
     pub revive: f32,
-    /// Kill-spree points, spent on artillery. See `rules::MAX_SPREE`.
-    pub spree: u32,
-    pub loadout: shop::Loadout,
+    /// What the soldier wears, picked by the player. Only for show.
+    pub look: Look,
     pub kills: u32,
     pub deaths: u32,
     /// Points for the scoreboard: kills, FOB captures and suppressed enemies.
@@ -330,6 +354,10 @@ pub struct Soldier {
 }
 
 impl Soldier {
+    /// His place in his own team. The teams fill in turn, so `id % 2` would treat red and blue differently.
+    pub(crate) fn place(&self) -> usize {
+        self.id.saturating_sub(1) as usize / 2
+    }
     pub fn height(&self) -> f32 {
         if self.prone {
             PRONE_HEIGHT
@@ -445,20 +473,29 @@ pub enum Event {
     WeaponSwitched { id: PlayerId, secondary: bool },
     GrenadeThrown { id: PlayerId, pos: Vec2 },
     GrenadeBounced { pos: Vec2, speed: f32 },
-    Explosion { owner: PlayerId, pos: Vec2 },
+    Explosion { owner: PlayerId, pos: Vec2, kind: Boom },
     Flashbang { pos: Vec2 },
     SmokePopped { pos: Vec2 },
     /// A hand grenade went off under water: no blast, no flash, no cloud, only water thrown up.
     Doused { pos: Vec2, kind: GrenadeKind },
     GunPickedUp { id: PlayerId },
-    /// A team took a FOB.
+    /// A team took a trench.
     Captured { fob: u8, team: Team },
     /// Enough near misses from `by` pinned `victim` down.
     Suppressed { by: PlayerId, victim: PlayerId },
-    /// A spectator called artillery. It lands after `artillery::FALL_SECONDS`.
-    StrikeCalled { pos: Vec2 },
-    StrikeLanded { pos: Vec2 },
+    /// An engineer struck once with the spade or the hammer. `done` when the piece stands.
+    Stroke { id: PlayerId, pos: Vec2, work: engineer::Work, done: bool },
+    /// A bullet or a splinter on a steel plate of the training ground.
+    Plate { pos: Vec2, normal: Vec2 },
+    /// Something of the round kind, see `modes`.
+    Mode(modes::News),
+    /// Something about the dead or the work on the farm, see `horde`.
+    Farm(horde::dead::News),
     RoundOver { winner: Team },
+    /// A bot did something that belongs to its trade.
+    Cue { id: PlayerId, what: roles::Act },
+    /// A bot tells its team about an enemy with a trade.
+    Spotted { by: PlayerId, foe: PlayerId },
 }
 
 /// At the round start soldiers may only aim.
@@ -475,15 +512,22 @@ pub struct Bounds {
     pub target_right: f32,
 }
 
+/// Who watches the round.
+#[derive(Clone, Debug)]
+pub struct Spectator {
+    pub id: PlayerId,
+    pub name: String,
+}
+
 pub struct World {
     pub tick: u64,
     pub map: Map,
     /// Water depth over each column of `map.ground`.
     pub water: Vec<f32>,
-    /// Only in the rail yard.
-    pub train: Option<train::Train>,
-    /// Only at the dam.
-    pub dam: Option<dam::Dam>,
+    /// What everyone did this round.
+    pub tally: tally::Tally,
+    /// The charges of the engineers, and who was called out.
+    pub roles: roles::Book,
     /// The flag each team picked after its round wins. By `Team::index`.
     pub banners: [rules::Banner; 2],
     /// Who may pick the winners' flag now: from a round win until the next round starts.
@@ -492,15 +536,14 @@ pub struct World {
     pub bullets: Vec<Bullet>,
     pub grenades: Vec<Grenade>,
     pub smokes: Vec<Smoke>,
-    pub spectators: Vec<artillery::Spectator>,
-    pub strikes: Vec<artillery::Strike>,
-    /// Seconds until the next stray shell.
-    pub stray_in: f32,
+    pub spectators: Vec<Spectator>,
     /// Houses, chimneys and trees on their way down.
     pub pending: Vec<collapse::Pending>,
     pub drops: Vec<drops::DroppedGun>,
-    /// The fixed guns of the FOBs, `emplacements::COUNT` of them.
+    /// The fixed guns of the trenches, `emplacements::COUNT` of them.
     pub emplacements: Vec<emplacements::Emplacement>,
+    /// What engineers began and did not finish yet.
+    pub sites: Vec<engineer::Site>,
     pub events: Vec<Event>,
     pub bounds: Bounds,
     /// Rounds won this match per team, indexed by `Team::index`.
@@ -509,13 +552,13 @@ pub struct World {
     pub attackers: Team,
     /// Seconds left of the round start, when nobody can move or shoot.
     pub freeze_left: f32,
-    /// Seconds left in the round. Then the team with more round points wins.
+    /// Seconds left in the round. Then the team with more trenches wins.
     pub round_left: f32,
-    /// Red and Blue round points, from holding more FOBs than the enemy. `rules::ROUND_POINTS` wins the round.
+    /// Seconds in which Red and Blue held more trenches than the other. They decide a round that ends even.
     pub round_points: [f32; 2],
-    /// Who holds each FOB, left to right: 1 Red, -1 Blue, between while it changes hands.
+    /// Who holds each trench, left to right: 1 Red, -1 Blue, between while it changes hands.
     pub territory: [f32; rules::FOBS],
-    /// The team that last took each FOB, until the enemy makes it neutral.
+    /// The team that last took each trench, until the enemy makes it neutral.
     pub taken: [Option<Team>; rules::FOBS],
     /// Seconds left of the pause after a round. 0 = the round runs.
     pub round_over_in: f32,
@@ -523,23 +566,50 @@ pub struct World {
     pub next_id: u32,
     pub bot_brains: std::collections::HashMap<PlayerId, bots::Brain>,
     pub squads: Vec<squads::Squad>,
+    pub calls: calls::Calls,
     /// Where a soldier can hide, for the bots.
     pub cover: squads::Cover,
+    /// What the bots of each team plan together.
+    pub wits: wits::Wits,
+    /// What each team's bots are up to, by `Team::index`.
+    pub fronts: [trench::Front; 2],
     /// Soldier poses of the last ticks, oldest first, for lag compensation.
     pub history: std::collections::VecDeque<(u64, Vec<combat::Pose>)>,
+    /// Only in the co-op waves. It replaces the rules of the rounds.
+    pub horde: Option<Box<horde::Horde>>,
+    pub host: horde::Host,
+    /// The kind of this round and how it stands.
+    pub play: modes::Play,
+    /// The vote for the next round, during the break.
+    pub ballot: Option<modes::vote::Ballot>,
+    /// Only on the training ground. It replaces the rules of the rounds.
+    pub drill: Option<Box<drill::Drill>>,
+    /// The first battle of a new player: bullets hurt people only half.
+    pub gentle: bool,
 }
 
 impl World {
+    pub fn add_spectator(&mut self, name: &str) -> PlayerId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.spectators.push(Spectator { id, name: name.to_string() });
+        id
+    }
+
+    pub fn spectator(&self, id: PlayerId) -> Option<&Spectator> {
+        self.spectators.iter().find(|s| s.id == id)
+    }
+
     pub fn new(seed: u64) -> World {
         let map = Map::generate(seed);
         let guns = emplacements::build(&map);
         let bounds = Bounds { left: 0.0, right: map.width, target_left: 0.0, target_right: map.width };
         let rng = fastrand::Rng::with_seed(seed);
-        World {
+        let mut world = World {
             tick: 0,
             water: water::initial_depth(&map),
-            train: map.track.map(|_| train::Train::default()),
-            dam: dam::of(&map),
+            tally: tally::Tally::default(),
+            roles: roles::Book::default(),
             banners: Default::default(),
             maker: None,
             map,
@@ -548,11 +618,10 @@ impl World {
             grenades: Vec::new(),
             smokes: Vec::new(),
             spectators: Vec::new(),
-            strikes: Vec::new(),
-            stray_in: artillery::FIRST_STRAY,
             pending: Vec::new(),
             drops: Vec::new(),
             emplacements: guns,
+            sites: Vec::new(),
             events: Vec::new(),
             bounds,
             score: [0, 0],
@@ -567,9 +636,37 @@ impl World {
             next_id: 1,
             bot_brains: std::collections::HashMap::new(),
             squads: Vec::new(),
+            calls: calls::Calls::default(),
             cover: squads::Cover::default(),
+            wits: Default::default(),
+            fronts: Default::default(),
             history: std::collections::VecDeque::new(),
+            horde: None,
+            host: horde::Host::default(),
+            play: modes::Play::default(),
+            ballot: None,
+            drill: None,
+            gentle: false,
+        };
+        if !horde::here(seed) && !drill::here(seed) {
+            modes::line_up(&mut world);
         }
+        world
+    }
+
+    /// The farm and the training ground have rules of their own: no rounds, FOBs or points.
+    pub fn scripted(&self) -> bool {
+        self.horde.is_some() || self.drill.is_some()
+    }
+
+    /// Bots shoot later and wider, and their bullets hurt people only half.
+    pub fn easy(&self) -> bool {
+        self.gentle
+    }
+
+    /// The round is over and both teams stand at the flag where it was won.
+    pub fn staged(&self) -> bool {
+        self.round_over_in > 0.0 && self.tally.gathered
     }
 
     pub fn soldier(&self, id: PlayerId) -> Option<&Soldier> {
@@ -586,7 +683,7 @@ impl World {
         self.next_id += 1;
         let reds = self.soldiers.iter().filter(|s| s.team == Team::Red).count();
         let team = if reds * 2 <= self.soldiers.len() { Team::Red } else { Team::Blue };
-        let loadout = if is_bot { shop::bot_loadout(id) } else { shop::Loadout::default() };
+        let look = if is_bot { Look::bot(id) } else { Look::default() };
         let pistol = WeaponState::new(WeaponKind::Pistol);
         self.soldiers.push(Soldier {
             id,
@@ -623,6 +720,8 @@ impl World {
             secondary: pistol,
             using_secondary: true,
             mount: None,
+            role: roles::Role::Rifleman,
+            cue: 0.0,
             holding: None,
             nade: GrenadeKind::Frag,
             grenades: [0; 3],
@@ -631,15 +730,13 @@ impl World {
             grenade_charge: 0.0,
             law_aim: 0.0,
             flashed: 0.0,
-            under_water: 0.0,
             signal: squads::Signal::None,
             signal_left: 0.0,
             waited: 0.0,
             bleed: 0.0,
             limp: 0.0,
             revive: 0.0,
-            spree: 0,
-            loadout,
+            look,
             kills: 0,
             deaths: 0,
             score: 0,
@@ -665,19 +762,18 @@ impl World {
         }
     }
 
-    /// Moves the train and the flood on for the tick between two snapshots.
-    pub fn coast(&mut self) {
-        if self.freeze_left <= 0.0 && self.round_over_in <= 0.0 {
-            train::advance(self, DT);
-            dam::advance(self, DT);
-        }
-    }
-
     /// Advances the game by one tick of `DT` seconds.
     pub fn step(&mut self) {
         self.events.clear();
         rules::update(self);
+        if self.staged() {
+            tally::stand(self);
+            self.tick += 1;
+            return;
+        }
         bots::think(self);
+        horde::steer(self);
+        drill::steer(self);
         if self.freeze_left > 0.0 {
             for s in &mut self.soldiers {
                 s.input = frozen(s.input);
@@ -687,20 +783,23 @@ impl World {
             s.fire_locked &= s.input.fire;
             s.input.fire &= !s.fire_locked;
         }
-        train::step(self);
         movement::step(self);
         combat::step(self);
         melee::step(self);
         grenades::step(self);
-        artillery::step(self);
+        engineer::step(self);
         collapse::step(self);
         water::update(self);
-        dam::step(self);
         drops::step(self);
         emplacements::step(self);
+        calls::step(self);
+        roles::step(self);
         for s in &mut self.soldiers {
             s.prev_input = s.input;
         }
+        horde::update(self);
+        drill::update(self);
+        tally::step(self);
         self.tick += 1;
     }
 }

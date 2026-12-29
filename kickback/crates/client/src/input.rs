@@ -3,15 +3,15 @@ use bevy::{
     window::{CursorOptions, PrimaryWindow},
 };
 use kickback_sim::{
-    Input, artillery,
+    Input, WeaponKind,
+    engineer::Work,
     net::ClientMsg,
-    rules::STRIKE_COST,
     squads::{self, Order, OrderKind},
 };
 
 use crate::{
     LocalPlayer, Sim, TickSet,
-    camera::{CursorWorld, FreeLook, ViewWidth},
+    camera::CursorWorld,
     net_client::{NetStatus, ToServer},
 };
 
@@ -19,9 +19,62 @@ pub struct InputPlugin;
 
 impl Plugin for InputPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, hide_cursor)
+        app.init_resource::<Toolbox>()
+            .init_resource::<Taps>()
+            .add_systems(Startup, hide_cursor)
+            .add_systems(PreUpdate, catch_taps.after(bevy::input::InputSystems).after(crate::menu::swallow_input))
             .add_systems(FixedUpdate, send_input.in_set(TickSet::Input))
-            .add_systems(Update, (spectate, call_strike, give_order));
+            .add_systems(Update, (give_order, pick_work));
+    }
+}
+
+/// Keys and buttons that went down since the last tick. Without them a tap between two ticks would do nothing.
+#[derive(Resource, Default)]
+struct Taps {
+    keys: Vec<KeyCode>,
+    mouse: Vec<MouseButton>,
+    /// Seconds a click still waits for a gun that is not ready yet.
+    click: f32,
+}
+
+/// A click this long before the gun is ready again still fires it.
+const EARLY_CLICK: f32 = 0.14;
+
+fn catch_taps(keys: Res<ButtonInput<KeyCode>>, mouse: Res<ButtonInput<MouseButton>>, mut taps: ResMut<Taps>) {
+    taps.keys.extend(keys.get_just_pressed());
+    taps.mouse.extend(mouse.get_just_pressed());
+}
+
+/// What the tools in hand build.
+#[derive(Resource, Default)]
+pub struct Toolbox(pub Work);
+
+/// The number keys pick the work while the tools are in hand. The press that took them out does not count.
+fn pick_work(
+    keys: Res<ButtonInput<KeyCode>>,
+    me: Res<LocalPlayer>,
+    sim: Res<Sim>,
+    mut toolbox: ResMut<Toolbox>,
+    mut had: Local<bool>,
+    #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
+    #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
+) {
+    const DIGITS: [KeyCode; Work::ALL.len()] = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3];
+    #[allow(unused_mut)]
+    let mut has = sim.0.soldier(me.0).is_some_and(|s| s.alive && s.held().kind == WeaponKind::Tools);
+    #[cfg(feature = "menu")]
+    {
+        has &= !menu.0;
+    }
+    #[cfg(feature = "shop_ui")]
+    {
+        has &= !shop.0;
+    }
+    if std::mem::replace(&mut *had, has)
+        && has
+        && let Some(n) = DIGITS.iter().position(|&k| keys.just_pressed(k))
+    {
+        toolbox.0 = Work::ALL[n];
     }
 }
 
@@ -36,11 +89,15 @@ fn send_input(
     cursor: Res<CursorWorld>,
     me: Res<LocalPlayer>,
     mut sim: ResMut<Sim>,
+    toolbox: Res<Toolbox>,
+    mut taps: ResMut<Taps>,
     #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
     #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
     #[cfg(feature = "shop_ui")] shop_buttons: Query<&bevy::picking::hover::Hovered, With<crate::shop_ui::ShopButton>>,
     #[cfg(feature = "scoreboard")] board: Res<crate::scoreboard::ScoreboardOpen>,
+    (wheel, map): (Res<crate::calls::WheelOpen>, Res<crate::tacmap::MapOpen>),
 ) {
+    let (tapped, clicked) = (std::mem::take(&mut taps.keys), std::mem::take(&mut taps.mouse));
     #[cfg(feature = "menu")]
     if menu.0 {
         sim.0.set_input(me.0, Input { aim: cursor.0, ..default() });
@@ -51,8 +108,9 @@ fn send_input(
         sim.0.set_input(me.0, Input { aim: cursor.0, ..default() });
         return;
     }
+    // The mouse and the number keys pick support while the radio wheel is open.
     #[allow(unused_mut)]
-    let mut overlay = false;
+    let mut overlay = wheel.0 || map.0;
     #[cfg(feature = "shop_ui")]
     {
         // The loadout opens on death. A click that misses its buttons still respawns.
@@ -63,84 +121,47 @@ fn send_input(
     {
         overlay |= board.0;
     }
-    let any = |codes: &[KeyCode]| keys.any_pressed(codes.iter().copied());
-    let number = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5].iter().position(|&k| keys.pressed(k)).map_or(0, |i| i as u8 + 1);
+    let on = |code: KeyCode| keys.pressed(code) || tapped.contains(&code);
+    let button = |b: MouseButton| mouse.pressed(b) || clicked.contains(&b);
+    let any = |codes: &[KeyCode]| codes.iter().any(|&k| on(k));
+    let number = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5].iter().position(|&k| on(k)).map_or(0, |i| i as u8 + 1);
+    let tools = sim.0.soldier(me.0).is_some_and(|s| s.held().kind == WeaponKind::Tools);
+    // A gun that fires once per click takes an early click along until it is ready.
+    let wait = sim.0.soldier(me.0).filter(|s| s.alive && !s.held().stats().automatic).map_or(0.0, |s| s.held().cooldown);
+    taps.click = if clicked.contains(&MouseButton::Left) { EARLY_CLICK } else { (taps.click - kickback_sim::DT).max(0.0) };
+    let early = taps.click > 0.0;
+    let fire = if early && wait > kickback_sim::DT {
+        false
+    } else if early {
+        taps.click = 0.0;
+        true
+    } else {
+        button(MouseButton::Left)
+    };
     let input = Input {
         move_x: keys.pressed(KeyCode::KeyD) as i8 - keys.pressed(KeyCode::KeyA) as i8,
-        jump: keys.pressed(KeyCode::KeyW),
+        jump: on(KeyCode::KeyW),
         crouch: any(&[KeyCode::KeyS, KeyCode::ControlLeft, KeyCode::ControlRight]),
-        fire: mouse.pressed(MouseButton::Left) && !overlay,
-        reload: keys.pressed(KeyCode::KeyR),
-        prone: keys.pressed(KeyCode::KeyX),
+        fire: fire && !overlay,
+        reload: on(KeyCode::KeyR),
+        prone: on(KeyCode::KeyX),
         sprint: any(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
-        aim_down: mouse.pressed(MouseButton::Right) && !overlay,
-        switch_weapon: keys.pressed(KeyCode::KeyQ),
-        // The buy menu uses the number keys itself.
-        select: if overlay { 0 } else { number },
-        use_key: keys.pressed(KeyCode::KeyE),
-        // A tap shorter than a slow frame counts too.
-        throw: (keys.pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Space)) && !overlay,
-        melee: keys.pressed(KeyCode::KeyV) && !overlay,
+        aim_down: button(MouseButton::Right) && !overlay,
+        switch_weapon: on(KeyCode::KeyQ),
+        // The buy menu, the tools and the vote use the number keys themselves.
+        select: if overlay || tools || sim.0.ballot.is_some() { 0 } else { number },
+        work: toolbox.0,
+        use_key: on(KeyCode::KeyE),
+        throw: on(KeyCode::Space) && !overlay,
+        melee: on(KeyCode::KeyV) && !overlay,
         aim: cursor.0,
     };
     sim.0.set_input(me.0, input);
 }
 
-/// Spectators fly the camera with A D W S, faster with Shift, and call artillery with a click.
-fn spectate(
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    time: Res<Time>,
-    cursor: Res<CursorWorld>,
-    me: Res<LocalPlayer>,
-    sim: Res<Sim>,
-    view: Res<ViewWidth>,
-    mut free: ResMut<FreeLook>,
-    mut out: MessageWriter<ToServer>,
-    #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
-) {
-    let Some(spectator) = sim.0.spectator(me.0) else {
-        free.0 = None;
-        return;
-    };
-    let map = &sim.0.map;
-    let at = free.0.get_or_insert_with(|| Vec2::new(map.width * 0.5, map.ground_height(map.width * 0.5) + 200.0));
-    #[cfg(feature = "menu")]
-    if menu.0 {
-        return;
-    }
-    let axis = |plus: [KeyCode; 2], minus: [KeyCode; 2]| keys.any_pressed(plus) as i8 as f32 - keys.any_pressed(minus) as i8 as f32;
-    let dir = Vec2::new(axis([KeyCode::KeyD, KeyCode::ArrowRight], [KeyCode::KeyA, KeyCode::ArrowLeft]), axis([KeyCode::KeyW, KeyCode::ArrowUp], [KeyCode::KeyS, KeyCode::ArrowDown]));
-    let speed = view.0 * if keys.pressed(KeyCode::ShiftLeft) { 2.0 } else { 0.8 };
-    *at += dir * speed * time.delta_secs();
-    *at = at.clamp(Vec2::ZERO, Vec2::new(map.width, 4000.0));
-    if mouse.just_pressed(MouseButton::Left) && spectator.strike_in <= 0.0 {
-        out.write(ToServer(ClientMsg::Strike { x: cursor.0.x }));
-    }
-}
-
-/// T calls an artillery strike at the cursor for spree points.
-fn call_strike(
-    keys: Res<ButtonInput<KeyCode>>,
-    cursor: Res<CursorWorld>,
-    me: Res<LocalPlayer>,
-    mut sim: ResMut<Sim>,
-    online: Option<Res<NetStatus>>,
-    mut out: MessageWriter<ToServer>,
-) {
-    if !keys.just_pressed(KeyCode::KeyT) || !sim.0.soldier(me.0).is_some_and(|s| s.alive && s.spree >= STRIKE_COST) {
-        return;
-    }
-    if online.is_some() {
-        out.write(ToServer(ClientMsg::Strike { x: cursor.0.x }));
-    } else {
-        artillery::call(&mut sim.0, me.0, cursor.0.x);
-    }
-}
-
 /// The keys of the squad orders.
-pub const ORDER_KEYS: [(OrderKind, KeyCode, &str, &str); 3] =
-    [(OrderKind::Follow, KeyCode::KeyZ, "Z", "FOLLOW"), (OrderKind::Hold, KeyCode::KeyC, "C", "HOLD"), (OrderKind::Attack, KeyCode::KeyG, "G", "ATTACK")];
+pub const ORDER_KEYS: [(OrderKind, KeyCode, crate::pad::Act, &str); 3] =
+    [(OrderKind::Follow, KeyCode::KeyZ, crate::pad::Act::Follow, "FOLLOW"), (OrderKind::Hold, KeyCode::KeyC, crate::pad::Act::Hold, "HOLD"), (OrderKind::Attack, KeyCode::KeyG, crate::pad::Act::Attack, "ATTACK")];
 /// The same order this close to the last one takes it back.
 const SAME_PLACE: f32 = 160.0;
 

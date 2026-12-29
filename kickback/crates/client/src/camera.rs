@@ -12,9 +12,11 @@ use kickback_sim::{Event, PlayerId};
 
 use crate::{
     LocalPlayer, PrevPositions, Sim, SimEvent,
-    graphics::Graphics,
+    graphics::{Graphics, Sharpness},
     lerp_pos,
     progress::{Award, AwardKind},
+    replay::Theater,
+    spectate::Eye,
 };
 
 const LOOK_AHEAD: f32 = 0.38;
@@ -22,23 +24,22 @@ const LOOK_AHEAD: f32 = 0.38;
 const AIM_LOOK: f32 = 0.22;
 const AIM_ZOOM: f32 = 0.08;
 /// The camera never shows the ground below this height.
-const LOWEST_VIEW: f32 = 60.0;
+pub(crate) const LOWEST_VIEW: f32 = -60.0;
 /// The followed soldier stands this share of the view height under the centre: more battlefield, less earth.
-const FRAME_UP: f32 = 0.2;
+const FRAME_UP: f32 = 0.12;
 const FOLLOW_RATE: f32 = 9.0;
 const SHAKE_DECAY: f32 = 1.5;
 const SHAKE_OFFSET: f32 = 30.0;
 const SHAKE_ANGLE: f32 = 0.035;
+/// A shove swings the view out and back like a spring: how fast it swings and how fast that dies, per second.
+/// Between two shots of a rifle the target stands still again.
+const PUNCH_SWING: f32 = 34.0;
+const PUNCH_FADE: f32 = 13.0;
+/// The view never swings out farther than this.
+const PUNCH_MOST: f32 = 60.0;
 const SWITCH_SECS: f32 = 1.5;
-/// How much wider the view gets at the height of an artillery strike.
-const BLAST_PULL: f32 = 0.9;
-/// Seconds the camera stays where you died, before it moves to your killer or a teammate.
-const DEATH_HOLD: f32 = 1.3;
-/// Seconds the camera then stays on your killer before it moves to a teammate.
-const KILL_CAM: f32 = 3.0;
-/// While dead, the camera glides to a new target this slowly instead of jumping.
-const GLIDE_RATE: f32 = 3.0;
-const GLIDE_SECS: f32 = 1.4;
+/// A directed view farther away than this is cut to, not flown to.
+const CUT_FROM: f32 = 1500.0;
 /// A new life starts this much closer in, and the view settles back out over `ARRIVE_SECONDS`.
 const ARRIVE_ZOOM: f32 = 0.12;
 const ARRIVE_SECONDS: f32 = 0.9;
@@ -59,7 +60,7 @@ pub struct MainCamera;
 pub struct ViewWidth(pub f32);
 
 impl ViewWidth {
-    pub const MIN: f32 = 1200.0;
+    pub const MIN: f32 = 1500.0;
     pub const MAX: f32 = 3400.0;
 
     fn load() -> ViewWidth {
@@ -86,18 +87,27 @@ struct ScreenImage;
 #[derive(Resource, Default)]
 pub struct Shake {
     pub trauma: f32,
-    /// Seconds into an artillery strike, which pulls the camera back to show it. `None` otherwise.
-    pub blast: Option<f32>,
-    /// A blast shoves the view away from it, then it springs back.
-    punch: Vec2,
-    punch_age: f32,
+    /// Where a shove has the view now, and how fast it moves.
+    swing: Vec2,
+    speed: Vec2,
+    /// Where the camera would stand without any of this. The mouse aims from there, so no kick moves the aim.
+    still: Vec2,
 }
 
 impl Shake {
+    /// Moves the view out by about `shove` and lets it spring back. It starts to move, it never jumps.
     pub fn punch(&mut self, shove: Vec2) {
-        // Adds to what is left of the last shove, so small kicks do not cut off a blast.
-        self.punch = self.punch * (-self.punch_age * 7.0).exp() + shove;
-        self.punch_age = 0.0;
+        self.speed += shove * PUNCH_SWING * 1.5;
+    }
+
+    fn spring(&mut self, dt: f32) {
+        // Small steps, or a slow frame would make the spring swing up instead of down.
+        let steps = (dt / 0.004).ceil().min(25.0);
+        let h = dt.min(0.1) / steps.max(1.0);
+        for _ in 0..steps as u32 {
+            self.speed -= (self.swing * PUNCH_SWING * PUNCH_SWING + self.speed * 2.0 * PUNCH_FADE) * h;
+            self.swing = (self.swing + self.speed * h).clamp_length_max(PUNCH_MOST);
+        }
     }
 }
 
@@ -138,6 +148,7 @@ impl Plugin for CameraPlugin {
             .insert_resource(ViewWidth::load())
             .init_resource::<CursorWorld>()
             .init_resource::<FreeLook>()
+            .init_resource::<Stage>()
             .add_systems(Startup, spawn_camera)
             .add_systems(PreUpdate, (fit_render_size, update_cursor_world).chain())
             .add_systems(PreUpdate, set_quality.run_if(resource_changed::<Graphics>))
@@ -196,7 +207,7 @@ fn set_quality(graphics: Res<Graphics>, camera: Single<Entity, With<MainCamera>>
 
 fn fit_render_size(
     window: Option<Single<&Window, With<PrimaryWindow>>>,
-    graphics: Res<Graphics>,
+    (graphics, sharp): (Res<Graphics>, Res<Sharpness>),
     mut images: ResMut<Assets<Image>>,
     mut main: Single<&mut RenderTarget, With<MainCamera>>,
     mut screen: Single<&mut Sprite, With<ScreenImage>>,
@@ -204,7 +215,7 @@ fn fit_render_size(
 ) {
     let Some(window) = window else { return };
     let physical = window.physical_size().as_vec2();
-    let size = (physical * (graphics.render_width() / physical.x).min(1.0)).round().as_uvec2().max(UVec2::ONE);
+    let size = (physical * (graphics.render_width() * sharp.0 / physical.x).min(1.0)).round().as_uvec2().max(UVec2::ONE);
     if screen.custom_size != Some(window.size()) {
         screen.custom_size = Some(window.size());
     }
@@ -217,16 +228,21 @@ fn fit_render_size(
     screen.image = image;
 }
 
-// Runs in PreUpdate with last frame's camera, so it matches what is on screen.
+// Runs in PreUpdate with last frame's camera, so it matches what is on screen, but without the shake.
 fn update_cursor_world(
     mut cursor: ResMut<CursorWorld>,
     window: Single<&Window, With<PrimaryWindow>>,
-    camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
+    camera: Single<&Camera, With<MainCamera>>,
+    (pad, wheel, shake): (Res<crate::pad::PadAim>, Res<crate::calls::WheelOpen>, Res<Shake>),
 ) {
-    let (camera, transform) = *camera;
+    // The mouse chooses a word on the wheel: the soldier goes on aiming where it did.
+    if wheel.0 {
+        return;
+    }
+    let still = GlobalTransform::from_translation(shake.still.extend(0.0));
     let Some(view) = camera.logical_viewport_size() else { return };
-    if let Some(pos) = window.cursor_position()
-        && let Ok(world) = camera.viewport_to_world_2d(transform, pos * view / window.size())
+    if let Some(pos) = pad.pointer(&window)
+        && let Ok(world) = camera.viewport_to_world_2d(&still, pos * view / window.size())
     {
         cursor.0 = world;
     }
@@ -271,6 +287,10 @@ fn wheel_zoom(
     }
 }
 
+/// Where the game itself points the camera: the middle, the width, and true for a cut. The end of a round uses it.
+#[derive(Resource, Default)]
+pub struct Stage(pub Option<(Vec2, f32, bool)>);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn follow(
     sim: Res<Sim>,
@@ -280,8 +300,8 @@ pub(crate) fn follow(
     fixed: Res<Time<Fixed>>,
     time: Res<Time>,
     mut shake: ResMut<Shake>,
-    (view, settings): (Res<ViewWidth>, Res<crate::settings::Settings>),
-    free: Res<FreeLook>,
+    (view, settings, pad): (Res<ViewWidth>, Res<crate::settings::Settings>, Res<crate::pad::PadAim>),
+    (theater, eye, stage): (Res<Theater>, Res<Eye>, Res<Stage>),
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     mut camera: Single<&mut Transform, With<MainCamera>>,
     mut projection: Single<&mut Projection, With<MainCamera>>,
@@ -291,36 +311,28 @@ pub(crate) fn follow(
     mut drama: Local<Drama>,
 ) {
     let (focus, look) = &mut *aim;
-    let Drama { killer, round_pull, dead_for, watching, glide, ads, arrive } = &mut *drama;
+    let Drama { round_pull, ads, arrive, wide, cut, filmed } = &mut *drama;
     *arrive = (*arrive - time.delta_secs() / ARRIVE_SECONDS).max(0.0);
     // Aiming down the sights leans the view out toward the cursor and closes in a little.
     let aiming = sim.0.soldier(me.0).is_some_and(|s| s.alive && s.aiming);
     ads.smooth_nudge(&if aiming { 1.0 } else { 0.0 }, 8.0, time.delta_secs());
     for SimEvent(event) in events.read() {
-        if let Event::Killed { victim, killer: Some(by), .. } = *event
-            && victim == me.0
-            && by != me.0
-        {
-            *killer = Some((by, 0.0));
-        }
         // A cut to the new life, not a race across the map.
         if matches!(event, Event::Spawned { id, .. } if *id == me.0) {
             *focus = None;
             *arrive = 1.0;
+            cut.2 = 0.0;
         }
     }
-    *killer = killer.map(|(id, t)| (id, t + time.delta_secs())).filter(|&(id, t)| {
-        t < DEATH_HOLD + KILL_CAM && sim.0.soldier(me.0).is_some_and(|s| !s.alive) && sim.0.soldier(id).is_some_and(|s| s.alive)
-    });
-    let dead = sim.0.soldier(me.0).is_some_and(|s| !s.alive);
-    *dead_for = if dead { *dead_for + time.delta_secs() } else { 0.0 };
     let width = width.get_or_insert(view.0);
     width.smooth_nudge(&view.0, 10.0, time.delta_secs());
-    let width = *width;
+    let farm = sim.0.horde.is_some();
+    wide.smooth_nudge(&if farm { 0.2f32 } else { 0.0 }, 1.2, time.delta_secs());
+    let width = *width * (1.0 + *wide);
     // Look-ahead uses the cursor's screen offset, not its world point, so the camera
     // does not chase its own movement.
     if let Some(window) = &window
-        && let Some(px) = window.cursor_position()
+        && let Some(px) = pad.pointer(window)
     {
         let half = window.size() / 2.0;
         let offset = (px - half) * (width / window.width());
@@ -328,47 +340,32 @@ pub(crate) fn follow(
     }
 
     let id = action.and_then(|a| a.target).unwrap_or(me.0);
-    // The dead first stay where they fell, then see who got them, then a living teammate.
-    let watched = sim.0.soldier(id).and_then(|me| {
-        Some(me)
-            .filter(|s| s.alive || *dead_for < DEATH_HOLD)
-            .or_else(|| killer.and_then(|(k, _)| sim.0.soldier(k)))
-            .or_else(|| sim.0.soldiers.iter().find(|s| s.alive && s.team == me.team))
-    });
-    let now_watching = watched.map(|s| s.id);
-    if dead && watching.is_some() && now_watching != *watching {
-        *glide = GLIDE_SECS;
-    }
-    *watching = now_watching;
-    *glide = if dead { (*glide - time.delta_secs()).max(0.0) } else { 0.0 };
-    let rate = if *glide > 0.0 { GLIDE_RATE } else { FOLLOW_RATE };
     let aspect = window.as_ref().map_or(16.0 / 9.0, |w| w.width() / w.height());
-    let spectating = sim.0.spectator(me.0).and(free.0);
-    let watched = watched.map(|s| lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction()) + *look + Vec2::Y * FRAME_UP * width / aspect);
-    if let Some(target) = spectating.or(watched) {
+    let watched = sim.0.soldier(id).map(|s| lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction()) + *look + Vec2::Y * FRAME_UP * width / aspect);
+    if let Some(target) = watched.or(eye.look.map(|l| l.0)) {
         match focus.as_mut() {
-            Some(f) => f.smooth_nudge(&target, rate, time.delta_secs()),
+            Some(f) => f.smooth_nudge(&target, FOLLOW_RATE, time.delta_secs()),
             None => *focus = Some(target),
         }
     }
     let Some(mut center) = *focus else { return };
-    // Out fast, hold while the cloud rises, then ease back in.
-    let pull = shake.blast.map_or(0.0, |t| {
-        if t < 0.5 {
-            1.0 - (1.0 - t / 0.5).powi(3)
-        } else {
-            1.0 - ((t - 3.0) / 3.5).clamp(0.0, 1.0).powi(2)
-        }
-    });
-    shake.blast = shake.blast.map(|t| t + time.delta_secs()).filter(|&t| t < 6.5);
-    // The ground keeps rumbling while the cloud climbs.
-    if let Some(t) = shake.blast {
-        shake.trauma = shake.trauma.max(0.75 * (1.0 - t / 3.5));
-    }
     round_pull.smooth_nudge(&if sim.0.round_over_in > 0.0 { 1.0 } else { 0.0 }, 1.5, time.delta_secs());
-    // The kill cam leans in on the killer.
-    let kill_cam = if killer.is_some() && *dead_for >= DEATH_HOLD { -0.15 } else { 0.0 };
-    let scale = 1.0 + BLAST_PULL * pull + ROUND_PULL * *round_pull + kill_cam - AIM_ZOOM * *ads - ARRIVE_ZOOM * arrive.powi(2);
+    let scale = 1.0 + ROUND_PULL * *round_pull - AIM_ZOOM * *ads - ARRIVE_ZOOM * arrive.powi(2);
+    // A film, then what the spectator or the dead player watches.
+    let film = theater.now.as_ref().map(|f| (f.look.at, f.look.width, true));
+    let watch = || eye.look.map(|(at, width)| (at, width, *filmed || sim.0.spectator(me.0).is_some() || center.distance(at) > CUT_FROM));
+    let directed = film.or(stage.0).or_else(watch);
+    if *filmed && directed.is_none() {
+        cut.2 = 0.0;
+    }
+    *filmed = film.is_some();
+    match directed {
+        Some((at, wide, jump)) => *cut = (at, wide, if jump { 1.0 } else { (cut.2 + time.delta_secs() / 1.2).min(1.0) }),
+        None => cut.2 = (cut.2 - time.delta_secs() / 0.9).max(0.0),
+    }
+    let away = cut.2 * cut.2 * (3.0 - 2.0 * cut.2);
+    center = center.lerp(cut.0, away);
+    let scale = scale + (cut.1 / width - scale) * away;
     if let Projection::Orthographic(o) = &mut **projection {
         o.scale = scale;
         o.scaling_mode = ScalingMode::FixedHorizontal { viewport_width: width };
@@ -378,9 +375,9 @@ pub(crate) fn follow(
     shake.trauma = (shake.trauma.min(1.0) - SHAKE_DECAY * time.delta_secs()).max(0.0);
     let amount = shake.trauma * shake.trauma * settings.shake;
     let t = time.elapsed_secs();
-    shake.punch_age += time.delta_secs();
-    let spring = (shake.punch_age * 38.0).cos() * (-shake.punch_age * 7.0).exp();
-    let offset = Vec2::new(noise(t, 0.0), noise(t, 7.3)) * SHAKE_OFFSET * amount + shake.punch * spring * settings.shake;
+    shake.spring(time.delta_secs());
+    shake.still = center;
+    let offset = Vec2::new(noise(t, 0.0), noise(t, 7.3)) * SHAKE_OFFSET * amount + shake.swing * settings.shake;
 
     camera.translation.x = center.x + offset.x;
     camera.translation.y = center.y + offset.y;
@@ -396,7 +393,25 @@ fn slow_motion(
     mut awards: MessageReader<Award>,
     mut since: Local<Option<f32>>,
     mut stop: Local<f32>,
+    theater: Res<Theater>,
+    online: Option<Res<crate::net_client::NetStatus>>,
 ) {
+    if let Some(film) = &theater.now {
+        (*since, *stop) = (None, 0.0);
+        events.clear();
+        virt.set_relative_speed(film.look.speed);
+        return;
+    }
+    // A server does not slow down with this client, and a frozen client sends it no keys.
+    if online.is_some() {
+        (*since, *stop) = (None, 0.0);
+        events.clear();
+        awards.clear();
+        if virt.relative_speed() != 1.0 {
+            virt.set_relative_speed(1.0);
+        }
+        return;
+    }
     if events.read().any(|SimEvent(e)| matches!(e, Event::RoundOver { .. })) {
         *since = Some(0.0);
     }
@@ -427,17 +442,17 @@ fn slow_motion(
 /// What the camera watches around a death and a round's end.
 #[derive(Default)]
 pub(crate) struct Drama {
-    /// Who killed the local player, and seconds since.
-    killer: Option<(PlayerId, f32)>,
     round_pull: f32,
-    dead_for: f32,
-    watching: Option<PlayerId>,
-    /// Seconds left of a slow glide to a new target.
-    glide: f32,
     /// 0..1, how far into aiming down the sights the view is.
     ads: f32,
     /// 1 at a spawn, down to 0.
     arrive: f32,
+    /// How much wider the picture is on the farm.
+    wide: f32,
+    /// What a film or a spectator shows, how wide, and 0..1 how far the camera has left the player for it.
+    cut: (Vec2, f32, f32),
+    /// A film was on screen in the last frame.
+    filmed: bool,
 }
 
 /// Smooth noise in -1..1 from sines: a slow sway under a fast rattle.

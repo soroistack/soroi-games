@@ -1,5 +1,5 @@
 //! Things on the field that burn or shine: lamps in rooms and along the road, fire barrels, burning wrecks, the
-//! searchlights on the bases and the parachute flares. Client only, placed from the map seed, so every player sees the
+//! searchlights on the bases. Client only, placed from the map seed, so every player sees the
 //! same ones. Bullets and blasts put lamps out for the rest of the round.
 
 use std::{collections::HashMap, f32::consts::{FRAC_PI_2, PI, TAU}};
@@ -13,7 +13,7 @@ use bevy::{
     shader::ShaderRef,
     sprite_render::{AlphaMode2d, Material2d, Material2dKey, Material2dPipeline, Material2dPlugin},
 };
-use kickback_sim::{Event, map::{Map, Wreck, WreckKind}, place::Place, water::water_at};
+use kickback_sim::{Event, map::{FOB_REACH, Map, WRECK, Wreck}, place::Place, water::water_at};
 
 use crate::{
     Scatter, ScatterKind, Sim, SimEvent,
@@ -47,6 +47,7 @@ impl Plugin for FixturesPlugin {
             .init_resource::<Blazes>()
             .init_resource::<RoomFires>()
             .init_resource::<TreeFires>()
+            .init_resource::<SceneFires>()
             .add_systems(Startup, setup)
             .add_systems(Update, (place, stir, draw).chain());
     }
@@ -140,7 +141,14 @@ pub(crate) struct RoomFires(pub Vec<Fire>);
 #[derive(Resource, Default)]
 pub(crate) struct TreeFires(pub Vec<Fire>);
 
-struct Searchlight {
+/// The fire of the farm this frame. `horde::scene` fills it.
+#[derive(Resource, Default)]
+pub(crate) struct SceneFires(pub Vec<Fire>);
+
+/// The two barrels in the yard of the farm.
+const FARM_BARRELS: [f32; 2] = [4315.0, 4765.0];
+
+pub(crate) struct Searchlight {
     at: Vec2,
     /// 1 looks to the right, -1 to the left.
     side: f32,
@@ -255,7 +263,7 @@ fn place(sim: Res<Sim>, mut f: ResMut<Fixtures>, mut blazes: ResMut<Blazes>, mut
     // The fire stays on a wreck that a blast shoved.
     let Fixtures { fires, wrecks, .. } = &mut *f;
     for (was, now) in wrecks.iter().zip(&map.wrecks).filter(|(was, now)| was.foot != now.foot) {
-        let (lo, hi) = (was.foot, was.foot + was.kind.size() * Vec2::new(1.0, 1.5));
+        let (lo, hi) = (was.foot, was.foot + WRECK * Vec2::new(1.0, 1.5));
         for fire in fires.iter_mut().filter(|fire| fire.barrel.is_none() && fire.at.cmpge(lo).all() && fire.at.cmple(hi).all()) {
             fire.at += now.foot - was.foot;
         }
@@ -286,12 +294,11 @@ fn room_lamps(map: &Map, old: &mut Vec<Lamp>) -> Vec<Lamp> {
     lamps
 }
 
-/// Nothing stands or lies within `clear` of x.
+/// Nothing stands or lies within `clear` of x, and no trench line runs there.
 pub(crate) fn open(map: &Map, x: f32, clear: f32) -> bool {
-    let boxes = map.backdrops.iter().chain(&map.bases).chain(&map.covers).chain(&map.wires).chain(&map.bridges).chain(&map.tunnels);
-    let wrecks = map.wrecks.iter().map(|w| (w.foot, w.foot + w.kind.size()));
-    let parked = map.parked.iter().map(|p| (p.foot - Vec2::X * 147.0, p.foot + Vec2::X * 147.0));
-    boxes.copied().chain(wrecks).chain(parked).all(|(lo, hi)| x < lo.x - clear || x > hi.x + clear)
+    let boxes = map.backdrops.iter().chain(&map.bases).chain(&map.covers).chain(&map.wires);
+    let wrecks = map.wrecks.iter().map(|w| (w.foot, w.foot + WRECK));
+    map.fobs.iter().all(|f| (f.x - x).abs() > FOB_REACH + 20.0) && boxes.copied().chain(wrecks).all(|(lo, hi)| x < lo.x - clear || x > hi.x + clear)
 }
 
 fn street_lamps(map: &Map) -> Vec<Lamp> {
@@ -313,10 +320,8 @@ fn street_lamps(map: &Map) -> Vec<Lamp> {
     };
     let share = match place {
         Place::OldTown | Place::Village => 0.85,
-        Place::Bridges => 0.6,
         Place::Hill => 0.4,
-        Place::Dam => 0.5,
-        Place::Trenches | Place::HighRise | Place::Yard => 0.0,
+        Place::Trenches | Place::HighRise | Place::Farm => 0.0,
     };
     for pole in crate::street::poles(map).iter().filter(|p| p.splinters.is_none()) {
         if rng.f32() < share {
@@ -348,37 +353,25 @@ fn fires(map: &Map) -> Vec<Fire> {
         if rng.f32() < 0.34 {
             continue;
         }
-        let long = w.kind.size().x;
+        let long = WRECK.x;
         let at = |x: f32, y: f32| w.foot + Vec2::new(if w.facing > 0.0 { x } else { long - x }, y);
         let seed = rng.f32() * 50.0;
-        match w.kind {
-            WreckKind::Tank => {
-                fires.push(Fire { at: at(24.0, 30.0), size: Vec2::new(66.0, 104.0), seed, light: 560.0, smoke: 760.0, barrel: None });
-                fires.push(Fire { at: at(70.0, 58.0), size: Vec2::new(34.0, 58.0), seed: seed + 3.0, light: 0.0, smoke: 0.0, barrel: None });
-            }
-            WreckKind::Car => {
-                fires.push(Fire { at: at(46.0, 26.0), size: Vec2::new(58.0, 84.0), seed, light: 500.0, smoke: 620.0, barrel: None });
-                fires.push(Fire { at: at(92.0, 18.0), size: Vec2::new(30.0, 48.0), seed: seed + 5.0, light: 0.0, smoke: 0.0, barrel: None });
-            }
+        fires.push(Fire { at: at(46.0, 26.0), size: Vec2::new(58.0, 84.0), seed, light: 500.0, smoke: 620.0, barrel: None });
+        fires.push(Fire { at: at(92.0, 18.0), size: Vec2::new(30.0, 48.0), seed: seed + 5.0, light: 0.0, smoke: 0.0, barrel: None });
+    }
+    if kickback_sim::horde::here(map.seed) {
+        for x in FARM_BARRELS {
+            let ground = Vec2::new(x, map.ground_height(x) - 1.0);
+            fires.push(Fire { at: ground + Vec2::Y * 27.0, size: Vec2::new(24.0, 42.0), seed: rng.f32() * 50.0, light: 360.0, smoke: 0.0, barrel: Some(ground) });
         }
-    }
-    // Barrels to get warm at: in front of both bases, by the FOBs and here and there between.
-    let mut spots = vec![map.bases[0].1.x + 130.0, map.bases[1].0.x - 130.0];
-    for f in &map.fobs {
-        spots.push(f.x + if rng.bool() { 1.0 } else { -1.0 } * (190.0 + rng.f32() * 150.0));
-    }
-    for w in map.fobs.windows(2) {
-        spots.push(w[0].x + (w[1].x - w[0].x) * (0.35 + 0.3 * rng.f32()));
-    }
-    for x in spots {
-        let Some(x) = (0..14).map(|k| x + k as f32 * 22.0).find(|&x| open(map, x, 26.0) && (map.ground_height(x - 12.0) - map.ground_height(x + 12.0)).abs() < 7.0) else { continue };
-        let ground = Vec2::new(x, map.ground_height(x) - 1.0);
-        fires.push(Fire { at: ground + Vec2::Y * 27.0, size: Vec2::new(24.0, 42.0), seed: rng.f32() * 50.0, light: 360.0, smoke: 0.0, barrel: Some(ground) });
     }
     fires
 }
 
 fn searchlights(map: &Map) -> Vec<Searchlight> {
+    if kickback_sim::horde::here(map.seed) || kickback_sim::drill::here(map.seed) {
+        return Vec::new();
+    }
     map.bases
         .iter()
         .zip([1.0, -1.0])
@@ -413,7 +406,7 @@ fn stir(
     weather: Res<Weather>,
     daylight: Res<Daylight>,
     camera: Single<&Transform, With<MainCamera>>,
-    (snapped, trees): (Res<Snapped>, Res<TreeFires>),
+    (snapped, trees, farm): (Res<Snapped>, Res<TreeFires>, Res<SceneFires>),
     mut events: MessageReader<SimEvent>,
     mut scatter: MessageWriter<Scatter>,
     mut blazes: ResMut<Blazes>,
@@ -422,7 +415,7 @@ fn stir(
     let (dt, t) = (time.delta_secs().min(0.05), time.elapsed_secs());
     let map = &sim.0.map;
     let f = &mut *f;
-    let blasts: Vec<Vec2> = events.read().filter_map(|e| if let Event::Explosion { pos, .. } | Event::StrikeLanded { pos } = e.0 { Some(pos) } else { None }).collect();
+    let blasts: Vec<Vec2> = events.read().filter_map(|e| if let Event::Explosion { pos, .. } = e.0 { Some(pos) } else { None }).collect();
     let now: HashMap<u32, Vec2> = sim.0.bullets.iter().map(|b| (b.id, b.pos)).collect();
     let paths: Vec<(Vec2, Vec2)> = now.iter().filter_map(|(id, &to)| f.bullets.get(id).map(|&from| (from, to))).collect();
     f.bullets = now;
@@ -494,7 +487,7 @@ fn stir(
         }
     }
     let center = camera.translation.truncate();
-    for fire in f.fires.iter().chain(&trees.0).filter(|b| b.light > 0.0 && b.at.distance(center) < 1300.0) {
+    for fire in f.fires.iter().chain(&trees.0).chain(&farm.0).filter(|b| b.light > 0.0 && b.at.distance(center) < 1300.0) {
         if fastrand::f32() < dt * fire.size.x * 0.16 {
             let pos = fire.at + Vec2::new(rand(-0.4, 0.4) * fire.size.x, rand(0.2, 0.6) * fire.size.y);
             spawn(&mut f.embers, pos, Vec2::new(rand(-14.0, 14.0), rand(40.0, 110.0)), rand(1.2, 3.4), rand(1.1, 2.4));
@@ -502,7 +495,8 @@ fn stir(
     }
 
     // One flare at a time drifts down over the fight.
-    let wanted = daylight.night > 0.45 || (Place::of(map.seed) == Place::Trenches && daylight.day < 0.5);
+    let calm = sim.0.horde.is_some();
+    let wanted = !calm && daylight.night > 0.45 || (Place::of(map.seed) == Place::Trenches && daylight.day < 0.5);
     if f.flare.is_none() && wanted {
         f.dark -= dt;
         if f.dark <= 0.0 {
@@ -559,7 +553,7 @@ fn stir(
 
 /// Light you can see in the air: rays from a lamp that end where they hit something, faint at the sides and far out.
 #[allow(clippy::too_many_arguments)]
-fn fan(beams: &mut Batch, map: &Map, at: Vec2, angle: f32, half: f32, reach: f32, lens: f32, rays: usize, color: Vec4) {
+pub(crate) fn fan(beams: &mut Batch, map: &Map, at: Vec2, angle: f32, half: f32, reach: f32, lens: f32, rays: usize, color: Vec4) {
     let edge: Vec<(Vec2, Vec2, f32, f32)> = (0..=rays)
         .map(|i| {
             let u = i as f32 / rays as f32 * 2.0 - 1.0;
@@ -588,7 +582,7 @@ fn unit(seed: f32, k: usize) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 fn draw(
-    (f, rooms, trees): (Res<Fixtures>, Res<RoomFires>, Res<TreeFires>),
+    (f, rooms, trees, farm): (Res<Fixtures>, Res<RoomFires>, Res<TreeFires>, Res<SceneFires>),
     sim: Res<Sim>,
     time: Res<Time>,
     weather: Res<Weather>,
@@ -638,7 +632,7 @@ fn draw(
 
     for s in f.searchlights.iter().filter(|s| near(s.at, 2100.0)) {
         let angle = s.aim(t);
-        draw_searchlight(s, angle, &mut props);
+        draw_searchlight(s.at, s.broken, angle, &mut props);
         if s.broken || dark < 0.05 {
             continue;
         }
@@ -653,7 +647,7 @@ fn draw(
 
     // Rain keeps fires low.
     let strong = 1.0 - 0.3 * weather.rain;
-    for b in f.fires.iter().chain(&rooms.0).chain(&trees.0).filter(|b| near(b.at, 800.0)) {
+    for b in f.fires.iter().chain(&rooms.0).chain(&trees.0).chain(&farm.0).filter(|b| near(b.at, 800.0)) {
         let wind = gust(weather.wind, b.at.x, t);
         if let Some(ground) = b.barrel {
             draw_barrel(ground, b.seed, flicker(b.seed, t), &mut props);
@@ -754,17 +748,17 @@ fn draw_lamp(lamp: &Lamp, props: &mut Batch) {
     props.quad([at(-wide, -1.3), at(wide, -1.3), at(wide, 0.3), at(-wide, 0.3)], [[0.5, 0.5]; 4], [lip; 4]);
 }
 
-fn draw_searchlight(s: &Searchlight, angle: f32, props: &mut Batch) {
+pub(crate) fn draw_searchlight(at: Vec2, broken: bool, angle: f32, props: &mut Batch) {
     let (steel, dark) = (srgb(0.26, 0.29, 0.26), srgb(0.12, 0.13, 0.12));
-    let foot = s.at - Vec2::Y * 24.0;
+    let foot = at - Vec2::Y * 24.0;
     for x in [-13.0, 13.0] {
-        props.bar(foot + Vec2::new(x, 0.0), s.at - Vec2::Y * 8.0, 2.6, dark);
+        props.bar(foot + Vec2::new(x, 0.0), at - Vec2::Y * 8.0, 2.6, dark);
     }
-    props.bar(foot, s.at, 3.4, steel);
+    props.bar(foot, at, 3.4, steel);
     let dir = Vec2::from_angle(angle);
     let up = dir.perp();
     // The drum, widening to the lens.
-    let body = |along: f32, half: f32| (s.at + dir * along + up * half, s.at + dir * along - up * half);
+    let body = |along: f32, half: f32| (at + dir * along + up * half, at + dir * along - up * half);
     let ((a, b), (c, d)) = (body(-13.0, 7.0), body(13.0, 12.5));
     props.quad([b, d, c, a], [[0.5, 0.5]; 4], [tone(steel, 0.5), tone(steel, 0.6), tone(steel, 1.3), tone(steel, 1.1)]);
     for k in [-6.0, 1.0, 8.0] {
@@ -772,7 +766,7 @@ fn draw_searchlight(s: &Searchlight, angle: f32, props: &mut Batch) {
         props.streak(p, q, 0.8, dark, dark);
     }
     let (p, q) = body(13.5, 13.0);
-    let lens = if s.broken { dark } else { Vec4::new(0.9, 1.0, 1.0, 1.0) };
+    let lens = if broken { dark } else { Vec4::new(0.9, 1.0, 1.0, 1.0) };
     props.streak(p, q, 2.4, lens, lens);
 }
 

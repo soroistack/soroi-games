@@ -10,7 +10,7 @@
 use glam::Vec2;
 
 use crate::biome::{self, Biome};
-use crate::map::{Map, Material, Part, Platform, TerrainHit, Wreck, WreckKind};
+use crate::map::{Map, Material, Part, Platform, TerrainHit, WRECK, Wreck};
 use crate::{Cause, DT, Event, PlayerId, World};
 
 /// A room gives way when less than this of what holds it up is left.
@@ -140,8 +140,6 @@ pub enum Order {
     Crash(u16),
     /// The tree lies on the ground.
     Lie(u16),
-    /// A bay of the trestle comes down.
-    Bay(u16),
 }
 
 impl Order {
@@ -152,7 +150,6 @@ impl Order {
             Order::Topple(i) => (2, i),
             Order::Crash(i) => (3, i),
             Order::Lie(i) => (4, i),
-            Order::Bay(i) => (5, i),
         };
         TerrainHit { pos: Vec2::ZERO, radius: 0.0, power: (kind * 4096 + i as u32) as f32 }
     }
@@ -168,7 +165,6 @@ impl Order {
             2 => (Order::Topple(i), s.stacks.len()),
             3 => (Order::Crash(i), s.stacks.len()),
             4 => (Order::Lie(i), s.trees.len()),
-            5 => (Order::Bay(i), map.decks.len()),
             _ => return None,
         };
         ((i as usize) < len).then_some(order)
@@ -235,13 +231,19 @@ pub(crate) fn build(map: &mut Map, stacks: &[(f32, f32)]) {
     }
     map.structure = Structure { rooms, heap: vec![0.0; map.ground.len()], ..Default::default() };
     chimneys(map);
+    let mirrored = !one_way(map.seed);
     for &(x, h) in stacks {
-        for x in [x, map.width - x] {
+        for x in [Some(x), mirrored.then_some(map.width - x)].into_iter().flatten() {
             let foot = Vec2::new(x, map.ground_height(x) - 6.0);
             put_stack(map, Stack { foot, size: Vec2::new(46.0, h), room: None, hp: 2.6, dir: 1.0, rest: 0.0, stage: Stage::Standing });
         }
     }
     map.structure.trees = plant(map);
+}
+
+/// Maps made by hand have no mirror.
+fn one_way(seed: u64) -> bool {
+    crate::horde::here(seed) || crate::drill::here(seed)
 }
 
 /// Outer wall blocks stand beside the room, ceiling blocks lie over it.
@@ -262,7 +264,8 @@ fn put_stack(map: &mut Map, s: Stack) {
 
 /// Most lower houses have a chimney on the end of the roof away from the hatch. Both halves of the map get the same.
 fn chimneys(map: &mut Map) {
-    let half = map.buildings.len() / 2;
+    let mirrored = !one_way(map.seed);
+    let half = if mirrored { map.buildings.len() / 2 } else { map.buildings.len() };
     let mut rng = fastrand::Rng::with_seed(map.seed ^ 0xC41A);
     for b in 0..half {
         let (storeys, (lo, hi)) = (map.buildings[b].storeys, map.buildings[b].backdrop);
@@ -278,7 +281,7 @@ fn chimneys(map: &mut Map) {
             (p.building == Some(b as u16) && (c.y - top).abs() < 1.0 && a.x <= x && c.x >= x).then_some(p.part)
         }) else { continue };
         let Part::Room(room) = room else { continue };
-        for (x, shift) in [(x, 0), (map.width - x, half)] {
+        for (x, shift) in [Some((x, 0)), mirrored.then_some((map.width - x, half))].into_iter().flatten() {
             // The mirror also turns the bays round.
             let r = &map.structure.rooms[room as usize];
             let to = &map.buildings[b + shift];
@@ -294,9 +297,9 @@ pub fn spots(map: &Map, rng: &mut fastrand::Rng, every: (f32, f32), clear: f32) 
     let open = |x: f32| {
         let flat = (map.ground_height(x - 15.0) - map.ground_height(x + 15.0)).abs() < 16.0;
         let far = |list: &[(Vec2, Vec2)], clear: f32| list.iter().all(|(lo, hi)| x < lo.x - clear || x > hi.x + clear);
-        let wrecks = map.wrecks.iter().all(|w| x < w.foot.x - 40.0 || x > w.foot.x + w.kind.size().x + 40.0);
+        let wrecks = map.wrecks.iter().all(|w| x < w.foot.x - 40.0 || x > w.foot.x + crate::map::WRECK.x + 40.0);
         let stacks = map.structure.stacks.iter().all(|s| (x - s.foot.x).abs() > 70.0);
-        flat && far(&map.backdrops, clear) && far(&map.bases, clear) && far(&map.covers, 30.0) && far(&map.wires, 30.0) && wrecks && stacks
+        flat && map.fobs.iter().all(|f| (x - f.x).abs() > crate::map::FOB_REACH + 40.0) && far(&map.backdrops, clear) && far(&map.bases, clear) && far(&map.covers, 30.0) && far(&map.wires, 30.0) && wrecks && stacks
     };
     let mut out = Vec::new();
     let mut x = 120.0 + rng.f32() * every.1;
@@ -326,12 +329,8 @@ pub fn pick(map: &Map, rng: &mut fastrand::Rng, x: f32) -> Biome {
 fn plant(map: &Map) -> Vec<Tree> {
     let mut rng = fastrand::Rng::with_seed(map.seed ^ 0x7AEE);
     let mut trees = Vec::new();
-    let valley = crate::place::Place::of(map.seed).valley().map_or(0.0..0.0, |x| x..map.width - x);
-    for x in spots(map, &mut rng, (200.0, 470.0), 60.0) {
-        // Steel and concrete all the way in these valleys.
-        if valley.contains(&x) {
-            continue;
-        }
+    let places = spots(map, &mut rng, (330.0, 700.0), 60.0);
+    for x in places {
         let biome = pick(map, &mut rng, x);
         let kind = match (biome, rng.f32()) {
             (Biome::Autumn, r) if r < 0.55 => TreeKind::Broadleaf,
@@ -454,20 +453,25 @@ impl Map {
             if t.hp > 0.0 {
                 continue;
             }
-            t.dir = if center.x < t.foot.x { 1.0 } else { -1.0 };
-            t.stage = Stage::Falling;
-            let (foot, h, dir) = (t.foot, t.height, t.dir);
-            let (mut rest, met) = self.fall_line(foot, h, dir);
-            if met.is_none() {
-                // It comes to rest along the slope.
-                let end = Vec2::new(foot.x + dir * h * 0.6, self.ground_height(foot.x + dir * h * 0.6));
-                rest = 1.5 - ((end.y - foot.y) / (h * 0.6)).atan();
-            }
-            self.structure.trees[i].rest = rest;
-            self.structure.queue.push((Order::Lie(i as u16), tilt_seconds(h, rest)));
+            let dir = if center.x < t.foot.x { 1.0 } else { -1.0 };
+            self.fell(i, dir);
             changed = true;
         }
         changed
+    }
+
+    pub(crate) fn fell(&mut self, i: usize, dir: f32) {
+        let t = &mut self.structure.trees[i];
+        (t.dir, t.stage) = (dir, Stage::Falling);
+        let (foot, h) = (t.foot, t.height);
+        let (mut rest, met) = self.fall_line(foot, h, dir);
+        if met.is_none() {
+            // It comes to rest along the slope.
+            let end = Vec2::new(foot.x + dir * h * 0.6, self.ground_height(foot.x + dir * h * 0.6));
+            rest = 1.5 - ((end.y - foot.y) / (h * 0.6)).atan();
+        }
+        self.structure.trees[i].rest = rest;
+        self.structure.queue.push((Order::Lie(i as u16), tilt_seconds(h, rest)));
     }
 
     /// Lets every room sag that has too little left to stand on.
@@ -492,7 +496,7 @@ impl Map {
         changed
     }
 
-    fn sag(&mut self, i: u16, seconds: f32) {
+    pub(crate) fn sag(&mut self, i: u16, seconds: f32) {
         for k in self.column(i).collect::<Vec<_>>() {
             let r = &mut self.structure.rooms[k as usize];
             if r.stage == Stage::Standing {
@@ -509,10 +513,6 @@ impl Map {
             Some(Order::Topple(i)) => self.topple(i),
             Some(Order::Crash(i)) => self.crash(i),
             Some(Order::Lie(i)) => self.lie(i),
-            Some(Order::Bay(i)) => {
-                self.decks[i as usize].down = true;
-                true
-            }
             None => false,
         }
     }
@@ -795,12 +795,12 @@ impl Map {
         let mut moved = false;
         for i in 0..self.wrecks.len() {
             let w = self.wrecks[i];
-            let size = w.kind.size();
+            let size = WRECK;
             let near = 1.0 - center.clamp(w.foot, w.foot + size).distance(center) / radius;
             if near <= 0.0 {
                 continue;
             }
-            let push = (w.foot.x + size.x * 0.5 - center.x).signum() * radius * near * if w.kind == WreckKind::Car { 0.4 } else { 0.08 };
+            let push = (w.foot.x + size.x * 0.5 - center.x).signum() * radius * near * 0.4;
             let x = (w.foot.x + push).round();
             let foot = Vec2::new(x, self.ground_height(x + 14.0).min(self.ground_height(x + size.x - 14.0)));
             let part = Part::Wreck(i as u16);
@@ -891,7 +891,7 @@ fn bury(world: &mut World, p: &Pending) {
             let end = t.foot.x + t.dir * t.height * t.rest.sin();
             (t.foot.x.min(end), t.foot.x.max(end), f32::MIN, t.foot.y + 50.0, 45.0)
         }
-        Order::Drop(_) | Order::Topple(_) | Order::Bay(_) => return,
+        Order::Drop(_) | Order::Topple(_) => return,
     };
     for i in 0..world.soldiers.len() {
         let s = &mut world.soldiers[i];
@@ -954,7 +954,7 @@ mod tests {
 
     #[test]
     fn a_house_hit_at_the_foot_falls_over_who_stayed_and_every_client_gets_the_same_ruin() {
-        let mut w = World::new(1);
+        let mut w = World::new(3);
         let id = w.add_player("slow", false);
         let tall = (0..w.map.buildings.len()).max_by_key(|&b| w.map.buildings[b].storeys).unwrap();
         let room = w.map.buildings[tall].rooms.0;
@@ -978,7 +978,7 @@ mod tests {
         assert!(top.point.y > min.y + 30.0 && top.normal.y > crate::movement::WALKABLE, "a heap to climb on: {top:?}");
         assert!(w.soldier(id).unwrap().pos.y > min.y + 20.0, "the body lies on the heap");
 
-        let mut client = Map::generate(1);
+        let mut client = Map::generate(3);
         for h in &w.map.hits {
             client.hit(&[*h]);
         }
@@ -988,7 +988,7 @@ mod tests {
 
     #[test]
     fn a_chimney_cut_at_the_foot_falls_away_from_the_blast_and_leaves_a_wall_of_rubble() {
-        let mut w = World::new(1);
+        let mut w = World::new(3);
         let i = w.map.structure.stacks.iter().position(|s| s.room.is_none()).unwrap();
         let s = w.map.structure.stacks[i].clone();
         for _ in 0..6 {

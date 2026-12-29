@@ -10,10 +10,12 @@ use bevy::transform::TransformSystems;
 
 #[path = "farland.rs"]
 mod farland;
+#[path = "farplaces.rs"]
+mod farplaces;
 
 use kickback_sim::place::Place;
 
-use crate::{Sim, camera::MainCamera, weather::{Biomes, Daylight, FarShell}, z};
+use crate::{Sim, camera::MainCamera, weather::{Biomes, Daylight, SHADED}, z};
 
 /// Camera height at which the layers sit where they were generated. Must match background.wesl.
 const CAM_REF_Y: f32 = 200.0;
@@ -23,8 +25,6 @@ const LAYER: f32 = 1.0;
 const FIRE: f32 = 2.0;
 const BATTLE: f32 = 3.0;
 const WINDOWS: f32 = 4.0;
-/// The lowest the bottom of the view goes. Must match LOWEST_VIEW in camera.rs.
-const LOWEST_BOTTOM: f32 = 60.0;
 
 pub struct BackgroundPlugin;
 
@@ -32,7 +32,7 @@ impl Plugin for BackgroundPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "background.wesl");
         app.add_plugins(Material2dPlugin::<Backdrop>::default())
-            .add_systems(Update, ((spawn, apply_biomes).chain(), light_sky.run_if(resource_changed::<FarShell>)))
+            .add_systems(Update, (spawn, apply_biomes).chain())
             .add_systems(PostUpdate, follow_camera.before(TransformSystems::Propagate));
     }
 }
@@ -47,12 +47,9 @@ struct Backdrop {
     /// How much it is day, night and dawn, see `Daylight`.
     #[uniform(0)]
     day: Vec4,
-    /// The last far shell: where across the sky, when, how strong.
-    #[uniform(0)]
-    shell: Vec4,
     /// See `Biomes`.
     #[uniform(1)]
-    biome: [Vec4; 6],
+    biome: [Vec4; SHADED],
 }
 
 impl Material2d for Backdrop {
@@ -61,9 +58,8 @@ impl Material2d for Backdrop {
     }
 
     fn alpha_mode(&self) -> AlphaMode2d {
-        // The layers in front of the soldiers blend, so they leave no depth and the light pass does not touch them.
         // Masked meshes are drawn after the opaque terrain, so what a wall hides costs nothing.
-        if self.params.x >= FIRE || self.params.y > 1.0 { AlphaMode2d::Blend } else { AlphaMode2d::Mask(0.5) }
+        if self.params.x >= FIRE { AlphaMode2d::Blend } else { AlphaMode2d::Mask(0.5) }
     }
 }
 
@@ -77,33 +73,18 @@ fn apply_biomes(biomes: Res<Biomes>, daylight: Res<Daylight>, fresh: Query<(), A
     }
 }
 
-fn light_sky(shell: Res<FarShell>, mut materials: ResMut<Assets<Backdrop>>) {
-    for (_, m) in materials.iter_mut() {
-        m.shell = Vec4::new(shell.side * 1500.0, shell.at, shell.power, 0.0);
-    }
-}
-
-/// 0 moves with the camera, 1 is fixed to the world, more than 1 is in front of the world and moves faster.
+/// 0 moves with the camera, 1 is fixed to the world.
 #[derive(Component)]
 struct Parallax(f32);
 
-fn follow_camera(cameras: Query<(&Transform, &Projection), (With<MainCamera>, Without<Parallax>)>, mut layers: Query<(&Parallax, &mut Transform)>) {
-    let Some((cam, projection)) = cameras.iter().next() else { return };
-    let Projection::Orthographic(o) = projection else { return };
-    let bottom = cam.translation.y + o.area.min.y;
+fn follow_camera(cameras: Query<&Transform, (With<MainCamera>, Without<Parallax>)>, mut layers: Query<(&Parallax, &mut Transform)>) {
+    let Some(cam) = cameras.iter().next() else { return };
     let cam = cam.translation.truncate() - Vec2::new(0.0, CAM_REF_Y);
     for (parallax, mut transform) in &mut layers {
         let offset = cam * (1.0 - parallax.0);
         transform.translation.x = offset.x;
-        // The foreground hugs the bottom of the view. When the view climbs, the ground comes down to the bottom,
-        // so the foreground drops away faster to keep clear of where soldiers stand.
-        transform.translation.y = if parallax.0 > 1.0 { bottom - (bottom - LOWEST_BOTTOM).max(0.0) * (parallax.0 - 1.0) * 3.0 } else { offset.y };
+        transform.translation.y = offset.y;
     }
-}
-
-/// Which far land a map has: its own at the rail yard and the dam, the common one elsewhere.
-fn land(place: Place) -> Place {
-    if matches!(place, Place::Yard | Place::Dam) { place } else { Place::Hill }
 }
 
 fn spawn(
@@ -112,10 +93,12 @@ fn spawn(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<Backdrop>>,
     old: Query<Entity, With<Parallax>>,
-    mut drawn: Local<Option<Place>>,
+    mut drawn: Local<Option<(Place, u32)>>,
 ) {
-    let place = land(Place::of(sim.0.map.seed));
-    if drawn.replace(place) == Some(place) {
+    let place = Place::of(sim.0.map.seed);
+    // The farm has the common land too, on a map of its own length.
+    let key = (place, sim.0.map.width as u32);
+    if drawn.replace(key) == Some(key) {
         return;
     }
     for layer in &old {
@@ -126,7 +109,7 @@ fn spawn(
 
     // Bevy draws meshes in the order of their ids. The nearest layer gets the first one, so it hides the others before
     // their pixels are worked out. The sky comes last.
-    let mut handles: Vec<Handle<Mesh>> = (0..12).map(|_| meshes.reserve_handle()).collect();
+    let mut handles: Vec<Handle<Mesh>> = (0..10).map(|_| meshes.reserve_handle()).collect();
     let mut put = |meshes: &mut Assets<Mesh>, mesh: Mesh| {
         let handle = handles.pop().unwrap();
         _ = meshes.insert(&handle, mesh);
@@ -137,39 +120,37 @@ fn spawn(
     commands.spawn((
         Parallax(0.0),
         Mesh2d(put(&mut meshes, sky.into_mesh())),
-        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(SKY, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; 6], day: Vec4::ZERO, shell: Vec4::ZERO })),
+        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(SKY, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; SHADED], day: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, z::SKY),
     ));
     // The far battle, just in front of the ridge at parallax 0.12 so the fights sit on it.
     commands.spawn((
         Parallax(0.0),
         Mesh2d(meshes.add(Rectangle::new(40000.0, 40000.0))),
-        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(BATTLE, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; 6], day: Vec4::ZERO, shell: Vec4::ZERO })),
+        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(BATTLE, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; SHADED], day: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, z::PARALLAX + 2.0 * 2.0 + 1.0),
     ));
 
-    // Far to near. Each layer is darker and less hazy than the one behind it, so the ranges read as separate bands.
-    let layers: [(f32, f32, [f32; 3], f32); 11] = [
-        (0.03, 0.72, [0.06, 0.04, 0.045], 290.0),
-        (0.07, 0.56, [0.05, 0.035, 0.04], 260.0),
-        (0.12, 0.46, [0.035, 0.026, 0.03], 240.0),
-        (0.18, 0.38, [0.02, 0.016, 0.02], 200.0),
-        (0.25, 0.3, [0.016, 0.013, 0.019], 200.0),
-        (0.33, 0.22, [0.012, 0.01, 0.017], 180.0),
-        (0.42, 0.15, [0.01, 0.009, 0.017], 165.0),
-        (0.52, 0.09, [0.008, 0.008, 0.015], 150.0),
-        (0.64, 0.04, [0.006, 0.006, 0.013], 110.0),
-        // In front of the soldiers. Heights count from the bottom of the view; no mist on them.
-        (1.3, 0.0, [0.008, 0.007, 0.014], -1e5),
-        (1.75, 0.0, [0.0022, 0.0022, 0.005], -1e5),
+    // Far to near. Each layer is darker and less hazy than the one behind it. The haze falls in three clear steps:
+    // far ranges, middle ground, and a near band that stays paler than the soldiers in front of it.
+    let layers: [(f32, f32, [f32; 3], f32); 9] = [
+        (0.03, 0.76, [0.06, 0.04, 0.045], 290.0),
+        (0.07, 0.7, [0.05, 0.035, 0.04], 260.0),
+        (0.12, 0.64, [0.035, 0.026, 0.03], 240.0),
+        (0.18, 0.46, [0.02, 0.016, 0.02], 200.0),
+        (0.25, 0.41, [0.016, 0.013, 0.019], 200.0),
+        (0.33, 0.36, [0.012, 0.01, 0.017], 180.0),
+        (0.42, 0.24, [0.01, 0.009, 0.017], 165.0),
+        (0.52, 0.2, [0.008, 0.008, 0.015], 150.0),
+        (0.64, 0.16, [0.006, 0.006, 0.013], 110.0),
     ];
     for (i, (parallax, haze, color, ground)) in layers.into_iter().enumerate() {
-        let x0 = -2500.0 * parallax.max(1.0);
-        let x1 = parallax * map_width + 2500.0 * parallax.max(1.0);
+        let x0 = -2500.0;
+        let x1 = parallax * map_width + 2500.0;
         let mut shape = Shape::default();
         let mut fires = Vec::new();
         let mut windows = Shape::default();
-        let own = farland::paint(place, i, &mut shape, &mut windows, &mut fires, &mut rng, x0, x1);
+        let own = farplaces::paint(place, i, &mut shape, &mut windows, &mut fires, &mut rng, x0, x1);
         match i {
             _ if own => {}
             0 => ridge(&mut shape, &mut rng, x0, x1, 290.0, 170.0, 700.0, None),
@@ -180,12 +161,9 @@ fn spawn(
             5 => hills(&mut shape, &mut fires, &mut rng, x0, x1),
             6 => ridge(&mut shape, &mut rng, x0, x1, 170.0, 70.0, 380.0, Some((40.0, 70.0, 0.35))),
             7 => near(&mut shape, &mut rng, x0, x1),
-            9 => foreground(&mut shape, &mut rng, x0, x1, 85.0, false),
-            10 => foreground(&mut shape, &mut rng, x0, x1, 45.0, true),
             _ => ridge(&mut shape, &mut rng, x0, x1, 95.0, 55.0, 300.0, Some((45.0, 85.0, 0.15))),
         }
         let z = z::PARALLAX + i as f32 * 2.0;
-        let z = if parallax > 1.0 { z::FOREGROUND + i as f32 } else { z };
         commands
             .spawn((
                 Parallax(parallax),
@@ -193,9 +171,8 @@ fn spawn(
                 MeshMaterial2d(materials.add(Backdrop {
                     color: LinearRgba::rgb(color[0], color[1], color[2]),
                     params: Vec4::new(LAYER, parallax, haze, ground),
-                    biome: [Vec4::ZERO; 6],
+                    biome: [Vec4::ZERO; SHADED],
                     day: Vec4::ZERO,
-                    shell: Vec4::ZERO,
                 })),
                 Transform::from_xyz(0.0, 0.0, z),
             ))
@@ -206,9 +183,8 @@ fn spawn(
                         MeshMaterial2d(materials.add(Backdrop {
                             color: LinearRgba::BLACK,
                             params: Vec4::new(WINDOWS, parallax, 0.0, 0.0),
-                            biome: [Vec4::ZERO; 6],
+                            biome: [Vec4::ZERO; SHADED],
                             day: Vec4::ZERO,
-                            shell: Vec4::ZERO,
                         })),
                         Transform::from_xyz(0.0, 0.0, 0.5),
                     ));
@@ -219,9 +195,8 @@ fn spawn(
                         MeshMaterial2d(materials.add(Backdrop {
                             color: LinearRgba::BLACK,
                             params: Vec4::new(FIRE, 0.0, 0.0, rng.f32() * 100.0),
-                            biome: [Vec4::ZERO; 6],
+                            biome: [Vec4::ZERO; SHADED],
                             day: Vec4::ZERO,
-                            shell: Vec4::ZERO,
                         })),
                         // Behind its own layer, so roofs and hills hide the base of the flames.
                         Transform::from_xyz(pos.x, pos.y + size.y * 0.45, -1.0),
@@ -267,57 +242,6 @@ fn mountains(shape: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32) {
 
 /// Rubble, rocks and grass just in front of the soldiers. The nearest one has tall weeds and now and then
 /// a dead tree that leans up out of the view.
-fn foreground(shape: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32, base: f32, near: bool) {
-    let t = table(rng);
-    let height = |x: f32| base + 45.0 * fbm(&t, x / 260.0, 4) - 25.0;
-    let pts: Vec<Vec2> = (0..=((x1 - x0) / 8.0) as i32).map(|i| x0 + i as f32 * 8.0).map(|x| Vec2::new(x, height(x))).collect();
-    shape.profile(&pts, BOTTOM);
-    let mut x = x0;
-    while x < x1 {
-        let g = height(x);
-        let r = rng.f32();
-        if r < 0.55 {
-            // A tuft of grass.
-            let reach = if near { 70.0 + rng.f32() * 110.0 } else { 25.0 + rng.f32() * 40.0 };
-            for _ in 0..5 + rng.usize(..7) {
-                let from = Vec2::new(x + rng.f32() * 26.0, g - 4.0);
-                let lean = FRAC_PI_2 + (rng.f32() - 0.5) * 0.9;
-                let len = reach * (0.5 + rng.f32() * 0.5);
-                let mid = from + Vec2::from_angle(lean) * len * 0.55;
-                let tip = mid + Vec2::from_angle(lean + (lean - FRAC_PI_2) * 0.8) * len * 0.45;
-                shape.taper(from, mid, 4.0, 2.4);
-                shape.taper(mid, tip, 2.4, 0.4);
-            }
-        } else if r < 0.8 {
-            // A broken slab of concrete with rebar sticking out.
-            let w = 30.0 + rng.f32() * 60.0;
-            let h = 14.0 + rng.f32() * 26.0;
-            let tilt = (rng.f32() - 0.5) * 0.5;
-            let up = Vec2::from_angle(FRAC_PI_2 + tilt);
-            let side = Vec2::new(up.y, -up.x);
-            let a = Vec2::new(x, g - 8.0);
-            shape.quad(a, a + side * w, a + side * w + up * h * (0.6 + rng.f32() * 0.4), a + up * h);
-            for _ in 0..rng.usize(..3) {
-                let from = a + side * w * rng.f32() + up * h * 0.6;
-                shape.line(from, from + Vec2::from_angle(FRAC_PI_2 + (rng.f32() - 0.5) * 1.6) * (15.0 + rng.f32() * 25.0), 1.6);
-            }
-        } else {
-            // A rock.
-            let w = 20.0 + rng.f32() * 40.0;
-            let h = w * (0.4 + rng.f32() * 0.3);
-            let c = Vec2::new(x, g - 4.0);
-            let n = 8;
-            for k in 0..n {
-                let a = std::f32::consts::PI * k as f32 / n as f32;
-                let b = std::f32::consts::PI * (k + 1) as f32 / n as f32;
-                let p = |a: f32| c + Vec2::new(a.cos() * w * 0.5, a.sin() * h);
-                shape.tri(c, p(a), p(b));
-            }
-        }
-        x += if near { 160.0 + rng.f32() * 420.0 } else { 70.0 + rng.f32() * 200.0 };
-    }
-}
-
 /// A rolling ridge. With `pines` (min height, max height, share of ground covered) it carries a fir line.
 fn ridge(shape: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32, base: f32, rise: f32, scale: f32, pines: Option<(f32, f32, f32)>) {
     let t = table(rng);

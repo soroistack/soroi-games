@@ -16,7 +16,8 @@ pub enum WeaponKind {
     Ak,
     Aug,
     Vector,
-    Mortar,
+    /// Spade and hammer. See `engineer`. Its rounds are supplies.
+    Tools,
 }
 
 /// Explosive round: it flies as a `Grenade` and blows up on impact.
@@ -112,10 +113,10 @@ impl WeaponKind {
         WeaponKind::Ak,
         WeaponKind::Aug,
         WeaponKind::Vector,
-        WeaponKind::Mortar,
+        WeaponKind::Tools,
     ];
-    /// The minigun and the mortar stand at the FOBs. Nobody carries them.
-    pub const PRIMARIES: [WeaponKind; 10] = [
+    /// Nobody carries the minigun: it stands on the farm.
+    pub const PRIMARIES: [WeaponKind; 9] = [
         WeaponKind::Smg,
         WeaponKind::Vector,
         WeaponKind::Shotgun,
@@ -125,12 +126,11 @@ impl WeaponKind {
         WeaponKind::Dmr,
         WeaponKind::Sniper,
         WeaponKind::Lmg,
-        WeaponKind::GrenadeLauncher,
     ];
-    pub const SECONDARIES: [WeaponKind; 5] = [WeaponKind::Pistol, WeaponKind::Revolver, WeaponKind::MachinePistol, WeaponKind::SawnOff, WeaponKind::Rocket];
+    pub const SECONDARIES: [WeaponKind; 5] = [WeaponKind::Pistol, WeaponKind::Revolver, WeaponKind::MachinePistol, WeaponKind::SawnOff, WeaponKind::Tools];
 
     pub fn is_secondary(self) -> bool {
-        Self::SECONDARIES.contains(&self)
+        self == WeaponKind::Rocket || Self::SECONDARIES.contains(&self)
     }
 
     /// The parts that go on this gun. Scoped guns keep their own scope.
@@ -160,7 +160,7 @@ impl WeaponKind {
         match self {
             WeaponKind::GrenadeLauncher => 12,
             WeaponKind::Minigun => 1000,
-            WeaponKind::Mortar => 100,
+            WeaponKind::Tools => 0,
             _ => self.stats().mag * 3,
         }
     }
@@ -266,7 +266,7 @@ impl WeaponKind {
                 mag: 80,
                 reload: 5.0,
                 bullet_speed: 2400.0,
-                spread: 0.075,
+                spread: 0.09,
                 kick: 0.024,
                 barrel: 32.0,
                 range: 900.0,
@@ -311,23 +311,23 @@ impl WeaponKind {
                 note: "LOBS SHELLS OVER COVER",
                 blast: Some(Blast { radius: 125.0, damage: 110.0, gravity: 1.0 }),
             },
-            WeaponKind::Mortar => WeaponStats {
-                name: "Mortar",
+            WeaponKind::Tools => WeaponStats {
+                name: "Engineer tools",
                 damage: 0.0,
                 pellets: 1,
-                fire_interval: 0.4,
-                automatic: false,
-                mag: 1,
-                reload: 2.6,
-                bullet_speed: 1500.0,
-                spread: 0.015,
+                fire_interval: crate::engineer::STROKE,
+                automatic: true,
+                mag: 12,
+                reload: 1.0,
+                bullet_speed: 0.0,
+                spread: 0.0,
                 kick: 0.0,
-                barrel: 0.0,
+                barrel: 20.0,
                 range: 1000.0,
                 carry: 1.0,
                 aimed: 0.5,
-                note: "SHELLS THE SPOT UNDER THE CURSOR",
-                blast: Some(Blast { radius: 190.0, damage: 150.0, gravity: 1.0 }),
+                note: "DIG, SANDBAGS AND WIRE",
+                blast: None,
             },
             WeaponKind::Rocket => WeaponStats {
                 name: "LAW",

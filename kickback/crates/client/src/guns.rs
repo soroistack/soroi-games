@@ -3,7 +3,7 @@
 use std::{collections::HashMap, f32::consts::{PI, TAU}};
 
 use bevy::prelude::*;
-use kickback_sim::{Map, Mods, PlayerId, WeaponKind, WeaponState, weapons::{LOAD_CLOSE, LOAD_OPEN}};
+use kickback_sim::{Map, Mods, PlayerId, WeaponKind, WeaponState, look::FINISHES, weapons::{LOAD_CLOSE, LOAD_OPEN}};
 
 use crate::soldier_view::{Shape, arc, poly, rgb, rrect, tone};
 
@@ -58,7 +58,8 @@ pub fn spec(kind: WeaponKind, mods: Mods) -> Spec {
         Shotgun => s((5.6, -2.2), (17.2, -2.4), (11.2, -3.0), (17.2, -2.4), (11.0, 0.4), 5.0, [6.2, 0.24, 12.0, 0.4]),
         GrenadeLauncher => s((6.3, -4.4), (19.6, -3.6), (11.0, 1.4), (8.0, 1.6), (9.0, 0.0), 0.0, [6.5, 0.2, 11.0, 0.8]),
         Rocket => s((7.2, -4.8), (15.0, -4.2), (-13.0, 0.0), (12.0, 4.0), (0.0, 0.0), 0.0, [4.0, 0.12, 9.0, 0.9]),
-        Minigun | Mortar => s((1.0, -6.0), (18.5, -1.8), (1.0, 6.0), (6.0, 3.0), (6.0, -3.0), 0.0, [0.8, 0.01, 30.0, 1.0]),
+        Tools => s((4.0, -0.6), (14.0, -0.6), (8.0, 0.0), (6.0, 1.0), (6.0, 0.0), 0.0, [0.4, 0.05, 20.0, 0.35]),
+        Minigun => s((1.0, -6.0), (18.5, -1.8), (1.0, 6.0), (6.0, 3.0), (6.0, -3.0), 0.0, [0.8, 0.01, 30.0, 1.0]),
     };
     if kind == Aug {
         s.out = Vec2::new(-0.1, -1.0);
@@ -160,7 +161,7 @@ impl Shape {
 
     /// A round barrel: dark below, a bright line along the top. It glows toward `x1` when `hot`.
     fn tube(&mut self, x0: f32, x1: f32, y: f32, r: f32, c: LinearRgba, hot: bool) {
-        let heat = |p: Vec2, c: LinearRgba| if hot { c.with_alpha(0.5 * ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0).sqrt()) } else { c };
+        let heat = |p: Vec2, c: LinearRgba| if hot { c.with_alpha(0.5 * ((p.x - x0) / (x1 - x0)).clamp(0.001, 1.0).sqrt()) } else { c };
         self.fill(&rrect(x0 - 0.3, y - r - 0.35, x1 + 0.3, y + r + 0.35, 0.3), |p| heat(p, tone(c, 0.24)));
         let row = |s: &mut Shape, a: f32, b: f32, k: f32| {
             let half = (x0 + x1) * 0.5;
@@ -590,7 +591,14 @@ pub fn body(kind: WeaponKind, mods: Mods, open: bool) -> Shape {
                 s.slab(x, -3.5, x + 1.8, 2.8, 0.3, p.worn);
             }
         }
-        WeaponKind::Mortar => return round(),
+        WeaponKind::Tools => {
+            s.tube(1.0, 23.0, -0.4, 0.8, p.wood, false);
+            s.slab(-0.6, -3.4, 1.7, 2.6, 0.7, p.polymer);
+            s.slab(20.4, -1.6, 25.0, 0.8, 0.4, p.steel);
+            s.plate(&poly(&[(23.4, -4.4), (30.0, -4.7), (34.4, -0.4), (30.0, 3.9), (23.4, 3.6)]), p.olive);
+            s.bar(24.0, -0.7, 31.0, -0.1, tone(p.olive, 0.5));
+            s.plate(&poly(&[(30.0, -4.7), (30.9, -4.4), (35.2, -0.4), (30.9, 3.6), (30.0, 3.9), (33.8, -0.4)]), p.worn);
+        }
     }
     if mods.has(Mods::SIGHT) {
         let (at, k) = rail(kind);
@@ -727,42 +735,198 @@ pub fn round() -> Shape {
     s
 }
 
-/// Every gun mesh, made the first time someone carries a gun with those parts.
+// ---- Finishes.
+
+/// The colours of each finish, for the swatches in the menus.
+pub const SWATCHES: [[Color; 2]; FINISHES.len()] = [
+    [Color::srgb(0.30, 0.31, 0.33), Color::srgb(0.17, 0.17, 0.18)],
+    [Color::srgb(0.36, 0.39, 0.23), Color::srgb(0.21, 0.23, 0.13)],
+    [Color::srgb(0.68, 0.56, 0.38), Color::srgb(0.45, 0.35, 0.22)],
+    [Color::srgb(0.88, 0.89, 0.90), Color::srgb(0.52, 0.55, 0.58)],
+    [Color::srgb(0.62, 0.52, 0.27), Color::srgb(0.10, 0.10, 0.08)],
+    [Color::srgb(0.24, 0.25, 0.27), Color::srgb(0.06, 0.06, 0.07)],
+    [Color::srgb(1.0, 0.82, 0.42), Color::srgb(0.55, 0.34, 0.10)],
+];
+
+/// What a painter would do with this spot.
+enum Spot {
+    /// Holes, glass, lamps and bare worn edges stay as they are.
+    Keep,
+    /// The barrel, which glows when it is hot.
+    Barrel(f32),
+    Metal(f32),
+    /// Wood and plastic. Like `Metal` with how bright the spot is, 1 for the middle tone.
+    Grip(f32),
+}
+
+fn spot(c: LinearRgba) -> Spot {
+    let lum = c.luminance();
+    if c.alpha < 0.75 {
+        return match lum {
+            l if c.alpha > 0.0 => Spot::Barrel((l / 0.04).powf(0.6)),
+            l if l > 0.11 || l < 0.003 => Spot::Keep,
+            l => Spot::Metal((l / 0.034).powf(0.55)),
+        };
+    }
+    if lum < 0.0035 || lum > 0.6 || c.blue > c.red * 1.25 {
+        return Spot::Keep;
+    }
+    Spot::Grip(if c.red < c.blue * 1.4 { (lum / 0.0165).powf(0.7) } else { (lum / 0.1).powf(0.7) })
+}
+
+/// Paints everything drawn so far. The gun's own light and shade stay under the paint.
+fn painted(mut s: Shape, finish: u8) -> Shape {
+    let base = |c: LinearRgba| -> LinearRgba {
+        let paint = |c: LinearRgba, k: f32| tone(c, k.clamp(0.12, 1.9));
+        match (finish, spot(c)) {
+            (0, _) | (_, Spot::Keep) => c,
+            (1, Spot::Metal(k)) => paint(rgb(0.36, 0.39, 0.23), k),
+            (1, Spot::Grip(k)) => paint(rgb(0.27, 0.29, 0.17), k),
+            (2, Spot::Metal(k)) => paint(rgb(0.64, 0.52, 0.35), k),
+            (2, Spot::Grip(k)) => paint(rgb(0.50, 0.39, 0.25), k),
+            (3, Spot::Metal(k)) => paint(rgb(0.70, 0.72, 0.74), k),
+            (3, Spot::Grip(k)) => paint(rgb(0.80, 0.81, 0.80), k),
+            (4, Spot::Metal(k) | Spot::Grip(k)) => paint(rgb(0.62, 0.52, 0.27), k),
+            (5, Spot::Metal(k) | Spot::Grip(k)) => paint(rgb(0.15, 0.155, 0.17), k),
+            // Deep brown in the shadow, pale in the light: flat yellow is what makes gold look like plastic.
+            (6, Spot::Metal(k) | Spot::Barrel(k)) => {
+                let (deep, mid, pale) = (rgb(0.30, 0.15, 0.04), rgb(0.80, 0.55, 0.18), rgb(1.0, 0.90, 0.58));
+                let gold = if k < 1.0 { deep.mix(&mid, k * k) } else { mid.mix(&pale, ((k - 1.0) / 1.2).min(1.0)) };
+                gold.with_alpha(c.alpha)
+            }
+            (6, Spot::Grip(k)) => paint(rgb(0.20, 0.125, 0.09), k),
+            (_, Spot::Barrel(_)) => c,
+            _ => c,
+        }
+    };
+    if finish == 0 {
+        return s;
+    }
+    s.recolour(|_, c, _| base(c));
+    let (lo, hi) = s.bounds();
+    let mut rng = fastrand::Rng::with_seed(u64::from(finish) * 71 + (hi.x * 10.0) as u64);
+    let mut motifs: Vec<(usize, Vec<Vec2>)> = Vec::new();
+    let paint = |c: LinearRgba| c.alpha > 0.9 && c.luminance() > 0.012;
+    match finish {
+        // Paint that is chipped to the steel where hands and kit rub it.
+        1 | 2 => {
+            for _ in 0..((hi.x - lo.x) * 1.7) as usize {
+                let at = vec2(lo.x + rng.f32() * (hi.x - lo.x), lo.y + rng.f32() * (hi.y - lo.y));
+                let (w, h) = (0.2 + 0.5 * rng.f32(), 0.1 + 0.14 * rng.f32());
+                motifs.push((0, vec![at, at + vec2(w * 0.6, -h), at + vec2(w, h * 0.3), at + vec2(w * 0.3, h)]));
+            }
+            s.print(&motifs, |_, under| paint(under).then(|| metal(0.34, 0.35, 0.37)));
+        }
+        // Cloth strips wound round the gun, each over the edge of the last one.
+        3 => {
+            let mut x = lo.x - 2.0;
+            while x < hi.x + 2.0 {
+                let slant = 1.5 + 0.7 * rng.f32();
+                let wide = 1.5 + 0.5 * rng.f32();
+                let strip = |x0: f32, x1: f32| vec![vec2(x0, lo.y), vec2(x1, lo.y), vec2(x1 + slant, hi.y), vec2(x0 + slant, hi.y)];
+                motifs.push((rng.usize(1..4), strip(x, x + wide)));
+                motifs.push((0, strip(x + wide - 0.22, x + wide)));
+                x += wide;
+            }
+            // The receiver only got whitewash, so the hands still find the levers.
+            let wrapped = |m: &Vec<Vec2>| m[0].x < lo.x + 0.24 * (hi.x - lo.x) || m[0].x > lo.x + 0.5 * (hi.x - lo.x);
+            motifs.retain(|m| wrapped(&m.1));
+            s.print(&motifs, |ink, under| paint(under).then(|| tone(under, [0.38, 0.8, 0.95, 1.1][ink])));
+        }
+        4 => {
+            let mut x = lo.x;
+            let mut up = true;
+            while x < hi.x {
+                let (from, to) = if up { (hi.y + 0.5, lo.y + 0.25 * (hi.y - lo.y)) } else { (lo.y - 0.5, hi.y - 0.2 * (hi.y - lo.y)) };
+                let (lean, w) = (1.6 + 1.2 * rng.f32(), 0.8 + 0.5 * rng.f32());
+                let mid = from + (to - from) * 0.5;
+                motifs.push((0, vec![vec2(x, from), vec2(x + w, from), vec2(x + w + lean * 0.7, mid), vec2(x + lean * 1.6, to), vec2(x + lean * 0.4, mid)]));
+                x += 1.7 + 0.8 * rng.f32();
+                up = !up;
+            }
+            s.print(&motifs, |_, under| paint(under).then(|| tone(rgb(0.10, 0.10, 0.08), (under.luminance() / 0.23).clamp(0.3, 2.0))));
+        }
+        // Woven threads: every other square of a slanted net is lighter.
+        5 => {
+            const CELL: f32 = 0.62;
+            let n = ((hi - lo) / CELL).ceil();
+            for y in 0..n.y as i32 {
+                for x in (y % 2..n.x as i32).step_by(2) {
+                    let p = lo + vec2(x as f32, y as f32) * CELL;
+                    motifs.push((((x + y) / 2 % 2) as usize, vec![p, p + vec2(CELL, CELL * 0.25), p + vec2(CELL, CELL * 1.0), p + vec2(0.0, CELL * 0.75)]));
+                }
+            }
+            s.print(&motifs, |ink, under| paint(under).then(|| tone(under, [2.1, 1.5][ink])));
+        }
+        // Engraved scrolls: a wave with a curl in each bend, along the whole gun.
+        _ => {
+            let line = |motifs: &mut Vec<(usize, Vec<Vec2>)>, pts: &[Vec2], w: f32| {
+                for p in pts.windows(2) {
+                    let side = (p[1] - p[0]).normalize_or_zero().perp() * w;
+                    motifs.push((0, vec![p[0] - side, p[1] - side, p[1] + side, p[0] + side]));
+                }
+            };
+            for (y, up) in [(-0.45, 1.0), (-2.6, -1.0)] {
+                let wave: Vec<Vec2> = (0..=((hi.x - lo.x) / 0.4) as usize).map(|i| lo.x + 0.4 * i as f32).map(|x| vec2(x, y + 0.5 * up * (x * 1.3).sin())).collect();
+                line(&mut motifs, &wave, 0.075);
+                let mut x = lo.x + 1.2;
+                let mut flip = up;
+                while x < hi.x {
+                    let curl: Vec<Vec2> = (0..9).map(|i| i as f32 / 8.0).map(|u| vec2(x, y + 0.25 * flip) + Vec2::from_angle(flip * u * 5.2) * (0.72 * (1.0 - 0.75 * u))).collect();
+                    line(&mut motifs, &curl, 0.07);
+                    x += PI / 1.3;
+                    flip = -flip;
+                }
+            }
+            s.print(&motifs, |_, under| match under.alpha < 0.75 {
+                true if under.luminance() > 0.06 => Some(tone(rgb(0.24, 0.11, 0.03), 1.0).with_alpha(under.alpha)),
+                false if under.luminance() > 0.006 => Some(rgb(0.86, 0.62, 0.24).with_alpha(0.0)),
+                _ => None,
+            });
+        }
+    }
+    s
+}
+
+/// A gun with the parts on it and its finish.
+pub type Gun = (WeaponKind, Mods, u8);
+
+/// Every gun mesh, made the first time someone carries a gun with those parts and that finish.
 #[derive(Resource, Default)]
 pub struct GunArt {
-    bodies: HashMap<(WeaponKind, Mods, bool), Handle<Mesh>>,
-    whole: HashMap<(WeaponKind, Mods), Handle<Mesh>>,
-    mags: HashMap<WeaponKind, Handle<Mesh>>,
-    bolts: HashMap<WeaponKind, Handle<Mesh>>,
-    loose: HashMap<WeaponKind, Option<Handle<Mesh>>>,
+    bodies: HashMap<(Gun, bool), Handle<Mesh>>,
+    whole: HashMap<Gun, Handle<Mesh>>,
+    mags: HashMap<(WeaponKind, u8), Handle<Mesh>>,
+    bolts: HashMap<(WeaponKind, u8), Handle<Mesh>>,
+    loose: HashMap<(WeaponKind, u8), Option<Handle<Mesh>>>,
 }
 
 impl GunArt {
-    pub fn body(&mut self, meshes: &mut Assets<Mesh>, w: (WeaponKind, Mods), open: bool) -> Handle<Mesh> {
-        self.bodies.entry((w.0, w.1, open)).or_insert_with(|| meshes.add(body(w.0, w.1, open).mesh())).clone()
+    pub fn body(&mut self, meshes: &mut Assets<Mesh>, w: Gun, open: bool) -> Handle<Mesh> {
+        self.bodies.entry((w, open)).or_insert_with(|| meshes.add(painted(body(w.0, w.1, open), w.2).mesh())).clone()
     }
 
-    pub fn mag(&mut self, meshes: &mut Assets<Mesh>, kind: WeaponKind) -> Handle<Mesh> {
-        self.mags.entry(kind).or_insert_with(|| mag(kind).map_or_else(Handle::default, |m| meshes.add(m.mesh()))).clone()
+    pub fn mag(&mut self, meshes: &mut Assets<Mesh>, kind: WeaponKind, finish: u8) -> Handle<Mesh> {
+        self.mags.entry((kind, finish)).or_insert_with(|| mag(kind).map_or_else(Handle::default, |m| meshes.add(painted(m, finish).mesh()))).clone()
     }
 
-    pub fn bolt(&mut self, meshes: &mut Assets<Mesh>, kind: WeaponKind) -> Handle<Mesh> {
-        self.bolts.entry(kind).or_insert_with(|| bolt(kind).map_or_else(Handle::default, |m| meshes.add(m.mesh()))).clone()
+    pub fn bolt(&mut self, meshes: &mut Assets<Mesh>, kind: WeaponKind, finish: u8) -> Handle<Mesh> {
+        self.bolts.entry((kind, finish)).or_insert_with(|| bolt(kind).map_or_else(Handle::default, |m| meshes.add(painted(m, finish).mesh()))).clone()
     }
 
     /// A magazine that left the gun, around its own middle.
-    pub fn loose_mag(&mut self, meshes: &mut Assets<Mesh>, kind: WeaponKind) -> Option<Handle<Mesh>> {
-        let made = self.loose.entry(kind).or_insert_with(|| mag(kind).map(|m| meshes.add(Shape::default().join(&m, -spec(kind, Mods::NONE).well, 0.0).mesh())));
+    pub fn loose_mag(&mut self, meshes: &mut Assets<Mesh>, kind: WeaponKind, finish: u8) -> Option<Handle<Mesh>> {
+        let made = self.loose.entry((kind, finish)).or_insert_with(|| mag(kind).map(|m| meshes.add(Shape::default().join(&painted(m, finish), -spec(kind, Mods::NONE).well, 0.0).mesh())));
         made.clone()
     }
 
     /// The gun in one piece, for the ground, the back and a dead hand.
-    pub fn whole(&mut self, meshes: &mut Assets<Mesh>, w: (WeaponKind, Mods)) -> Handle<Mesh> {
+    pub fn whole(&mut self, meshes: &mut Assets<Mesh>, w: Gun) -> Handle<Mesh> {
         self.whole
             .entry(w)
             .or_insert_with(|| {
                 let parts = [mag(w.0), Some(body(w.0, w.1, false)), bolt(w.0)];
-                meshes.add(parts.into_iter().flatten().fold(Shape::default(), |all, part| all.join(&part, Vec2::ZERO, 0.0)).mesh())
+                meshes.add(parts.into_iter().flatten().fold(Shape::default(), |all, part| all.join(&painted(part, w.2), Vec2::ZERO, 0.0)).mesh())
             })
             .clone()
     }
@@ -917,7 +1081,7 @@ fn script(w: &WeaponState, left: f32) -> (&'static [Step], f32) {
         Sniper => BOLT,
         SawnOff => BREAK,
         Revolver => CYLINDER,
-        Rocket | Mortar => TUBE,
+        Rocket => TUBE,
         _ => if w.ammo > 0 { TOP_UP } else { EMPTY_MAG },
     };
     (steps, 1.0 - left / w.reload_seconds())

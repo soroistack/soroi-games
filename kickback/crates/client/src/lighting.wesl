@@ -68,7 +68,7 @@ fn sun_shade(p: vec2<f32>, depth: f32) -> f32 {
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let p = in.world_position.xy;
     let depth = ground_at(p.x) - p.y;
-    let count = u32(data.info.x);
+    let count = min(u32(data.info.x), 64u);
     var sum = vec3(0.0);
     for (var i = 0u; i < count; i++) {
         let l = data.lights[i * 2u];
@@ -79,7 +79,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let window = (1.0 - d * d) * (1.0 - d * d);
         let fall = window / (1.0 + 6.0 * d * d);
         let light_depth = max(ground_at(l.x) - l.y, 0.0);
-        var shade = exp(-max(depth - light_depth, 0.0) / SKIN);
+        let under = max(depth - light_depth, 0.0);
+        // Most of it stays in the skin of the ground. A little glows on down through the layers.
+        var shade = 0.8 * exp(-under / SKIN) + 0.2 * exp(-under / 190.0);
         // A beam: full in the middle, soft at its edge. Close to the lamp it spills all round.
         let half_width = data.lights[i * 2u + 1u].w;
         if half_width > 0.0 {
@@ -108,7 +110,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if data.sun.z > 0.0 {
         // It ends just under the ground line, or every hump would throw stripes down into the earth.
         let near_ground = exp(-max(-depth / 160.0, depth / 14.0));
-        dark = data.sun.z * near_ground * sun_shade(p, depth);
+        if near_ground > 0.02 {
+            dark = data.sun.z * near_ground * sun_shade(p, depth);
+        }
     }
     // Night darkens and cools everything the lights do not reach. The sky has its own night colours.
 @if(!AIR)

@@ -1,12 +1,10 @@
-//! Rain water in the ditches and craters. It runs downhill into new craters, rain adds a little, thin
-//! sheets soak away and deep holes seep in ground water. A soldier whose head stays under water drowns.
-
-use glam::Vec2;
+//! Rain water in the ditches and craters: puddles up to the ankles. It runs downhill into new craters, rain adds a
+//! little, thin sheets soak away and deep holes seep in ground water.
 
 use crate::{DT, World, map::Map};
 
 /// How deep the ditches are filled when a map starts.
-const DEPTH: f32 = 34.0;
+const DEPTH: f32 = 8.0;
 /// How fast water runs between neighbouring columns, per unit of height difference.
 const FLOW: f32 = 30.0;
 /// Depth that full rain adds each second.
@@ -16,14 +14,12 @@ const SOAK_THIN: f32 = 0.35;
 const SOAK: f32 = 0.02;
 const THIN: f32 = 4.0;
 /// Ground water seeps slowly into holes dug below this height, never above it.
-const WATER_TABLE: f32 = 225.0;
+pub const WATER_TABLE: f32 = 225.0;
 const SEEP: f32 = 0.2;
+/// Water never gets deeper than this. Nobody has to wade.
+const MOST: f32 = 10.0;
 /// Least depth that shows as water.
 pub const SHOWS: f32 = 0.8;
-/// Seconds a soldier can hold its breath, and the damage per second after that.
-const BREATH: f32 = 3.0;
-const DROWN_DAMAGE: f32 = 25.0;
-
 /// A pool as the map starts: the stretch between its shores and its water line.
 #[derive(Clone, Copy)]
 struct Pool {
@@ -31,7 +27,6 @@ struct Pool {
     x1: f32,
     level: f32,
 }
-
 
 /// Water stands where the ground has higher ground on both sides, like rain caught between two walls,
 /// but never deeper than `depth` over the lowest point of the pool.
@@ -83,19 +78,9 @@ fn pools(map: &Map, depth: f32) -> Vec<Pool> {
     out
 }
 
-
 /// Depth over each ground column as a map starts: ditches and hollows filled up to `DEPTH`.
 pub fn initial_depth(map: &Map) -> Vec<f32> {
     let mut depth = vec![0.0; map.ground.len()];
-    // The rivers under the bridges stand at the water table.
-    for (lo, hi) in &map.bridges {
-        for (i, d) in depth.iter_mut().enumerate() {
-            let x = i as f32 * map.ground_step;
-            if x > lo.x && x < hi.x {
-                *d = (WATER_TABLE - map.ground[i]).max(0.0);
-            }
-        }
-    }
     for p in pools(map, DEPTH) {
         // Trenches start dry, with mud on the floor.
         let trench = map.mud.iter().enumerate().any(|(i, &m)| m > 0.0 && map.ground[i] < p.level && (p.x0..p.x1).contains(&(i as f32 * map.ground_step)));
@@ -107,7 +92,7 @@ pub fn initial_depth(map: &Map) -> Vec<f32> {
         for (i, d) in depth.iter_mut().enumerate() {
             let x = i as f32 * map.ground_step;
             if x > p.x0 && x < p.x1 {
-                *d = (p.level - map.ground[i]).max(0.0);
+                *d = (p.level - map.ground[i]).max(*d);
             }
         }
     }
@@ -147,11 +132,11 @@ pub fn step(ground: &[f32], depth: &mut [f32], rain: impl Fn(usize) -> f32, dt: 
         *d += rain(i) * RAIN_FILL * dt;
         // Below the water table the soil is full: water seeps in and nothing soaks away.
         if g + *d < WATER_TABLE {
-            *d += SEEP * dt;
+            *d = (*d + SEEP * dt).min(MOST);
             continue;
         }
         let soak = if *d < THIN { SOAK_THIN } else { SOAK };
-        *d = (*d - soak * dt).max(0.0);
+        *d = (*d - soak * dt).clamp(0.0, MOST);
     }
 }
 
@@ -172,13 +157,19 @@ pub fn ice_at(map: &Map, depth: &[f32], x: f32) -> Option<f32> {
     (depth[i] > 2.0 && frozen(map, x)).then(|| map.ground[i] + depth[i])
 }
 
-
-/// Moves the water one tick and drowns soldiers whose heads stay under it.
+/// Moves the water one tick.
 pub fn update(world: &mut World) {
     let t = world.tick as f32 * DT;
-    let rain = crate::biome::bands(&world.map).map(|b| crate::weather::of(b, t).rain);
     let map = &world.map;
-    let rain_at = |i: usize| crate::biome::band_weights(map, i as f32 * map.ground_step).iter().zip(rain).map(|(k, r)| k * r).sum();
+    let last = map.ground.len() - 1;
+    // The rain at a few places, and between them.
+    const PLACES: usize = 24;
+    let rain: [f32; PLACES + 1] = std::array::from_fn(|k| crate::weather::air(map, t, map.width * k as f32 / PLACES as f32).rain);
+    let rain_at = |i: usize| {
+        let f = i as f32 / last as f32 * PLACES as f32;
+        let k = (f as usize).min(PLACES - 1);
+        rain[k] + (rain[k + 1] - rain[k]) * (f - k as f32)
+    };
     step(&map.ground, &mut world.water, rain_at, DT);
     // Water that runs in under a roof soaks into the floor. Mud drinks rain and ground water, so trenches stay
     // muddy, not flooded.
@@ -187,21 +178,6 @@ pub fn update(world: &mut World) {
             *d = 0.0;
         } else if map.mud[i] > 0.0 {
             *d = (*d - (SOAK_THIN + SEEP) * DT).max(0.0);
-        }
-    }
-    for i in 0..world.soldiers.len() {
-        let s = &mut world.soldiers[i];
-        if !s.alive {
-            continue;
-        }
-        let head = s.head_center();
-        let under = water_at(&world.map, &world.water, head.x).is_some_and(|level| head.y < level);
-        s.under_water = if under { s.under_water + DT } else { (s.under_water - 2.0 * DT).max(0.0) };
-        if s.under_water > BREATH {
-            s.health -= DROWN_DAMAGE * DT;
-            if s.health <= 0.0 {
-                crate::combat::kill(world, i, None, None, None, Some(crate::Cause::Drowned), Vec2::ZERO);
-            }
         }
     }
 }
@@ -244,19 +220,18 @@ mod tests {
         let mut depth = initial_depth(&map);
         // A deep crater dug into the end of the ditch and past it.
         for i in 38..44 {
-            map.ground[i] = 200.0;
+            map.ground[i] = 228.0;
         }
         for _ in 0..600 {
             step(&map.ground, &mut depth, |_| 0.0, 1.0 / 60.0);
         }
-        assert!(depth[42] > 20.0, "the crater fills: {}", depth[42]);
-        assert!((map.ground[42] + depth[42] - map.ground[33] - depth[33]).abs() < 1.0, "one flat water line");
-        assert!(map.ground[33] + depth[33] < 270.0, "the ditch drained into the crater");
+        assert!(depth[42] > 6.0, "the crater fills: {}", depth[42]);
+        assert!(depth[33] < DEPTH * 0.5, "the ditch drained into the crater");
         assert!(depth[50] < SHOWS && depth[20] < SHOWS, "no water on the flat");
     }
 
     #[test]
-    fn ground_water_seeps_only_into_deep_holes_and_never_above_the_table() {
+    fn ground_water_seeps_only_into_deep_holes_and_stays_shallow() {
         let mut map = Map::flat(2000.0, 300.0);
         for i in 10..15 {
             map.ground[i] = 150.0;
@@ -265,30 +240,7 @@ mod tests {
         for _ in 0..60 * 600 {
             step(&map.ground, &mut depth, |_| 0.0, 1.0 / 60.0);
         }
-        assert!((map.ground[12] + depth[12] - WATER_TABLE).abs() < 2.0, "the hole fills up to the table: {}", map.ground[12] + depth[12]);
+        assert!((depth[12] - MOST).abs() < 2.0, "{}", depth[12]);
         assert!(depth[30] < SHOWS);
-    }
-
-    #[test]
-    fn a_soldier_lying_in_a_flooded_ditch_drowns_and_one_standing_in_it_does_not() {
-        let deepest = |w: &World| (0..w.water.len()).max_by(|&i, &j| w.water[i].total_cmp(&w.water[j])).unwrap();
-        let mut world = (0..20).map(World::new).find(|w| w.water[deepest(w)] > 20.0).expect("a map with a flooded ditch");
-        let (a, b) = (world.add_player("a", true), world.add_player("b", true));
-        let i = deepest(&world);
-        let x = i as f32 * world.map.ground_step;
-        let floor = Vec2::new(x, world.map.ground[i]);
-        for (id, prone) in [(a, true), (b, false)] {
-            let s = world.soldier_mut(id).unwrap();
-            (s.alive, s.pos, s.prone, s.health) = (true, floor, prone, crate::MAX_HEALTH);
-        }
-        for _ in 0..(10.0 / DT) as usize {
-            for id in [a, b] {
-                let s = world.soldier_mut(id).unwrap();
-                (s.pos, s.vel) = (floor, Vec2::ZERO);
-            }
-            update(&mut world);
-        }
-        assert!(!world.soldier(a).unwrap().alive, "the one lying down drowns");
-        assert!(world.soldier(b).unwrap().alive, "the one standing breathes");
     }
 }

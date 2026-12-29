@@ -1,265 +1,43 @@
-//! The local player's XP, rank, daily challenges and best streak, kept on this device.
-//! Turns what happens in a match into awards: XP lines for the ticker, sounds and a short hitstop.
+//! Turns what the local player does in a match into awards: XP lines for the ticker, medals, goals, sounds and a short hitstop.
 
 use std::collections::HashMap;
 
 use bevy::{prelude::*, text::LetterSpacing};
-use kickback_sim::{
-    Cause, Event, Fits, HitZone, MAX_HEALTH, Mods, PlayerId, WeaponKind,
-    rules,
-    shop::{Cosmetic, Slot},
+use kickback_sim::{Cause, Event, HitZone, MAX_HEALTH, PlayerId, Team, WeaponKind, rules, squads};
+
+use crate::{
+    LocalPlayer, Sim,
+    career::{Count, Medal, Profile, ROMAN, grade, rank, title},
+    medal_art::MedalArt,
+    replay::Fact,
+    round::{Moment, Round},
 };
+use crate::ui::{DIM, GOLD, INK};
 
-use crate::{LocalPlayer, Sim, SimEvent};
-
-const INK: Color = Color::srgb(0.93, 0.92, 0.88);
-const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
 const TRACK: Color = Color::srgba(0.93, 0.92, 0.88, 0.16);
-const GOLD: Color = Color::srgb(0.93, 0.74, 0.36);
 const SILVER: Color = Color::srgb(0.8, 0.84, 0.9);
 const BRONZE: Color = Color::srgb(0.82, 0.53, 0.33);
 const STEEL: Color = Color::srgb(0.55, 0.6, 0.66);
-const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.72);
 
 /// Kills closer together than this chain into a double kill, a triple kill and so on.
 const CHAIN_SECONDS: f32 = 4.0;
-const CHALLENGE_XP: u32 = 750;
 const FIRST_WIN_XP: u32 = 1000;
 /// A kill from farther than this is a longshot, from closer than POINT_BLANK a point-blank kill.
 const LONGSHOT: f32 = 1000.0;
-/// Kills with one gun that reach the next mastery level, and the XP each level pays.
-const MASTERY: [u32; 6] = [10, 25, 50, 100, 250, 500];
-const ROMAN: [&str; 6] = ["I", "II", "III", "IV", "V", "VI"];
+/// The XP the first mastery level of a gun pays. Each level pays this much more.
 const MASTERY_XP: u32 = 250;
 /// A soldier is about 1.8 m tall.
 const UNITS_PER_METRE: f32 = kickback_sim::STAND_HEIGHT / 1.8;
 const POINT_BLANK: f32 = 90.0;
-const RANK_UP_SECONDS: f32 = 3.4;
+const RANK_UP_SECONDS: f32 = 4.2;
 /// The XP bar stays bright this long after XP comes in.
 const BAR_GLOW: f32 = 2.5;
-
-/// Looks unlock one by one as the rank goes up. Style 0 of each slot is always open.
-pub const UNLOCKS: [(u32, Slot, u8); 13] = [
-    (2, Slot::Camo, 1),
-    (3, Slot::Helmet, 1),
-    (4, Slot::Finish, 1),
-    (5, Slot::Camo, 2),
-    (6, Slot::Helmet, 2),
-    (7, Slot::Finish, 2),
-    (8, Slot::Camo, 3),
-    (9, Slot::Helmet, 3),
-    (10, Slot::Camo, 4),
-    (12, Slot::Finish, 3),
-    (14, Slot::Camo, 5),
-    (16, Slot::Helmet, 4),
-    (20, Slot::Finish, 4),
-];
-
-/// The rank that opens a look.
-pub fn unlock_rank(c: Cosmetic) -> u32 {
-    UNLOCKS.iter().find(|u| u.1 == c.slot && u.2 == c.style).map_or(1, |u| u.0)
-}
-
-fn look_name(slot: Slot, style: u8) -> String {
-    slot.styles()[style as usize].0.to_uppercase()
-}
-
-/// XP from one rank to the next. Each rank takes 250 more than the one before.
-fn step(rank: u32) -> u64 {
-    // The first ranks come fast, so a new player ranks up in the first match.
-    (300 * rank as u64).min(1000 + 250 * (rank as u64 - 1))
-}
-
-/// The rank for this much XP, the XP into it, and the XP it takes.
-pub fn rank(xp: u64) -> (u32, u64, u64) {
-    let (mut r, mut left) = (1, xp);
-    while left >= step(r) {
-        left -= step(r);
-        r += 1;
-    }
-    (r, left, step(r))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Goal {
-    Kills,
-    Headshots,
-    Captures,
-    Wins,
-    MultiKills,
-    GunKills,
-    SidearmKills,
-    Streak,
-    Longshots,
-    Suppressions,
-}
-
-const GOALS: [(Goal, u32, &str); 10] = [
-    (Goal::Kills, 12, "KILL 12 ENEMIES"),
-    (Goal::Headshots, 5, "GET 5 HEADSHOT KILLS"),
-    (Goal::Captures, 3, "TAKE 3 FOBS"),
-    (Goal::Wins, 2, "WIN 2 ROUNDS"),
-    (Goal::MultiKills, 2, "GET 2 DOUBLE KILLS"),
-    (Goal::GunKills, 4, "KILL 4 FROM A FOB GUN"),
-    (Goal::SidearmKills, 5, "KILL 5 WITH A SIDEARM"),
-    (Goal::Streak, 5, "GET A 5 KILL STREAK"),
-    (Goal::Longshots, 3, "GET 3 LONGSHOTS"),
-    (Goal::Suppressions, 8, "SUPPRESS 8 ENEMIES"),
-];
-
-/// Three different challenges for each day, the same for every player.
-fn challenges(day: u32) -> [usize; 3] {
-    let mut order: Vec<usize> = (0..GOALS.len()).collect();
-    fastrand::Rng::with_seed(u64::from(day).wrapping_mul(0x9e37_79b9_7f4a_7c15)).shuffle(&mut order);
-    [order[0], order[1], order[2]]
-}
-
-#[derive(Resource, Clone, Default, PartialEq)]
-pub struct Profile {
-    pub xp: u64,
-    pub best_streak: u32,
-    /// Most kills in one match.
-    best_kills: u32,
-    /// Longest kill in metres.
-    longest: u32,
-    /// Kills per gun, by the gun's name.
-    mastery: HashMap<String, u32>,
-    /// The day the challenge progress is for, in days since 1970.
-    day: u32,
-    progress: [u32; 3],
-    /// The last day a round was won. The first win of a day pays extra.
-    won_on: u32,
-    /// The parts picked for each gun.
-    pub fits: Fits,
-}
-
-impl Profile {
-    fn load() -> Profile {
-        let mut p = Profile::default();
-        for line in read().unwrap_or_default().lines() {
-            let Some((key, value)) = line.split_once('=') else { continue };
-            let n = |v: &str| v.trim().parse().unwrap_or(0);
-            match key.trim() {
-                "xp" => p.xp = n(value),
-                "best_streak" => p.best_streak = n(value) as u32,
-                "best_kills" => p.best_kills = n(value) as u32,
-                "longest" => p.longest = n(value) as u32,
-                "mastery" => {
-                    for (gun, kills) in value.split(',').filter_map(|g| g.split_once(':')) {
-                        p.mastery.insert(gun.trim().to_string(), n(kills) as u32);
-                    }
-                }
-                "parts" => {
-                    for (gun, mods) in value.split(',').filter_map(|g| g.split_once(':')) {
-                        if let Some(k) = WeaponKind::EVERY.into_iter().find(|k| k.stats().name == gun.trim()) {
-                            p.fits[k as usize] = Mods(n(mods) as u8);
-                        }
-                    }
-                }
-                "day" => p.day = n(value) as u32,
-                "won_on" => p.won_on = n(value) as u32,
-                "progress" => {
-                    for (slot, v) in p.progress.iter_mut().zip(value.split(',')) {
-                        *slot = n(v) as u32;
-                    }
-                }
-                _ => {}
-            }
-        }
-        p.roll_day();
-        p
-    }
-
-    pub fn save(&self) {
-        let [a, b, c] = self.progress;
-        let mastery: Vec<String> = self.mastery.iter().map(|(gun, kills)| format!("{gun}:{kills}")).collect();
-        let parts: Vec<String> = WeaponKind::EVERY.iter().map(|&k| (k, self.fits[k as usize].0)).filter(|p| p.1 != 0).map(|(k, mods)| format!("{}:{mods}", k.stats().name)).collect();
-        write(&format!(
-            "xp={}\nbest_streak={}\nbest_kills={}\nlongest={}\nmastery={}\nparts={}\nday={}\nwon_on={}\nprogress={a},{b},{c}\n",
-            self.xp,
-            self.best_streak,
-            self.best_kills,
-            self.longest,
-            mastery.join(","),
-            parts.join(","),
-            self.day,
-            self.won_on
-        ));
-    }
-
-    /// New challenges each day.
-    fn roll_day(&mut self) {
-        let day = today();
-        if self.day != day {
-            self.day = day;
-            self.progress = [0; 3];
-        }
-    }
-
-    /// Today's challenges: name, progress, target.
-    pub fn challenges(&self) -> [(&'static str, u32, u32); 3] {
-        let picks = challenges(self.day);
-        std::array::from_fn(|i| {
-            let (_, target, name) = GOALS[picks[i]];
-            (name, self.progress[i].min(target), target)
-        })
-    }
-
-    /// Adds to the challenges for this goal. A streak counts its best length.
-    fn count(&mut self, goal: Goal, value: u32) {
-        let picks = challenges(self.day);
-        for (i, &pick) in picks.iter().enumerate() {
-            if GOALS[pick].0 == goal {
-                self.progress[i] = if goal == Goal::Streak { self.progress[i].max(value) } else { self.progress[i] + value };
-            }
-        }
-    }
-
-    fn done(&self) -> [bool; 3] {
-        let picks = challenges(self.day);
-        std::array::from_fn(|i| self.progress[i] >= GOALS[picks[i]].1)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn read() -> Option<String> {
-    std::fs::read_to_string(crate::config_file("profile")?).ok()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn write(text: &str) {
-    let Some(file) = crate::config_file("profile") else { return };
-    // Progress that cannot be saved is only lost when the game closes.
-    let _ = file.parent().map(std::fs::create_dir_all);
-    let _ = std::fs::write(file, text);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn today() -> u32 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| (d.as_secs() / 86_400) as u32)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn storage() -> Option<web_sys::Storage> {
-    web_sys::window()?.local_storage().ok()?
-}
-
-#[cfg(target_arch = "wasm32")]
-fn read() -> Option<String> {
-    storage()?.get_item("kickback-profile").ok()?
-}
-
-#[cfg(target_arch = "wasm32")]
-fn write(text: &str) {
-    if let Some(s) = storage() {
-        let _ = s.set_item("kickback-profile", text);
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn today() -> u32 {
-    (js_sys::Date::now() / 86_400_000.0) as u32
-}
+/// A killer is avenged when he falls this soon after the teammate he shot.
+const AVENGE_SECONDS: f32 = 5.0;
+/// Alive for this long in one round earns `Medal::Survivor`.
+const SURVIVE_SECONDS: f32 = 180.0;
+/// Who only stood in the menu for most of a round has not played it.
+const PLAYED_SECONDS: f32 = 20.0;
 
 /// Something the local player earned.
 #[derive(Message, Clone)]
@@ -276,23 +54,14 @@ pub enum AwardKind {
     /// A kill: chain 1 for the first, 2 for a double kill and so on.
     Kill { chain: u32 },
     /// Shown big and gold in the ticker.
-    Medal,
+    Feat,
+    /// A medal for the career. `honours` shows it.
+    Medal(Medal),
     Challenge,
     /// The label is the new rank's number.
     RankUp,
-    /// An artillery strike can be called now.
-    StrikeReady,
-}
-
-/// XP earned this round, for the card at the round's end.
-#[derive(Resource, Default)]
-pub struct Round {
-    xp: u32,
-    kills: u32,
-    /// The card has been shown since the round ended.
-    shown: bool,
-    /// 0..1, how far the XP has counted up on the card.
-    counted: f32,
+    /// The label is a look that can now be worn.
+    Opened,
 }
 
 pub struct ProgressPlugin;
@@ -302,14 +71,16 @@ impl Plugin for ProgressPlugin {
         app.add_message::<Award>()
             .insert_resource(Profile::load())
             .init_resource::<Round>()
+            .init_resource::<MedalArt>()
             .add_systems(Startup, setup)
-            .add_systems(Update, (award, xp_bar, rank_up, round_card, share_rank).chain());
+            .add_systems(Update, (award.run_if(not(crate::replay::filming)), xp_bar, rank_up, share).chain());
     }
 }
 
-/// Kill state that has no sim field.
+/// Kill and FOB state that has no sim field.
 #[derive(Default)]
 struct Track {
+    me: PlayerId,
     chain_age: f32,
     chain: u32,
     /// Kills since the last death, per player.
@@ -322,36 +93,134 @@ struct Track {
     best_told: bool,
     /// The match's kill record was called out.
     kills_told: bool,
-    /// An artillery strike could be called last frame.
-    strike_ready: bool,
+    /// Someone has taken a FOB this round.
+    flagged: bool,
+    /// The team that held each FOB last. An enemy who steps in makes it neutral, and is then shot on it.
+    held: [Option<Team>; rules::FOBS],
+    /// Enemies who shot a teammate lately: who, whom, and seconds since.
+    wanted: Vec<(PlayerId, String, f32)>,
+    /// The mate the local player kneels at, and how far the revive is.
+    patient: Option<(PlayerId, f32)>,
+    /// Seconds in this round, and in this life.
+    played: f32,
+    life: f32,
+    survived: bool,
+}
+
+/// What this frame earns.
+struct Ledger<'a> {
+    new: Vec<Award>,
+    profile: &'a mut Profile,
+    round: &'a mut Round,
+    /// Seconds into the round.
+    at: f32,
+}
+
+impl Ledger<'_> {
+    fn add(&mut self, xp: u32, label: &str, kind: AwardKind) {
+        if xp > 0 {
+            self.round.pay(label, xp);
+        }
+        self.new.push(Award { xp, label: label.to_string(), kind });
+    }
+
+    fn medal(&mut self, medal: Medal, detail: String) {
+        self.profile.medals[medal as usize] += 1;
+        if medal.team() {
+            self.profile.count(Count::TeamMedals, 1);
+        }
+        self.round.medal(medal);
+        self.tell(medal.name(), detail, medal.xp());
+        self.add(medal.xp(), medal.name(), AwardKind::Medal(medal));
+    }
+
+    fn tell(&mut self, title: &str, detail: String, worth: u32) {
+        self.round.moments.push(Moment { at: self.at, title: title.to_string(), detail, worth });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn award(
-    mut events: MessageReader<SimEvent>,
+    mut events: MessageReader<Fact>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     time: Res<Time>,
+    #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
     mut profile: ResMut<Profile>,
     mut round: ResMut<Round>,
     mut out: MessageWriter<Award>,
     mut track: Local<Track>,
 ) {
-    track.chain_age += time.delta_secs();
+    // The farm pays no points.
+    if sim.0.scripted() {
+        events.clear();
+        return;
+    }
     let w = &sim.0;
-    let mut new: Vec<Award> = Vec::new();
-    let mut add = |xp: u32, label: &str, kind: AwardKind| new.push(Award { xp, label: label.to_string(), kind });
-    let mut kills_now = 0;
+    let track = &mut *track;
+    if track.me != me.0 {
+        *track = Track { me: me.0, ..default() };
+        *round = Round::default();
+    }
+    let over = w.round_over_in > 0.0;
+    if over {
+        round.over = true;
+        round.age += time.delta_secs();
+    } else if round.over {
+        *round = Round::default();
+    }
+
+    #[cfg(feature = "menu")]
+    let playing = !menu.0;
+    #[cfg(not(feature = "menu"))]
+    let playing = true;
+    let dt = time.delta_secs();
+    let live = playing && !over && w.freeze_left <= 0.0;
+    let mine = w.soldier(me.0);
+    track.chain_age += dt;
+    track.wanted.iter_mut().for_each(|k| k.2 += dt);
+    track.wanted.retain(|k| k.2 < AVENGE_SECONDS);
+    if live && mine.is_some() {
+        track.played += dt;
+    }
+    track.life = if mine.is_some_and(|s| s.alive) { track.life + if live { dt } else { 0.0 } } else { 0.0 };
+
     let before = profile.clone();
-    profile.roll_day();
-    for SimEvent(event) in events.read() {
+    let mut now = before.clone();
+    now.roll();
+    let mut l = Ledger { new: Vec::new(), profile: &mut now, round: &mut round, at: track.played };
+
+    if let Some((id, share)) = track.patient.take()
+        && share > 0.6
+        && let Some(mate) = w.soldier(id).filter(|d| d.alive)
+    {
+        l.profile.totals.revives += 1;
+        l.profile.count(Count::Revives, 1);
+        l.round.revives += 1;
+        l.medal(Medal::Lifesaver, format!("{} IS BACK IN THE FIGHT", mate.name.to_uppercase()));
+        if l.round.revives == 3 {
+            l.medal(Medal::GuardianAngel, "THREE TEAMMATES BACK ON THEIR FEET".to_string());
+        }
+    }
+    if mine.is_some_and(|s| s.alive) {
+        let patient = rules::revivals(w).into_iter().find(|r| r.0 == me.0).map(|r| r.1);
+        track.patient = patient.and_then(|p| w.soldier(p)).map(|d| (d.id, d.revive));
+    }
+
+    let mut kills_now = 0;
+    for Fact(event) in events.read() {
         match *event {
             Event::Killed { victim, killer, weapon, zone, cause, pos, .. } => {
                 let victim_streak = track.streaks.remove(&victim).unwrap_or(0);
                 if victim == me.0 {
                     track.chain = 0;
                     track.best_told = false;
+                    track.life = 0.0;
                     track.nemesis = killer.filter(|&k| k != victim);
+                    if playing {
+                        l.round.deaths += 1;
+                        l.profile.totals.deaths += 1;
+                    }
                 }
                 let Some(by) = killer.filter(|&k| k != victim) else { continue };
                 let first = !track.blood;
@@ -362,16 +231,23 @@ fn award(
                     *s
                 };
                 if by != me.0 {
+                    if let (Some(s), Some(mate)) = (mine, w.soldier(victim))
+                        && victim != me.0
+                        && mate.team == s.team
+                        && w.soldier(by).is_some_and(|k| k.team != s.team)
+                    {
+                        track.wanted.push((by, mate.name.clone(), 0.0));
+                    }
                     continue;
                 }
-                let Some(s) = w.soldier(me.0) else { continue };
+                let Some(s) = mine else { continue };
                 kills_now += 1;
-                round.kills += 1;
+                l.round.kills += 1;
+                l.profile.totals.kills += 1;
                 track.chain = if track.chain_age < CHAIN_SECONDS { track.chain + 1 } else { 1 };
                 track.chain_age = 0.0;
                 let head = zone == Some(HitZone::Head);
                 let label = match (cause, head) {
-                    (Some(Cause::Artillery), _) => "ARTILLERY KILL",
                     (Some(Cause::Grenade), _) => "GRENADE KILL",
                     (Some(Cause::Butt), _) => "RIFLE BUTT KILL",
                     (Some(Cause::Knife), _) => "KNIFE KILL",
@@ -379,150 +255,191 @@ fn award(
                     (_, true) => "HEADSHOT KILL",
                     _ => "ENEMY KILLED",
                 };
-                add(if head { 150 } else { 100 }, label, AwardKind::Kill { chain: track.chain });
+                let with = weapon.map_or(label.to_string(), |k| format!("WITH THE {}", k.stats().name.to_uppercase()));
+                l.add(if head { 150 } else { 100 }, label, AwardKind::Kill { chain: track.chain });
                 match track.chain {
-                    2 => add(100, "DOUBLE KILL", AwardKind::Medal),
-                    3 => add(200, "TRIPLE KILL", AwardKind::Medal),
-                    n if n > 3 => add(300, "MULTI KILL", AwardKind::Medal),
+                    2 => l.medal(Medal::DoubleKill, with.clone()),
+                    3 => l.medal(Medal::TripleKill, with.clone()),
+                    n if n > 3 => {
+                        l.add(300, "MULTI KILL", AwardKind::Feat);
+                        l.tell("MULTI KILL", format!("{n} KILLS IN ONE GO"), 350);
+                    }
                     _ => {}
                 }
                 match streak {
-                    3 => add(150, "3 KILL STREAK", AwardKind::Medal),
-                    5 => add(300, "5 KILL STREAK", AwardKind::Medal),
-                    10 => add(600, "10 KILL STREAK", AwardKind::Medal),
+                    3 => l.add(150, "3 KILL STREAK", AwardKind::Feat),
+                    5 => l.medal(Medal::Unstoppable, "FIVE KILLS IN ONE LIFE".to_string()),
+                    10 => {
+                        l.add(600, "10 KILL STREAK", AwardKind::Feat);
+                        l.tell("10 KILL STREAK", "NOBODY COULD STOP YOU".to_string(), 600);
+                    }
                     _ => {}
                 }
                 if first {
-                    add(150, "FIRST BLOOD", AwardKind::Medal);
+                    l.add(150, "FIRST BLOOD", AwardKind::Feat);
                 }
                 if track.nemesis == Some(victim) {
                     track.nemesis = None;
-                    add(100, "REVENGE", AwardKind::Medal);
+                    l.add(100, "REVENGE", AwardKind::Feat);
+                }
+                if let Some(i) = track.wanted.iter().position(|k| k.0 == victim) {
+                    let (_, mate, _) = track.wanted.swap_remove(i);
+                    l.medal(Medal::Avenger, format!("FOR {}", mate.to_uppercase()));
                 }
                 if victim_streak >= 3 {
-                    add(100, "STREAK ENDED", AwardKind::Medal);
+                    l.add(100, "STREAK ENDED", AwardKind::Feat);
                 }
                 let far = s.pos.distance(pos);
+                let metres = (far / UNITS_PER_METRE) as u32;
                 if far > LONGSHOT {
-                    add(100, "LONGSHOT", AwardKind::Medal);
-                    profile.count(Goal::Longshots, 1);
+                    l.medal(Medal::Longshot, format!("{metres} M {with}"));
+                    l.profile.count(Count::Longshots, 1);
                 } else if far < POINT_BLANK {
-                    add(50, "POINT BLANK", AwardKind::Plain);
+                    l.add(50, "POINT BLANK", AwardKind::Plain);
                 }
                 if !s.grounded && s.mount.is_none() {
-                    add(75, "MID AIR KILL", AwardKind::Medal);
+                    l.add(75, "MID AIR KILL", AwardKind::Feat);
                 }
                 if s.health < MAX_HEALTH * 0.25 {
-                    add(75, "CLOSE CALL", AwardKind::Medal);
+                    l.add(75, "CLOSE CALL", AwardKind::Feat);
+                    l.tell("CLOSE CALL", format!("A KILL WITH {:.0} HEALTH LEFT", s.health.max(1.0)), 120);
                 }
-                if let Some(kind) = weapon {
-                    let gun = kind.stats().name;
-                    let kills = profile.mastery.entry(gun.to_string()).or_default();
-                    *kills += 1;
-                    if let Some(level) = MASTERY.iter().position(|&m| m == *kills) {
-                        add(MASTERY_XP * (level as u32 + 1), &format!("{} MASTERY {}", gun.to_uppercase(), ROMAN[level]), AwardKind::Medal);
+                let on_ours = |at: Vec2| rules::fob_at(&w.map, at).is_some_and(|k| track.held[k] == Some(s.team));
+                if on_ours(pos) || on_ours(s.pos) {
+                    l.round.holds += 1;
+                    l.profile.count(Count::HoldKills, 1);
+                    if l.round.holds == 3 {
+                        l.medal(Medal::HoldTheLine, "THREE KILLS IN OUR TRENCHES".to_string());
                     }
+                }
+                if let Some(kind) = weapon
+                    && let Some(level) = l.profile.gun_kill(kind)
+                {
+                    l.add(MASTERY_XP * level as u32, &format!("{} MASTERY {}", kind.stats().name.to_uppercase(), ROMAN[level - 1]), AwardKind::Feat);
                 }
                 // A record only counts once there is one to beat, so the first kills do not all call out.
                 if s.kills <= 1 {
                     track.kills_told = false;
                 }
-                if s.kills > profile.best_kills {
-                    if profile.best_kills >= 3 && !track.kills_told {
+                if s.kills > l.profile.best_kills {
+                    if l.profile.best_kills >= 3 && !track.kills_told {
                         track.kills_told = true;
-                        add(200, "NEW BEST: MOST KILLS IN A MATCH", AwardKind::Medal);
+                        l.add(200, "NEW BEST: MOST KILLS IN A MATCH", AwardKind::Feat);
                     }
-                    profile.best_kills = s.kills;
+                    l.profile.best_kills = s.kills;
                 }
-                let metres = (far / UNITS_PER_METRE) as u32;
-                if weapon.is_some() && metres > profile.longest {
-                    if profile.longest >= 20 {
-                        add(150, &format!("NEW LONGEST KILL {metres} M"), AwardKind::Medal);
+                if weapon.is_some() && metres > l.profile.longest {
+                    if l.profile.longest >= 20 {
+                        l.add(150, &format!("NEW LONGEST KILL {metres} M"), AwardKind::Feat);
                     }
-                    profile.longest = metres;
+                    l.profile.longest = metres;
                 }
-                if streak > profile.best_streak && streak >= 3 && !track.best_told {
+                if streak > l.profile.best_streak && streak >= 3 && !track.best_told {
                     track.best_told = true;
-                    add(0, "NEW BEST STREAK", AwardKind::Medal);
+                    l.add(0, "NEW BEST STREAK", AwardKind::Feat);
                 }
-                profile.best_streak = profile.best_streak.max(streak);
-                profile.count(Goal::Kills, 1);
-                profile.count(Goal::Streak, streak);
+                l.profile.best_streak = l.profile.best_streak.max(streak);
+                l.profile.count(Count::Kills, 1);
+                l.profile.count(Count::Streak, streak);
                 if head {
-                    profile.count(Goal::Headshots, 1);
+                    l.round.headshots += 1;
+                    l.profile.totals.headshots += 1;
+                    l.profile.count(Count::Headshots, 1);
+                    if l.round.headshots == 3 {
+                        l.medal(Medal::Marksman, "THREE HEADSHOTS".to_string());
+                    }
                 }
                 if track.chain == 2 {
-                    profile.count(Goal::MultiKills, 1);
+                    l.profile.count(Count::Doubles, 1);
                 }
-                if matches!(weapon, Some(WeaponKind::Minigun | WeaponKind::Mortar)) {
-                    profile.count(Goal::GunKills, 1);
+                if matches!(weapon, Some(WeaponKind::Minigun)) {
+                    l.profile.count(Count::MountedKills, 1);
                 }
                 if weapon.is_some_and(|k| WeaponKind::SECONDARIES.contains(&k)) {
-                    profile.count(Goal::SidearmKills, 1);
+                    l.profile.count(Count::SidearmKills, 1);
                 }
             }
             Event::Suppressed { by, .. } if by == me.0 => {
-                add(25, "ENEMY SUPPRESSED", AwardKind::Plain);
-                profile.count(Goal::Suppressions, 1);
+                l.profile.count(Count::Pinned, 1);
+                l.round.pinned += 1;
+                if l.round.pinned == 8 {
+                    l.medal(Medal::Suppressor, "EIGHT ENEMIES PINNED DOWN".to_string());
+                }
             }
             Event::Captured { fob, team } => {
-                let mine = w.soldier(me.0).is_some_and(|s| s.alive && s.team == team && rules::fob_at(&w.map, s.pos) == Some(fob as usize));
-                if mine {
-                    add(150, "FOB TAKEN", AwardKind::Plain);
-                    profile.count(Goal::Captures, 1);
+                let first = !std::mem::replace(&mut track.flagged, true);
+                let there = mine.is_some_and(|s| s.alive && s.team == team && rules::fob_at(&w.map, s.pos) == Some(fob as usize));
+                if !there {
+                    continue;
+                }
+                l.add(150, "TRENCH TAKEN", AwardKind::Plain);
+                l.tell("TRENCH TAKEN", "YOU WERE IN IT".to_string(), 90);
+                l.round.captures += 1;
+                l.profile.totals.captures += 1;
+                l.profile.count(Count::Captures, 1);
+                if first {
+                    l.medal(Medal::FirstFlag, "BEFORE ANYONE ELSE".to_string());
+                }
+                if l.round.captures == 3 {
+                    l.medal(Medal::FlagBearer, "THREE TRENCHES TAKEN".to_string());
+                }
+                if squads::squad_of(w, me.0).is_some_and(|q| q.leader == me.0 && q.order.is_some()) {
+                    l.medal(Medal::SquadLeader, "YOUR SQUAD TOOK A TRENCH".to_string());
                 }
             }
             Event::RoundOver { winner } => {
-                track.blood = false;
-                let Some(s) = w.soldier(me.0) else { continue };
+                let played = std::mem::take(&mut track.played);
+                (track.blood, track.flagged, track.survived) = (false, false, false);
+                (track.held, track.life) = ([None; rules::FOBS], 0.0);
+                let Some(s) = mine.filter(|_| played > PLAYED_SECONDS) else { continue };
+                l.profile.totals.rounds += 1;
+                l.profile.totals.seconds += played as u32;
+                l.profile.count(Count::Rounds, 1);
                 if s.team == winner {
-                    add(500, "ROUND WON", AwardKind::Medal);
-                    profile.count(Goal::Wins, 1);
-                    if profile.won_on != profile.day {
-                        profile.won_on = profile.day;
-                        add(FIRST_WIN_XP, "FIRST WIN OF THE DAY", AwardKind::Medal);
+                    l.profile.totals.wins += 1;
+                    l.profile.count(Count::Wins, 1);
+                    l.medal(Medal::Victory, format!("{} HOLD THE FIELD", rules::team_name(w, winner)));
+                    if l.profile.first_win_today() {
+                        l.add(FIRST_WIN_XP, "FIRST WIN OF THE DAY", AwardKind::Feat);
                     }
                 } else {
-                    add(150, "ROUND PLAYED", AwardKind::Plain);
+                    l.add(150, "ROUND PLAYED", AwardKind::Plain);
                 }
             }
             _ => {}
         }
     }
     if kills_now >= 2 {
-        add(150, "COLLATERAL", AwardKind::Medal);
+        l.add(150, "COLLATERAL", AwardKind::Feat);
+        l.tell("COLLATERAL", format!("{kills_now} DOWN AT ONCE"), 320);
     }
-    let ready = match (w.soldier(me.0), w.spectator(me.0)) {
-        (Some(s), _) => s.alive && s.spree >= rules::STRIKE_COST,
-        (None, Some(eye)) => eye.strike_in <= 0.0,
-        _ => false,
-    };
-    if ready && !track.strike_ready {
-        add(0, "ARTILLERY READY", AwardKind::StrikeReady);
+    if track.life > SURVIVE_SECONDS && !track.survived && l.round.kills + l.round.captures + l.round.revives > 0 {
+        track.survived = true;
+        l.medal(Medal::Survivor, "THREE MINUTES UNDER FIRE".to_string());
     }
-    track.strike_ready = ready;
-    let done = if before.day == profile.day { before.done() } else { [false; 3] };
-    let picks = challenges(profile.day);
-    for (i, now) in profile.done().into_iter().enumerate() {
-        if now && !done[i] {
-            add(CHALLENGE_XP, GOALS[picks[i]].2, AwardKind::Challenge);
-        }
+    for (k, held) in track.held.iter_mut().enumerate() {
+        *held = if over { None } else { rules::owner(w, k).or(*held) };
     }
-    if new.is_empty() {
-        if *profile != before {
-            profile.save();
-        }
+
+    for goal in l.profile.finished(&before) {
+        l.add(goal.xp, goal.name, AwardKind::Challenge);
+    }
+
+    let mut new = l.new;
+    now.xp += new.iter().map(|a| u64::from(a.xp)).sum::<u64>();
+    if now == before {
+        out.write_batch(new);
         return;
     }
-    let gained: u32 = new.iter().map(|a| a.xp).sum();
-    let old_rank = rank(profile.xp).0;
-    profile.xp += u64::from(gained);
-    round.xp += gained;
-    let new_rank = rank(profile.xp).0;
-    if new_rank > old_rank {
+    let new_rank = rank(now.xp).0;
+    if new_rank > rank(before.xp).0 {
         new.push(Award { xp: 0, label: new_rank.to_string(), kind: AwardKind::RankUp });
     }
-    profile.save();
+    let opened = now.opened(&before);
+    round.opened.extend(opened.iter().cloned());
+    new.extend(opened.into_iter().map(|label| Award { xp: 0, label, kind: AwardKind::Opened }));
+    now.save();
+    *profile = now;
     out.write_batch(new);
 }
 
@@ -535,9 +452,11 @@ struct XpRank;
 #[derive(Component)]
 struct XpCount;
 #[derive(Component)]
-struct RankUpBanner(f32, u32);
-#[derive(Component)]
-struct RoundCard;
+struct RankUpBanner {
+    age: f32,
+    rank: u32,
+    opened: Vec<String>,
+}
 
 fn text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
     (Text::new(value), crate::ui_font(size), TextColor(color))
@@ -560,7 +479,7 @@ fn setup(mut commands: Commands) {
                 column_gap: px(10),
                 ..default()
             },
-            // Over the loadout menu, where the rank decides which looks are open.
+            // Over the loadout menu, where the player also reads the rank.
             GlobalZIndex(110),
             Visibility::Inherited,
         ))
@@ -573,17 +492,13 @@ fn setup(mut commands: Commands) {
             ));
             p.spawn((XpCount, caps("", 10.0, DIM)));
         });
-    commands.spawn((
-        RoundCard,
-        Node { position_type: PositionType::Absolute, top: percent(50), width: percent(100), justify_content: JustifyContent::Center, display: Display::None, ..default() },
-        GlobalZIndex(5),
-    ));
 }
 
-/// Rank and XP along the bottom edge. The fill counts up to the new XP and the bar lights up gold for a moment.
+/// Rank and XP along the bottom edge, for a moment after new XP. In a fight the small lines beside it are enough. The fill counts up to the new XP and the bar lights up gold for a moment.
 #[allow(clippy::type_complexity)]
 fn xp_bar(
     #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
+    (sim, me, theater): (Res<Sim>, Res<LocalPlayer>, Res<crate::replay::Theater>),
     mut bar: Single<&mut Visibility, With<XpBar>>,
     profile: Res<Profile>,
     time: Res<Time>,
@@ -593,12 +508,12 @@ fn xp_bar(
     mut shown: Local<Option<f64>>,
     mut glow: Local<f32>,
 ) {
-    #[cfg(feature = "menu")]
-    bar.set_if_neq(if menu.0 { Visibility::Hidden } else { Visibility::Inherited });
     if awards.read().any(|a| a.xp > 0) {
         *glow = BAR_GLOW;
     }
     *glow = (*glow - time.delta_secs()).max(0.0);
+    #[cfg(feature = "menu")]
+    bar.set_if_neq(if *glow == 0.0 || sim.0.soldier(me.0).is_some_and(|s| s.alive) || menu.0 || sim.0.scripted() || sim.0.ballot.is_some() || theater.now.is_some() { Visibility::Hidden } else { Visibility::Inherited });
     let target = profile.xp as f64;
     let xp = shown.get_or_insert(target);
     // Counts up quickly when far behind, so a big award still lands within a second or so.
@@ -611,7 +526,7 @@ fn xp_bar(
     fill.0.width = percent(100.0 * into as f32 / need as f32);
     fill.1.0 = GOLD.with_alpha(0.5 + 0.5 * lit);
     for (mut t, mut color, is_rank) in &mut texts {
-        let value = if is_rank { format!("RANK {r}") } else { format!("{into} / {need} XP") };
+        let value = if is_rank { format!("{} {r}", title(r)) } else { format!("{into} / {need} XP") };
         if t.0 != value {
             t.0 = value;
         }
@@ -619,7 +534,7 @@ fn xp_bar(
     }
 }
 
-/// A big "RANK UP" in the middle of the screen, with what the new rank unlocks. A death or the open loadout
+/// A big "RANK UP" in the middle of the screen, with the new badge and what it opens. A death or the open loadout
 /// holds it back until the player is in the fight again.
 #[allow(clippy::too_many_arguments)]
 fn rank_up(
@@ -627,53 +542,58 @@ fn rank_up(
     time: Res<Time>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
+    art: Res<MedalArt>,
     #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
-    mut waiting: Local<Option<u32>>,
+    mut waiting: Local<Option<(u32, Vec<String>)>>,
     mut awards: MessageReader<Award>,
     mut banners: Query<(Entity, &mut RankUpBanner, &mut UiTransform)>,
 ) {
-    if let Some(a) = awards.read().filter(|a| a.kind == AwardKind::RankUp).last() {
-        *waiting = a.label.parse().ok();
+    let news: Vec<&Award> = awards.read().collect();
+    if let Some(r) = news.iter().filter(|a| a.kind == AwardKind::RankUp).last().and_then(|a| a.label.parse().ok()) {
+        *waiting = Some((r, news.iter().filter(|a| a.kind == AwardKind::Opened).map(|a| a.label.clone()).collect()));
     }
     let away = sim.0.soldier(me.0).is_some_and(|s| !s.alive);
     #[cfg(feature = "shop_ui")]
     let away = away || shop.0;
-    if !away && let Some(r) = waiting.take() {
-        let unlocked: Vec<String> = UNLOCKS.iter().filter(|u| u.0 == r).map(|u| look_name(u.1, u.2)).collect();
+    if !away && let Some((r, opened)) = waiting.take() {
         for (e, ..) in &banners {
             commands.entity(e).despawn();
         }
+        // A new title is a bigger step than a new number.
+        let promoted = grade(r) > grade(r.saturating_sub(1));
         commands
             .spawn((
-                RankUpBanner(0.0, r),
-                Node { position_type: PositionType::Absolute, top: percent(37), width: percent(100), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(2), ..default() },
+                RankUpBanner { age: 0.0, rank: r, opened: opened.clone() },
+                Node { position_type: PositionType::Absolute, top: px(212), width: percent(100), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(2), ..default() },
                 UiTransform::default(),
                 GlobalZIndex(150),
             ))
             .with_children(|p| {
-                p.spawn((text("RANK UP", 14.0, GOLD), LetterSpacing::Px(6.0)));
-                p.spawn((text(format!("RANK {r}"), 64.0, INK), LetterSpacing::Px(3.0)));
-                for name in unlocked {
-                    p.spawn(caps(format!("UNLOCKED   {name}"), 13.0, GOLD));
+                p.spawn((ImageNode::new(art.grade(grade(r))), Node { width: px(60), height: px(60), margin: UiRect::bottom(px(3)), ..default() }));
+                p.spawn((text(if promoted { "PROMOTED" } else { "RANK UP" }, 14.0, GOLD), LetterSpacing::Px(6.0)));
+                p.spawn((text(title(r), 40.0, INK), LetterSpacing::Px(3.0)));
+                p.spawn(caps(format!("RANK {r}"), 16.0, DIM));
+                for name in opened {
+                    p.spawn(caps(format!("NEW IN THE BARRACKS   {name}"), 13.0, GOLD));
                 }
             });
     }
     for (e, mut banner, mut transform) in &mut banners {
-        banner.0 += time.delta_secs();
+        banner.age += time.delta_secs();
         if away {
             // Shown again after that, unless it was nearly over.
-            if banner.0 < 0.5 * RANK_UP_SECONDS {
-                *waiting = Some(banner.1);
+            if banner.age < 0.5 * RANK_UP_SECONDS {
+                *waiting = Some((banner.rank, std::mem::take(&mut banner.opened)));
             }
             commands.entity(e).despawn();
             continue;
         }
-        if banner.0 > RANK_UP_SECONDS {
+        if banner.age > RANK_UP_SECONDS {
             commands.entity(e).despawn();
             continue;
         }
         // Pops in big, settles, then shrinks away at the end.
-        let t = banner.0;
+        let t = banner.age;
         let pop = 1.0 + 0.35 * (-t * 9.0).exp() * (t * 30.0).cos();
         let out = ((RANK_UP_SECONDS - t) / 0.3).clamp(0.0, 1.0);
         transform.scale = Vec2::splat(pop * (0.8 + 0.2 * out));
@@ -701,133 +621,32 @@ pub fn rank_badge(rank: u16, size: f32) -> impl Bundle {
     )
 }
 
-/// Puts the local rank on the local soldier, for the scoreboard. `net_client` sends it to the server.
-fn share_rank(profile: Res<Profile>, me: Res<LocalPlayer>, mut sim: ResMut<Sim>) {
+/// Puts the local rank and look on the local soldier, for the scoreboard and the drawing. `net_client` sends them to the server.
+fn share(profile: Res<Profile>, me: Res<LocalPlayer>, mut sim: ResMut<Sim>) {
     let r = rank(profile.xp).0 as u16;
-    if sim.0.soldier(me.0).is_some_and(|s| s.rank != r)
+    if sim.0.soldier(me.0).is_some_and(|s| s.rank != r || s.look != profile.look)
         && let Some(s) = sim.0.soldier_mut(me.0)
     {
-        s.rank = r;
+        (s.rank, s.look) = (r, profile.look);
     }
 }
 
-/// At the round's end: XP earned this round, counted up, the bar to the next rank, the next unlock and today's challenges.
-/// While the scoreboard is open the card shows inside it instead, under the teams.
-fn round_card(
-    mut commands: Commands,
-    sim: Res<Sim>,
-    profile: Res<Profile>,
-    time: Res<Time>,
-    #[cfg(feature = "scoreboard")] board: Res<crate::scoreboard::ScoreboardOpen>,
-    mut round: ResMut<Round>,
-    card: Single<(Entity, &mut Node), With<RoundCard>>,
-) {
-    let (entity, mut node) = card.into_inner();
-    let over = sim.0.round_over_in > 0.0;
-    if !over {
-        if round.shown {
-            *round = Round::default();
-        }
-        node.display = Display::None;
-        return;
-    }
-    if !round.shown {
-        round.shown = true;
-        round.counted = 0.0;
-    }
-    round.counted = (round.counted + time.delta_secs() / 1.4).min(1.0);
-    #[cfg(feature = "scoreboard")]
-    if board.0 {
-        node.display = Display::None;
-        return;
-    }
-    node.display = Display::Flex;
-    commands.entity(entity).despawn_children().with_children(|p| round_summary(p, &profile, &round));
-}
-
-/// What the player is close to, for the screen while dead: the next rank, the nearest daily challenge,
+/// What the player is close to, for the screen while dead: the next rank, the nearest daily goal,
 /// and the next mastery level of the gun.
 pub fn goals(profile: &Profile, gun: WeaponKind) -> String {
     let (r, into, need) = rank(profile.xp);
     let mut next = format!("{} XP TO RANK {}", need - into, r + 1);
-    if let Some(&(_, slot, style)) = UNLOCKS.iter().find(|u| u.0 == r + 1) {
-        next += &format!("   UNLOCKS {}", look_name(slot, style));
+    if let Some((_, name)) = profile.next_opening().filter(|n| n.0 == r + 1) {
+        next += &format!("   OPENS {name}");
     }
     let mut lines = vec![next];
-    let share = |c: &(&str, u32, u32)| c.1 as f32 / c.2 as f32;
-    if let Some((name, have, target)) = profile.challenges().into_iter().filter(|c| c.1 < c.2).max_by(|a, b| share(a).total_cmp(&share(b))) {
-        lines.push(format!("{name}   {have} / {target}"));
+    let open = profile.daily().into_iter().filter(|g| !g.done());
+    if let Some(g) = open.max_by(|a, b| a.share().total_cmp(&b.share())) {
+        lines.push(format!("{}   {} / {}", g.name, g.have, g.target));
     }
-    let name = gun.stats().name;
-    let kills = profile.mastery.get(name).copied().unwrap_or(0);
-    if let Some(level) = MASTERY.iter().position(|&m| m > kills) {
-        lines.push(format!("{}   {kills} / {} KILLS TO MASTERY {}", name.to_uppercase(), MASTERY[level], ROMAN[level]));
+    let (kills, level, target) = profile.mastery(gun);
+    if let Some(target) = target {
+        lines.push(format!("{}   {kills} / {target} KILLS TO MASTERY {}", gun.stats().name.to_uppercase(), ROMAN[level]));
     }
     lines.join("\n")
-}
-
-pub fn round_summary(p: &mut ChildSpawnerCommands, profile: &Profile, round: &Round) {
-    let k = 1.0 - (1.0 - round.counted).powi(3);
-    let xp = (round.xp as f32 * k).round() as u32;
-    let (r, into, need) = rank(profile.xp);
-    let next = UNLOCKS.iter().find(|u| u.0 > r);
-    p.spawn((
-        Node {
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Center,
-            min_width: px(360),
-            padding: UiRect::new(px(32), px(32), px(12), px(14)),
-            border: UiRect::top(px(2)),
-            row_gap: px(6),
-            ..default()
-        },
-        BackgroundColor(PANEL),
-        BorderColor::all(GOLD),
-    ))
-    .with_children(|p| {
-        p.spawn(Node { column_gap: px(14), align_items: AlignItems::Center, ..default() }).with_children(|p| {
-            p.spawn((text("ROUND XP", 11.0, GOLD), LetterSpacing::Px(3.0)));
-            p.spawn(text(format!("+{xp}"), 30.0, INK));
-        });
-        p.spawn(Node { column_gap: px(10), align_items: AlignItems::Center, ..default() }).with_children(|p| {
-            p.spawn(caps(format!("RANK {r}"), 11.0, GOLD));
-            p.spawn((Node { width: px(220), height: px(4), ..default() }, BackgroundColor(TRACK)))
-                .with_child((Node { width: percent(100.0 * into as f32 / need as f32), height: percent(100), ..default() }, BackgroundColor(GOLD)));
-            p.spawn(caps(format!("{} XP TO GO", need - into), 10.0, DIM));
-        });
-        if let Some(&(at, slot, style)) = next {
-            p.spawn(caps(format!("NEXT UNLOCK   {} AT RANK {at}", look_name(slot, style)), 10.0, DIM));
-        }
-        p.spawn((caps("DAILY CHALLENGES", 10.0, GOLD), Node { margin: UiRect::top(px(6)), ..default() }));
-        for (name, have, target) in profile.challenges() {
-            let done = have >= target;
-            p.spawn(Node { column_gap: px(12), width: percent(100), justify_content: JustifyContent::SpaceBetween, ..default() }).with_children(|p| {
-                p.spawn(caps(name, 11.0, if done { GOLD } else { INK }));
-                p.spawn(caps(if done { "DONE".to_string() } else { format!("{have} / {target}") }, 11.0, if done { GOLD } else { DIM }));
-            });
-        }
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ranks_take_more_xp_each_time_and_unlocks_climb() {
-        assert_eq!(rank(0), (1, 0, 300));
-        assert_eq!(rank(300), (2, 0, 600));
-        assert_eq!(rank(899), (2, 599, 600));
-        assert_eq!(rank(1_000_000).2, 1000 + 250 * (rank(1_000_000).0 as u64 - 1));
-        assert!(UNLOCKS.windows(2).all(|w| w[0].0 < w[1].0));
-        assert_eq!(UNLOCKS.len(), Slot::ALL.iter().map(|s| s.styles().len() - 1).sum::<usize>());
-    }
-
-    #[test]
-    fn each_day_has_three_different_challenges() {
-        for day in 0..50 {
-            let [a, b, c] = challenges(day);
-            assert!(a != b && b != c && a != c);
-        }
-    }
 }

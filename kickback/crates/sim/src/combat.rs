@@ -1,9 +1,11 @@
 use glam::Vec2;
 
-use crate::{BODY_RADIUS, Bullet, DT, Event, Grenade, HEAD_RADIUS, HitZone, PRONE_HEIGHT, PlayerId, STAND_HEIGHT, Soldier, WeaponKind, World, map::{Material, TerrainHit}};
+use crate::{BODY_RADIUS, Bullet, DT, Event, Grenade, HEAD_RADIUS, HitZone, PRONE_HEIGHT, PlayerId, STAND_HEIGHT, Soldier, WeaponKind, World, map::{Map, Material, TerrainHit}};
 
-const MAX_RECOIL: f32 = 0.3;
-const RECOIL_RECOVERY: f32 = 3.0;
+pub const MAX_RECOIL: f32 = 0.3;
+/// The arms bring the gun back all the time, so a long burst climbs a little and then stays there.
+pub const RECOIL_FADE: f32 = 5.5;
+const BOT_RECOVERY: f32 = 3.0;
 pub(crate) const BULLET_GRAVITY: f32 = 350.0;
 /// Air slows a bullet by this share each second, so long shots arc down.
 pub(crate) const BULLET_DRAG: f32 = 0.3;
@@ -11,6 +13,13 @@ pub(crate) const BULLET_DRAG: f32 = 0.3;
 pub(crate) fn flight_time(dist: f32, speed: f32) -> Option<f32> {
     let left = 1.0 - dist * BULLET_DRAG / speed;
     (left > 0.05).then(|| -left.ln() / BULLET_DRAG)
+}
+
+/// How far the sights lift the barrel, in radians, so that a bullet falls right onto the point at `to` from the shoulder.
+pub(crate) fn holdover(to: Vec2, stats: &crate::weapons::WeaponStats) -> f32 {
+    let dist = to.length().max(1.0);
+    let Some(time) = flight_time((dist - stats.barrel).max(0.0), stats.bullet_speed).filter(|_| stats.blast.is_none()) else { return 0.0 };
+    (0.5 * BULLET_GRAVITY * time * time * to.x.abs() / (dist * dist)).min(0.2)
 }
 
 /// A bullet chips a hole this big into earth.
@@ -52,30 +61,36 @@ pub fn step(world: &mut World) {
 }
 
 /// Near misses within this of an enemy's head pin the enemy down. Closer ones pin more.
-const PIN_REACH: f32 = 90.0;
-const PIN_PER_MISS: f32 = 0.2;
-const PIN_FADE: f32 = 0.35;
+const PIN_REACH: f32 = 110.0;
+const PIN_PER_MISS: f32 = 0.28;
+const PIN_FADE: f32 = 0.24;
 /// A machine gun pins this much more: its job is to keep heads down.
 const PIN_MACHINE_GUN: f32 = 2.0;
 /// A pinned soldier shoots wider, by up to this much more spread.
-const PINNED_SPREAD: f32 = 0.6;
+pub const PINNED_SPREAD: f32 = 2.0;
+/// From farther than this one bullet never kills a healthy man: there is a chance to get down.
+const FAR: f32 = 700.0;
+const FAR_DAMAGE: f32 = 65.0;
+/// The bots fire bursts at places. What flies on farther than this hurts nobody.
+const SPENT: f32 = 1800.0;
 /// Paid to the shooter who pins an enemy down.
 pub const SUPPRESS_SCORE: u32 = 1;
 
 /// What the stance, the sights and the movement make of the gun's spread and kick.
-pub fn steadiness(s: &Soldier) -> (f32, f32) {
+pub fn steadiness(map: &Map, s: &Soldier) -> (f32, f32) {
     let kind = s.held().kind;
+    let rests = !s.crouching && rests_on_edge(map, s);
     let (spread, kick) = if !s.grounded {
         (3.0, 1.5)
     } else if s.prone {
         (0.4, 0.4)
-    } else if s.crouching {
+    } else if s.crouching || rests {
         (0.65, 0.65)
     } else {
         (1.0, 1.0)
     };
     // A machine gun is wild until its weight rests on something.
-    let (spread, kick) = if kind == WeaponKind::Lmg && s.grounded && (s.prone || s.crouching) { (spread * 0.3, kick * 0.5) } else { (spread, kick) };
+    let (spread, kick) = if kind == WeaponKind::Lmg && s.grounded && (s.prone || s.crouching || rests || s.mount.is_some()) { (spread * 0.25, kick * 0.5) } else { (spread, kick) };
     // The sights also take some of the kick.
     let (spread, kick) = if s.aiming { (spread * s.held().stats().aimed, kick * 0.75) } else { (spread, kick) };
     let jolt = match kind {
@@ -84,6 +99,12 @@ pub fn steadiness(s: &Soldier) -> (f32, f32) {
         _ => 1.0,
     };
     (spread * (1.0 + jolt * s.vel.length() / 300.0), kick)
+}
+
+/// A standing man leans his gun on the edge of a trench, on sandbags or on a low wall right in front of him.
+pub fn rests_on_edge(map: &Map, s: &Soldier) -> bool {
+    let ahead = |h: f32| map.raycast(s.pos + Vec2::Y * h, s.pos + Vec2::new(s.facing * 60.0, h)).is_some();
+    s.grounded && s.vel.x.abs() < 40.0 && ahead(20.0) && !ahead(34.0)
 }
 
 /// Pins down the living enemies a bullet passes close to on its way from `from` to `to`.
@@ -123,7 +144,7 @@ fn record_history(world: &mut World) {
 
 fn fire(world: &mut World) {
     let busy = crate::rules::revivals(world).into_iter().map(|(r, _)| r).collect::<Vec<_>>();
-    let World { soldiers, bullets, grenades, events, rng, next_id, .. } = world;
+    let World { soldiers, bullets, grenades, events, rng, next_id, map, .. } = world;
     for s in soldiers.iter_mut() {
         let held = s.input.fire;
         let pressed = held && !s.prev_input.fire;
@@ -160,8 +181,11 @@ fn fire(world: &mut World) {
                 }
             }
         }
+        if !s.is_bot {
+            s.recoil *= (-RECOIL_FADE * DT).exp();
+        }
         let hands_busy = s.hands_busy();
-        let (spread_mult, kick_mult) = steadiness(s);
+        let (spread_mult, kick_mult) = steadiness(map, s);
         let muzzle = s.muzzle();
         let dir = s.aim_dir();
         let (w, stats) = match (s.mount.as_mut(), manned.as_ref()) {
@@ -177,7 +201,10 @@ fn fire(world: &mut World) {
         let law = w.kind == WeaponKind::Rocket;
         // The LAW is aimed crouched and held a second before it fires.
         s.law_aim = if law && held && s.crouching && s.holding.is_none() && ready && w.ammo > 0 && w.reload_left <= 0.0 { s.law_aim + DT } else { 0.0 };
-        let pulled = if law { s.law_aim >= crate::weapons::LAW_AIM - 1e-4 } else if stats.automatic { held } else { pressed };
+        let pulled = if w.kind == WeaponKind::Tools {
+            // `engineer` strikes with them.
+            false
+        } else if law { s.law_aim >= crate::weapons::LAW_AIM - 1e-4 } else if stats.automatic { held } else { pressed };
         let trigger = !hands_busy && s.holding.is_none() && !busy.contains(&s.id) && pulled;
         let can_fire = w.ammo > 0 && w.reload_left <= 0.0 && !w.overheated;
         if w.kind == WeaponKind::Minigun {
@@ -192,15 +219,9 @@ fn fire(world: &mut World) {
             w.heat += w.kind.heat_per_shot();
             w.overheated = w.heat >= 1.0;
             let spread = stats.spread * spread_mult * (1.0 + PINNED_SPREAD * s.pinned.min(1.0));
-            if let Some(blast) = &stats.blast {
+            if stats.blast.is_some() {
                 let jitter = (rng.f32() * 2.0 - 1.0) * spread;
-                let (pos, vel) = if w.kind == WeaponKind::Mortar {
-                    let from = s.pos + Vec2::Y * 36.0;
-                    let gravity = crate::grenades::GRAVITY * blast.gravity;
-                    (from, Vec2::from_angle(jitter).rotate(crate::emplacements::mortar_launch(from, s.input.aim, stats.bullet_speed, gravity)))
-                } else {
-                    (muzzle, Vec2::from_angle(s.aim_angle + jitter) * stats.bullet_speed)
-                };
+                let (pos, vel) = (muzzle, Vec2::from_angle(s.aim_angle + jitter) * stats.bullet_speed);
                 grenades.push(Grenade { id: *next_id, owner: s.id, team: s.team, pos, vel, fuse: SHELL_FUSE, weapon: Some(w.kind), kind: crate::GrenadeKind::Frag });
                 *next_id += 1;
             }
@@ -222,8 +243,9 @@ fn fire(world: &mut World) {
             }
             events.push(Event::Shot { shooter: s.id, muzzle, dir, weapon: w.kind });
             s.recoil = (s.recoil + stats.kick * kick_mult * (0.7 + 0.6 * rng.f32())).min(MAX_RECOIL);
-        } else if ready {
-            s.recoil = (s.recoil - RECOIL_RECOVERY * DT).max(0.0);
+        } else if ready && s.is_bot {
+            // Their gun climbs until they let go. With a steady one no trench would hold.
+            s.recoil = (s.recoil - BOT_RECOVERY * DT).max(0.0);
         }
         if !hands_busy && w.reload_left <= 0.0 && w.spare > 0 && (w.ammo == 0 || (s.input.reload && w.ammo < stats.mag)) {
             w.reload_left = w.reload_seconds();
@@ -259,7 +281,7 @@ fn select(s: &mut Soldier, events: &mut Vec<Event>) {
         gun(s, secondary, events);
     }
     let dry = s.weapon.ammo == 0 && s.weapon.spare == 0 && s.weapon.reload_left <= 0.0;
-    if !s.using_secondary && s.holding.is_none() && s.has_primary() && dry {
+    if !s.using_secondary && s.holding.is_none() && s.has_primary() && dry && s.secondary.kind != WeaponKind::Tools {
         gun(s, true, events);
     }
 }
@@ -276,7 +298,11 @@ fn move_bullets(world: &mut World) {
         b.vel.y -= BULLET_GRAVITY * DT;
         b.vel *= 1.0 - BULLET_DRAG * DT;
         let to = from + b.vel * DT;
-        let wall = world.map.raycast(from, to);
+        if crate::horde::meets(world, b, from, to) {
+            return false;
+        }
+        let map = &world.map;
+        let wall = map.raycast(from, to);
         let wall_t = wall.map_or(f32::MAX, |h| h.t);
         // Enemies are tested where the shooter saw them, the terrain as it is now.
         let past = (b.view_delay_ticks > 0)
@@ -284,7 +310,8 @@ fn move_bullets(world: &mut World) {
             .flatten()
             .and_then(|tick| world.history.iter().rev().find(|(t, _)| *t == tick))
             .map(|(_, poses)| poses.as_slice());
-        if let Some((i, zone, t)) = first_soldier_hit(&world.soldiers, past, b, from, to, wall_t) {
+        if let Some((i, zone, t)) = first_soldier_hit(&world.soldiers, past, b, from, to, wall_t)
+        {
             hit(world, i, b, zone, from + (to - from) * t);
             return false;
         }
@@ -312,6 +339,40 @@ fn move_bullets(world: &mut World) {
         true
     });
     world.bullets = bullets;
+}
+
+/// What a bullet did in one tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Flight {
+    On,
+    /// It stopped at a wall with this normal.
+    Wall(Vec2),
+    /// It stopped at an enemy.
+    Man,
+    Gone,
+}
+
+/// One tick of a bullet that only a client draws. It leaves the bullet where it stopped.
+pub fn fly(world: &World, b: &mut Bullet) -> Flight {
+    let from = b.pos;
+    b.vel.y -= BULLET_GRAVITY * DT;
+    b.vel *= 1.0 - BULLET_DRAG * DT;
+    b.life -= DT;
+    let to = from + b.vel * DT;
+    let wall = world.map.raycast(from, to);
+    if let Some((_, _, t)) = first_soldier_hit(&world.soldiers, None, b, from, to, wall.map_or(f32::MAX, |h| h.t)) {
+        b.pos = from + (to - from) * t;
+        return Flight::Man;
+    }
+    if crate::horde::in_the_way(world, from, to) {
+        return Flight::Gone;
+    }
+    b.pos = wall.map_or(to, |h| h.point);
+    match wall {
+        Some(h) => Flight::Wall(h.normal),
+        None if b.life > 0.0 => Flight::On,
+        None => Flight::Gone,
+    }
 }
 
 fn first_soldier_hit(soldiers: &[Soldier], past: Option<&[Pose]>, b: &Bullet, from: Vec2, to: Vec2, mut best_t: f32) -> Option<(usize, HitZone, f32)> {
@@ -371,7 +432,7 @@ fn hit_circles(pos: Vec2, height: f32, facing: f32) -> [(HitZone, Vec2, f32); 4]
 }
 
 /// Where along `from..to` (0..1) the segment enters the circle.
-fn ray_circle(from: Vec2, to: Vec2, center: Vec2, radius: f32) -> Option<f32> {
+pub(crate) fn ray_circle(from: Vec2, to: Vec2, center: Vec2, radius: f32) -> Option<f32> {
     let f = from - center;
     let c = f.length_squared() - radius * radius;
     if c <= 0.0 {
@@ -396,7 +457,13 @@ fn hit(world: &mut World, i: usize, b: &Bullet, zone: HitZone, pos: Vec2) {
         HitZone::Legs => 0.6,
     };
     let falloff = (1.5 - 0.5 * (BULLET_LIFE - b.life) / b.full_for).clamp(0.5, 1.0);
-    let damage = b.damage * zone_mult * falloff;
+    let shooter = world.soldier(b.owner);
+    let gap = shooter.map_or(0.0, |s| s.pos.distance(pos));
+    if gap > SPENT && shooter.is_some_and(|s| s.is_bot) {
+        return;
+    }
+    let most = if gap > FAR { FAR_DAMAGE } else { f32::MAX };
+    let damage = (b.damage * zone_mult * falloff).min(most) * crate::drill::harm(world, i);
     let dir = b.vel.normalize_or_zero();
     let s = &mut world.soldiers[i];
     s.health -= damage;
@@ -436,7 +503,6 @@ pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon
     (v.swing_left, v.stagger, v.slide_left, v.settle) = (0.0, 0.0, 0.0, 0.0);
     v.bleed = 0.0;
     v.deaths += 1;
-    v.spree = 0;
     v.respawn_in = crate::rules::RESPAWN_SECONDS;
     let (victim, pos, vel) = (v.id, v.pos, v.vel + push);
     if v.has_primary() {
@@ -449,7 +515,6 @@ pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon
     {
         k.kills += 1;
         k.score += crate::rules::KILL_SCORE;
-        k.spree = (k.spree + 1).min(crate::rules::MAX_SPREE);
     }
     crate::emplacements::leave(world, i);
     world.events.push(Event::Killed { victim, killer, weapon, zone, cause, pos, vel });
@@ -500,12 +565,11 @@ mod tests {
         let head = w.soldiers[1].head_center();
         shoot_at(&mut w, head);
         assert!(!w.soldiers[1].alive);
-        assert_eq!(w.soldiers[0].spree, 1);
         assert!(w.events.iter().any(|e| matches!(e, Event::Killed { zone: Some(HitZone::Head), .. })));
     }
 
     #[test]
-    fn rifle_torso_takes_nine_hits_and_a_kill_adds_a_spree_point() {
+    fn rifle_torso_takes_nine_hits() {
         let mut w = duel();
         let chest = chest(&w.soldiers[1]);
         let mut hits = 0;
@@ -521,7 +585,30 @@ mod tests {
         assert_eq!(hits, 9);
         assert_eq!(w.soldiers[1].deaths, 1);
         assert_eq!(w.soldiers[0].kills, 1);
-        assert_eq!((w.soldiers[0].spree, w.soldiers[1].spree), (1, 0));
+    }
+
+    #[test]
+    fn a_bullet_lands_on_the_crosshair_and_a_long_burst_stays_near_it() {
+        let mut w = duel();
+        w.soldiers.truncate(1);
+        let at = Vec2::new(900.0, 60.0);
+        w.soldiers[0].input = crate::Input { aim: at, crouch: true, ..Default::default() };
+        w.freeze_left = 0.0;
+        let id = w.soldiers[0].id;
+        let mut worst = Vec::new();
+        for tick in 0..150 {
+            w.soldiers[0].input.fire = tick < 120;
+            crate::movement::step_one(&mut w, id);
+            for b in &w.bullets {
+                let next = b.pos + b.vel * DT;
+                if b.pos.x < at.x && next.x >= at.x {
+                    worst.push(b.pos.lerp(next, (at.x - b.pos.x) / (next.x - b.pos.x)).y - at.y);
+                }
+            }
+            step(&mut w);
+        }
+        assert!(worst[0].abs() < 14.0, "the first round is off by {}", worst[0]);
+        assert!(worst.len() > 15 && worst.iter().all(|d| d.abs() < 50.0), "{worst:?}");
     }
 
     #[test]
@@ -744,11 +831,11 @@ mod tests {
     }
 
     #[test]
-    fn recoil_climbs() {
+    fn a_burst_climbs_and_then_settles() {
         let mut w = duel();
         w.soldiers[0].input.fire = true;
         let mut angles = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..120 {
             let s = &mut w.soldiers[0];
             s.aim_angle = s.recoil * s.facing;
             step(&mut w);
@@ -759,6 +846,6 @@ mod tests {
             }
         }
         assert!(angles.len() >= 5);
-        assert!(angles[4] > angles[0] + 0.03);
+        assert!(angles[4] > angles[0] + 0.008 && angles.iter().all(|a| *a < 0.04), "{angles:?}");
     }
 }

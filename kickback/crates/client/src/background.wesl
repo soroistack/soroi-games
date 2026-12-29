@@ -6,14 +6,12 @@ struct Backdrop {
     params: vec4<f32>,
     // how much it is day, night (0..DARKEST) and dawn
     day: vec4<f32>,
-    // the last heavy shell far off: where across the sky, when, how strong
-    shell: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: Backdrop;
 // The map's biomes, see Biomes in weather.rs: the share of each biome (autumn, winter, steppe, marsh) in the end,
-// middle and centre bands, the band edges, then what falls and the fog in each biome now.
-@group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> biome: array<vec4<f32>, 6>;
+// middle and centre bands, the band edges, the front, then the weather and the ground in columns across the map.
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> biome: array<vec4<f32>, 53>;
 
 // Must match CAM_REF_Y in background.rs.
 const CAM_REF_Y: f32 = 200.0;
@@ -49,7 +47,7 @@ fn fbm(p: vec2<f32>, octaves: i32) -> f32 {
     var v = 0.0;
     var a = 0.5;
     var q = p;
-    for (var i = 0; i < octaves; i++) {
+    for (var i = 0; i < min(octaves, 6); i++) {
         v += a * noise(q);
         q = q * 2.03 + vec2(17.1, 9.2);
         a *= 0.5;
@@ -64,6 +62,40 @@ fn biomes(x: f32) -> vec4<f32> {
     let middle = smoothstep(e.x - e.z * 0.5, e.x + e.z * 0.5, d);
     let centre = smoothstep(e.y - e.z * 0.5, e.y + e.z * 0.5, d);
     return mix(mix(biome[0], biome[1], middle), biome[2], centre);
+}
+
+// One value at world x from the columns that start at `first`. 5: rain, snow, dust, fog. 29: how wet the ground is,
+// fresh snow on it, gloom, wind. Must match COLUMNS in weather.rs.
+fn across(x: f32, first: u32) -> vec4<f32> {
+    let f = clamp(x / max(biome[4].x, 1.0), 0.0, 22.999);
+    let i = u32(f);
+    return mix(biome[first + i], biome[first + i + 1u], f - f32(i));
+}
+
+// A bank of cloud on its way: a dark shelf over the sky with rain hanging under it and lightning inside. It stands far
+// off at first and slides overhead with its front.
+fn storm_front(c: vec3<f32>, rel: vec2<f32>, cam_x: f32, y: f32) -> vec3<f32> {
+    let strong = biome[4].z;
+    if strong <= 0.0 {
+        return c;
+    }
+    let t = globals.time;
+    let edge = (biome[4].y - cam_x) * 0.18;
+    let ragged = 300.0 * (fbm(vec2(y / 190.0, t * 0.02 + 5.0), 3) - 0.5) + 0.35 * (y - 420.0);
+    let into = edge + ragged - rel.x;
+    let cover = smoothstep(-90.0, 130.0, into) * (1.0 - smoothstep(1500.0, 2700.0, into)) * strong;
+    if cover <= 0.0 {
+        return c;
+    }
+    let n = fbm(vec2((rel.x - edge) / 330.0, y / 120.0 - t * 0.015), 4);
+    let light = 0.10 + 0.34 * material.day.x + 0.05 * material.day.z;
+    // Lit from the front along its lip, black in its belly.
+    let lip = 1.0 - smoothstep(0.0, 260.0, into);
+    let cloud = vec3(0.62, 0.72, 0.88) * light * (0.45 + 0.75 * n + 0.6 * lip) + vec3(0.55, 0.66, 0.9) * biome[4].w * (0.2 + n) * 0.8;
+    let shelf = smoothstep(330.0, 440.0, y + 120.0 * (n - 0.5));
+    // Under the shelf hangs what falls from it, in slanted veils.
+    let veil = (0.45 + 0.4 * noise(vec2((rel.x - y * 0.25) / 60.0, 2.0))) * (1.0 - shelf);
+    return mix(mix(c, mix(c, cloud, 0.7), cover * veil), cloud, cover * shelf * 0.88);
 }
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -137,35 +169,6 @@ fn sky_haze(rel: vec2<f32>, cam_y: f32) -> vec3<f32> {
     return c;
 }
 
-// The light of the last heavy shell, see FarShell in weather.rs: a bright pop, then a weaker one from what it hit.
-fn shell_light() -> f32 {
-    let age = globals.time - material.shell.y;
-    if age < 0.0 || age > 1.5 {
-        return 0.0;
-    }
-    return material.shell.z * (exp(-age * 4.5) + 0.55 * exp(-max(age - 0.09, 0.0) * 9.0) * step(0.09, age));
-}
-
-// Beams that search the sky from behind the hills. Returns their light at this point of the sky.
-fn searchlights(p: vec2<f32>) -> f32 {
-    var sum = 0.0;
-    for (var k = 0; k < 3; k++) {
-        let kf = f32(k);
-        let foot = vec2(-1050.0 + 980.0 * kf + 140.0 * sin(kf * 5.0), 235.0);
-        let angle = 1.57 + 0.5 * sin(globals.time * (0.09 + 0.03 * kf) + kf * 2.4) + 0.16 * sin(globals.time * 0.31 + kf);
-        let d = p - foot;
-        let along = dot(d, vec2(cos(angle), sin(angle)));
-        if along < 0.0 {
-            continue;
-        }
-        let across = abs(dot(d, vec2(-sin(angle), cos(angle))));
-        let width = 5.0 + along * 0.035;
-        // It rises out of the haze, so it has no cut edge at the ridge.
-        sum += (1.0 - smoothstep(0.0, width, across)) * exp(-along / 700.0) * smoothstep(40.0, 420.0, along) * 1.5;
-    }
-    return sum;
-}
-
 // The stars: one per grid cell at most, a few bright ones that twinkle.
 fn stars(p: vec2<f32>) -> f32 {
     let q = p / 17.0;
@@ -208,32 +211,8 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
         c = mix(c, c * 0.55 + vec3(0.03, 0.012, 0.008), streak_a * 0.7);
     }
 
-    // A battle far off: now and then a shell flash low behind the hills lights the clouds from below.
-    var flash = 0.0;
     let slot = floor(t / 1.7);
-    for (var k = 0; k < 2; k++) {
-        let s = slot - f32(k);
-        if hash(vec2(s, 4.1)) > 0.45 {
-            let age = t - (s + 0.6 * hash(vec2(s, 9.7))) * 1.7;
-            // A bright pop, then a second weaker one: the shell, then what it hit.
-            let env = select(0.0, exp(-age * 6.0) + 0.5 * exp(-max(age - 0.14, 0.0) * 7.0) * step(0.14, age), age >= 0.0);
-            let at = vec2((hash(vec2(s, 2.3)) - 0.5) * 3600.0, 290.0);
-            let d = vec2(x, y) - at;
-            flash += env * exp(-length(d * vec2(0.45, 1.0)) / 230.0) * (0.5 + 0.5 * hash(vec2(s, 6.6)));
-        }
-    }
-    // A heavy shell: its light flickers up behind the hills. The boom follows.
-    flash += shell_light() * 1.9 * exp(-length((vec2(x, y) - vec2(material.shell.x, 280.0)) * vec2(0.5, 1.0)) / 360.0);
-    // The war searches the sky for planes when it is dark.
-    var beams = max(night, 0.45 * (1.0 - material.day.x) * (1.0 - material.day.z));
-    if beams > 0.02 && y > 260.0 {
-        beams *= searchlights(vec2(x, y));
-    } else {
-        beams = 0.0;
-    }
-    c += vec3(0.42, 0.52, 0.66) * beams * 0.17;
-    c += vec3(1.0, 0.55, 0.25) * flash * 0.3;
-    // Each of those shells leaves a dark column of smoke that climbs and leans with the wind, then thins out.
+    // Fires far off: dark columns of smoke that climb and lean with the wind, then thin out.
     for (var k = 0; k < 6; k++) {
         let s = slot - f32(k);
         let age = t - (s + 0.6 * hash(vec2(s, 9.7))) * 1.7;
@@ -241,8 +220,9 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
         if hash(vec2(s, 4.1)) > 0.45 && age > 0.0 && up > 0.0 {
             let rise = 40.0 + age * 26.0;
             let cx = (hash(vec2(s, 2.3)) - 0.5) * 3600.0 + up * 0.4 + sin(up * 0.03 + s) * 6.0;
-            let w = 10.0 + up * 0.3;
-            let body = (1.0 - smoothstep(w * 0.5, w, abs(x - cx))) * (1.0 - smoothstep(rise * 0.6, rise, up)) * exp(-age / 8.0);
+            // It comes out of the haze of the horizon as wide as the fire.
+            let w = 24.0 + up * 0.26;
+            let body = (1.0 - smoothstep(w * 0.5, w, abs(x - cx))) * smoothstep(0.0, 80.0, up) * (1.0 - smoothstep(rise * 0.6, rise, up)) * exp(-age / 8.0);
             if body > 0.0 {
                 let puff = 0.55 + 0.45 * fbm(vec2(x / 38.0, (y - t * 14.0) / 38.0), 2);
                 c = mix(c, mix(vec3(0.08, 0.065, 0.06), vec3(0.24, 0.23, 0.22), material.day.x), body * puff * 0.5);
@@ -252,7 +232,7 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
 
     // Cloud and smoke bands, lit from below near the sun.
     let band = smoothstep(260.0, 420.0, y) * (1.0 - smoothstep(820.0, 1150.0, y));
-    let lit = clamp(exp(-length(sun) / 520.0) * 1.2 + (1.0 - smoothstep(300.0, 650.0, y)) * 0.35 + flash * 1.6, 0.0, 1.0);
+    let lit = clamp(exp(-length(sun) / 520.0) * 1.2 + (1.0 - smoothstep(300.0, 650.0, y)) * 0.35, 0.0, 1.0);
     if band > 0.0 {
         let cp = vec2(x / 850.0 + t * 0.004, y / 120.0);
         let warp = noise(cp * vec2(0.6, 1.0) + vec2(t * 0.002, 3.7)) * 0.5;
@@ -264,11 +244,13 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
             let noon_cloud = mix(vec3(0.4, 0.43, 0.48), vec3(0.92, 0.92, 0.94), 0.3 + 0.7 * underside);
             // At dawn the undersides catch rose, at night only the edges near the moon turn silver.
             let dawn_cloud = mix(vec3(0.09, 0.08, 0.14), vec3(0.72, 0.36, 0.33), lit * (0.4 + 0.6 * underside));
-            let night_cloud = mix(vec3(0.012, 0.018, 0.032), vec3(0.17, 0.22, 0.33), exp(-length(sun) / 260.0) * (0.35 + 0.65 * underside)) + vec3(0.4, 0.2, 0.08) * flash * 0.5 + vec3(0.16, 0.2, 0.26) * beams;
+            let night_cloud = mix(vec3(0.012, 0.018, 0.032), vec3(0.17, 0.22, 0.33), exp(-length(sun) / 260.0) * (0.35 + 0.65 * underside));
             let cloud = mix(mix(mix(dusk_cloud, noon_cloud, material.day.x), dawn_cloud, material.day.z), night_cloud, night);
             c = mix(c, cloud, dens * 0.8);
         }
     }
+
+    c = storm_front(c, rel, cam.x, y);
 
     // Dust specks drifting in the light.
     let dp = (rel + cam * 0.5 + vec2(t * 11.0, sin(t * 0.4) * 5.0)) / 19.0;
@@ -305,16 +287,10 @@ fn layer(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
         mist = (1.0 - smoothstep(ground - 20.0, ground + 110.0, y)) * (0.45 + 0.55 * drift) * (1.0 + 0.8 * b.w);
     }
     // Fog, snow and dust in the air hide the far ranges more.
-    let fall = b * biome[4];
-    let thick = clamp(dot(b, biome[5]) * 0.5 + fall.y * 0.3 + fall.z * 0.4 + b.z * 0.08, 0.0, 1.0) * step(p, 1.0);
+    let fall = across(cam.x + rel.x, 5u);
+    let thick = clamp(fall.w * 0.7 + fall.x * 0.2 + fall.y * 0.4 + fall.z * 0.4 + b.z * 0.08, 0.0, 1.0);
     let f = haze + (1.0 - haze) * clamp(0.35 * mist + thick * (1.0 - p), 0.0, 1.0);
-    // Shapes in front of the camera stay near black at any hour.
-    if p > 1.0 {
-        return mix(vec3(0.014, 0.014, 0.017) * grain * (1.0 + 1.6 * material.day.x), sky, 0.12 * f + 0.02 * material.day.x);
-    }
-    // A far shell lights the haze between the ranges, so they stand out against it for a moment.
-    let glow = shell_light() * exp(-length(vec2(rel.x + 0.05 * cam.x - material.shell.x, (y - ground - 60.0) * 1.6)) / 420.0);
-    return mix(base, sky, f) + vec3(1.0, 0.5, 0.2) * glow * haze * 0.55;
+    return mix(base, sky, f);
 }
 
 // Distance from `p` to the segment from `a` to `b`.
@@ -324,7 +300,7 @@ fn segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(p - a - ab * h);
 }
 
-// Lit windows in the far town. Some flicker like candles, and when shells fall close they go dark for a while.
+// Lit windows in the far town. Some flicker like candles, and some go dark for a while.
 fn windows(rel: vec2<f32>, cam: vec2<f32>) -> vec4<f32> {
     let p = material.params.y;
     let id = floor(vec2(rel.x + p * cam.x, local_y(rel.y, cam.y, p)) / vec2(9.0, 14.0));
@@ -334,23 +310,7 @@ fn windows(rel: vec2<f32>, cam: vec2<f32>) -> vec4<f32> {
     let awake = smoothstep(0.12, 0.2, hash(vec2(h * 71.0, floor(t / 23.0 + h * 9.0))));
     let color = mix(vec3(1.0, 0.5, 0.16), vec3(1.0, 0.72, 0.4), hash(id + 9.0));
     let lit = max(nightness(), 0.75 * (1.0 - material.day.x) * (1.0 - 0.5 * material.day.z));
-    return vec4(color * (0.35 + 0.55 * h), candle * awake * lit * 0.85);
-}
-
-fn turned(p: vec2<f32>, a: f32) -> vec2<f32> {
-    return vec2(p.x * cos(a) + p.y * sin(a), p.y * cos(a) - p.x * sin(a));
-}
-
-// A helicopter seen from the side, nose to +x, about 40 long.
-fn helicopter(p: vec2<f32>) -> f32 {
-    let body = smoothstep(1.08, 0.92, length((p - vec2(3.0, 0.0)) * vec2(1.0 / 11.0, 1.0 / 5.0)));
-    let boom = smoothstep(1.4, 0.6, segment(p, vec2(-4.0, 1.5), vec2(-24.0, 3.5)));
-    let fin = smoothstep(1.4, 0.6, segment(p, vec2(-24.0, 3.0), vec2(-27.0, 9.0)));
-    let mast = smoothstep(1.2, 0.5, segment(p, vec2(2.0, 4.0), vec2(2.0, 8.0)));
-    let skid = smoothstep(1.0, 0.4, segment(p, vec2(-5.0, -7.5), vec2(10.0, -7.5)));
-    let reach = 25.0 * (0.55 + 0.45 * abs(sin(globals.time * 31.0)));
-    let rotor = smoothstep(1.1, 0.3, abs(p.y - 8.5)) * step(abs(p.x - 2.0), reach) * 0.75;
-    return max(max(max(body, boom), max(fin, mast)), max(skid, rotor));
+    return vec4(color * (0.35 + 0.55 * h), candle * awake * lit * 0.85 * smoothstep(0.0, 0.3, p));
 }
 
 // A bird: two wings that beat, glide and beat again.
@@ -375,12 +335,13 @@ fn fire(uv: vec2<f32>) -> vec4<f32> {
     let halo = exp(-length(vec2(x * 4.5, (y - 0.05) * 9.0)) * 2.2) * flicker;
 
     let wind = 0.1 * pow(y, 1.5);
-    let width = 0.03 + 0.3 * y;
+    // As wide as the fire at its foot, which comes out of the haze behind the ridge.
+    let width = 0.13 + 0.17 * y;
     let sx = (x - wind) / width;
     let n = fbm(vec2(sx * 0.8 + seed, y * 3.2 - t * 0.12), 4);
-    let column = exp(-sx * sx * 2.2) * smoothstep(0.03, 0.14, y) * (1.0 - smoothstep(0.55, 1.0, y));
-    let smoke = clamp(column * smoothstep(0.22, 0.6, n) * 1.3, 0.0, 0.8);
-    let smoke_col = mix(vec3(0.06, 0.05, 0.048), vec3(0.5, 0.16, 0.04) * flicker, exp(-y * 9.0));
+    let column = exp(-sx * sx * 2.2) * smoothstep(0.02, 0.3, y) * (1.0 - smoothstep(0.5, 1.0, y));
+    let smoke = clamp(column * smoothstep(0.22, 0.6, n) * 1.2, 0.0, 0.7);
+    let smoke_col = mix(vec3(0.06, 0.05, 0.048), vec3(0.5, 0.16, 0.04) * flicker, exp(-y * 16.0));
 
     let light = vec3(4.0, 1.3, 0.3) * glow + vec3(0.9, 0.28, 0.06) * halo * 0.5;
     let a = clamp(smoke + glow * 0.9 + halo * 0.25, 0.0, 1.0);
@@ -391,8 +352,7 @@ fn fire(uv: vec2<f32>) -> vec4<f32> {
 const BATTLE_PARALLAX: f32 = 0.12;
 const FIGHT_EVERY: f32 = 1400.0;
 
-// A war going on far away: tracers traded across a ridge, hits that leave smoke, and now and then a plane
-// high up with flak bursting round it. Light adds up, smoke and planes cover.
+// A war going on far away: tracers traded across a ridge, and hits that leave smoke. Light adds up, smoke covers.
 fn battle(rel: vec2<f32>, cam: vec2<f32>) -> vec4<f32> {
     let t = globals.time;
     let x = rel.x + BATTLE_PARALLAX * cam.x;
@@ -412,7 +372,7 @@ fn battle(rel: vec2<f32>, cam: vec2<f32>) -> vec4<f32> {
             // Fire comes in bursts of a few seconds, then a lull.
             let burst = floor(t / 3.0 + hash(vec2(c, 5.0)));
             if hash(vec2(c, burst)) > 0.35 {
-                for (var n = 0; n < 8; n++) {
+                for (var n = 0; n < 5; n++) {
                     let nf = f32(n);
                     let run = t * 0.9 + hash(vec2(c, nf + 10.0));
                     let s = fract(run);
@@ -426,10 +386,11 @@ fn battle(rel: vec2<f32>, cam: vec2<f32>) -> vec4<f32> {
                     let head = mix(src, dst, s) + arc;
                     let tail = mix(src, dst, max(s - 0.03, 0.0)) + vec2(0.0, sin(max(s - 0.03, 0.0) * 3.14159) * arc.y / max(sin(s * 3.14159), 0.01));
                     let d = segment(vec2(x, y), tail, head);
-                    light += vec3(1.0, 0.5, 0.18) * (exp(-d * d * 1.5) * 1.6 + exp(-d / 3.0) * 0.12);
+                    // Dull and thin: a bright one looks like a bullet of the real fight.
+                    light += vec3(0.24, 0.1, 0.05) * exp(-d * d * 2.5);
                     // The muzzle flashes as the round leaves.
                     let m = length(vec2(x, y) - src);
-                    light += vec3(1.0, 0.7, 0.35) * exp(-m / 4.0) * smoothstep(0.04, 0.0, s) * 1.5;
+                    light += vec3(1.0, 0.7, 0.35) * exp(-m / 3.0) * smoothstep(0.04, 0.0, s) * 0.6;
                 }
             }
             // A heavier hit now and then: a flash, then smoke that climbs and spreads.
@@ -451,59 +412,6 @@ fn battle(rel: vec2<f32>, cam: vec2<f32>) -> vec4<f32> {
         }
     }
 
-    // Guns on the ground sweep the sky with streams of tracers when it is dark.
-    let darkness = max(nightness(), 0.6 * (1.0 - material.day.x) * (1.0 - material.day.z));
-    if darkness > 0.05 && y > 240.0 {
-        for (var k = 0; k < 2; k++) {
-            let kf = f32(k);
-            let gun = floor((x + 900.0 * kf) / 2300.0);
-            let slot = floor(t / 6.5 + kf * 0.5);
-            if hash(vec2(gun + 40.0 * kf, slot)) < 0.45 {
-                continue;
-            }
-            let foot = vec2((gun + 0.3 + 0.4 * hash(vec2(gun, 70.0 + kf))) * 2300.0 - 900.0 * kf, 250.0);
-            let since = t - (slot - kf * 0.5) * 6.5;
-            let aim = 1.57 + 0.75 * (hash(vec2(gun, slot + 80.0)) - 0.5) * 2.0 + 0.16 * sin(since * 1.1);
-            let d = vec2(x, y) - foot;
-            let along = dot(d, vec2(cos(aim), sin(aim)));
-            // Rounds that leave later follow the swinging barrel, so the stream hangs in a curve.
-            let across = dot(d, vec2(-sin(aim), cos(aim))) + along * along * 0.00022 * select(-1.0, 1.0, aim > 1.57);
-            if along > 0.0 && along < 900.0 && abs(across) < 9.0 {
-                let run = along / 46.0 - since * 11.0;
-                let id = floor(run);
-                // Four seconds of fire, then the last rounds climb away.
-                let fired = since - along / 506.0;
-                if fired > 0.0 && fired < 3.6 && hash(vec2(id, slot)) > 0.2 {
-                    let o = vec2((fract(run) - 0.5) * 46.0, across);
-                    let dot_light = exp(-dot(o * vec2(0.22, 0.9), o * vec2(0.22, 0.9))) + 0.1 * exp(-length(o) / 5.0);
-                    light += vec3(1.0, 0.42, 0.14) * dot_light * 1.5 * darkness * (1.0 - along / 900.0);
-                }
-            }
-        }
-    }
-
-    // Two helicopters fly over the front now and then, low over the ridges. At night they search the ground.
-    let sortie = floor(t / 41.0);
-    if hash(vec2(sortie, 90.0)) > 0.35 {
-        let half_width = 1.0 / view.clip_from_view[0][0];
-        let dir = select(-1.0, 1.0, hash(vec2(sortie, 91.0)) > 0.5);
-        for (var k = 0; k < 2; k++) {
-            let kf = f32(k);
-            let age = t - sortie * 41.0 - kf * 1.3;
-            let at = vec2(dir * (age * 74.0 - half_width - 260.0), 372.0 + 60.0 * hash(vec2(sortie, 92.0)) + 26.0 * kf + 5.0 * sin(t * 0.9 + kf * 2.0));
-            let o = vec2((rel.x - at.x) * dir, y - at.y);
-            if abs(o.x) < 60.0 && abs(o.y) < 40.0 {
-                dark = max(dark, helicopter(turned(o, -0.1) / (0.8 - 0.14 * kf)) * 0.92);
-                light += vec3(1.0, 0.12, 0.06) * exp(-length(o - vec2(-20.0, 2.0)) / 2.2) * step(0.86, fract(t * 1.1 + kf * 0.4)) * 2.0;
-            }
-            if k == 0 && o.y < 0.0 && o.y > -190.0 && darkness > 0.05 {
-                let lean = 0.25 * sin(t * 0.7) - 0.2;
-                let wide = 3.0 - o.y * 0.11;
-                light += vec3(0.5, 0.62, 0.8) * (1.0 - smoothstep(wide * 0.3, wide, abs(o.x - 6.0 + o.y * lean))) * (1.0 + o.y / 190.0) * 0.22 * darkness;
-            }
-        }
-    }
-
     // A flock of crows drifts over when the shooting far off lets it.
     let flight = floor(t / 27.0);
     if hash(vec2(flight, 95.0)) > 0.3 && nightness() < 0.6 {
@@ -518,46 +426,6 @@ fn battle(rel: vec2<f32>, cam: vec2<f32>) -> vec4<f32> {
                 let place = vec2(-170.0 * h + 60.0, 90.0 * (g - 0.5)) + vec2(9.0 * sin(t * 0.7 + 30.0 * h), 7.0 * sin(t * 1.1 + 30.0 * g));
                 dark = max(dark, bird((o - place) / (0.75 + 0.5 * g), h) * 0.85);
             }
-        }
-    }
-
-    // A plane crosses every half minute or so, high and small. Some trail smoke and sink.
-    let lane = floor(t / 32.0);
-    if hash(vec2(lane, 50.0)) > 0.3 {
-        let age = t - lane * 32.0;
-        let dir = select(-1.0, 1.0, hash(vec2(lane, 51.0)) > 0.5);
-        let hit = hash(vec2(lane, 52.0)) > 0.6;
-        let half_width = 1.0 / view.clip_from_view[0][0];
-        let px = dir * (age * 110.0 - half_width - 300.0);
-        let py = 400.0 + 120.0 * hash(vec2(lane, 53.0)) - select(0.0, age * age * 0.12, hit);
-        let local = vec2((rel.x - px) * dir, local_y(rel.y, cam.y, SKY_PARALLAX) - py);
-        if abs(local.y) < 40.0 && local.x > -1200.0 && local.x < 40.0 {
-            let body = length(local * vec2(1.0 / 15.0, 1.0 / 2.6));
-            let fin = step(-14.0, local.x) * step(local.x, -8.0) * step(0.0, local.y) * step(local.y, (local.x + 14.0) * 1.2);
-            let wing = length((local - vec2(1.0, -1.0)) * vec2(1.0 / 7.0, 1.0 / 1.2));
-            dark = max(dark, max(max(smoothstep(1.1, 0.9, body), fin), smoothstep(1.1, 0.9, wing)) * 0.95);
-            if hit && local.x < -10.0 {
-                let back = -local.x;
-                let w = 2.0 + back * 0.02;
-                let trail = exp(-local.y * local.y / (w * w)) * exp(-back / 500.0) * (0.4 + 0.6 * noise(vec2(rel.x / 9.0, t)));
-                dark = max(dark, trail * 0.6);
-                light += vec3(1.0, 0.45, 0.1) * exp(-length(local + vec2(4.0, 0.0)) / 2.5) * (0.6 + 0.4 * noise(vec2(t * 20.0, 0.0)));
-            }
-        }
-        // Flak bursts round its path: a pop of light, then a small dark puff that hangs.
-        for (var f = 0; f < 5; f++) {
-            let ff = f32(f);
-            let born = floor(age / 0.7) * 0.7 - ff * 0.7;
-            let fa = age - born;
-            if born < 0.0 || hash(vec2(lane * 13.0 + born, 60.0)) < 0.45 {
-                continue;
-            }
-            let bx = dir * (born * 110.0 - half_width - 300.0) + dir * (60.0 + 80.0 * hash(vec2(born, lane + 61.0))) * (hash(vec2(born, lane + 62.0)) - 0.3);
-            let by = 400.0 + 120.0 * hash(vec2(lane, 53.0)) + 60.0 * (hash(vec2(born, lane + 63.0)) - 0.5);
-            let o = vec2(rel.x - bx, local_y(rel.y, cam.y, SKY_PARALLAX) - by);
-            light += vec3(1.0, 0.75, 0.4) * exp(-length(o) / 3.0) * exp(-fa * 14.0) * 2.0;
-            let r = 3.0 + fa * 3.0;
-            dark = max(dark, exp(-dot(o, o) / (r * r)) * exp(-fa / 2.5) * 0.8);
         }
     }
 

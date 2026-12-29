@@ -7,10 +7,24 @@ mod audio;
 mod voice;
 #[cfg(feature = "background")]
 mod background;
+#[cfg(feature = "fx")]
+mod blast;
+#[cfg(feature = "fx")]
+mod roles_view;
 #[cfg(feature = "blood")]
 mod blood;
+mod barracks;
+#[cfg(feature = "hud")]
+mod build_bar;
 mod callout;
+mod cue;
+mod calls;
 mod camera;
+mod career;
+mod debrief;
+mod coach;
+#[cfg(feature = "fx")]
+mod engineer_view;
 #[cfg(feature = "fx")]
 mod fixtures;
 #[cfg(feature = "fx")]
@@ -19,32 +33,58 @@ mod fx;
 mod atmosphere;
 mod graphics;
 mod highlights;
+mod horde;
+mod honours;
+mod medal_art;
+mod modes;
+mod drill;
+mod hints;
+mod pages;
 #[cfg(feature = "glass")]
 mod glass;
 #[cfg(feature = "hud")]
 mod hud;
-#[cfg(feature = "lighting")]
 mod lighting;
 mod input;
 mod install;
 #[cfg(feature = "fx")]
+mod life;
+#[cfg(feature = "fx")]
 mod litter;
+#[cfg(feature = "fx")]
+mod tracks;
 #[cfg(feature = "music")]
 mod music;
 #[cfg(feature = "nature")]
+mod flora;
+#[cfg(feature = "nature")]
 mod nature;
+mod pad;
 mod paint;
 mod net_client;
+mod own_shots;
 #[cfg(feature = "menu")]
 mod menu;
 #[cfg(feature = "post")]
 mod post;
 mod progress;
+mod reel;
+mod replay;
+mod replay_ui;
+#[cfg(feature = "menu")]
+mod podium;
+mod clip;
+mod spectate;
+mod spout;
+mod struck;
+mod round;
+mod wardrobe;
+mod prompt;
 #[cfg(feature = "fx")]
-mod rail;
-mod halls;
-mod dam;
-mod setpiece;
+#[cfg(feature = "fx")]
+mod sites;
+#[cfg(feature = "fx")]
+mod smoke;
 #[cfg(feature = "ragdoll")]
 mod ragdoll;
 #[cfg(feature = "scoreboard")]
@@ -53,12 +93,20 @@ mod scoreboard;
 #[cfg(feature = "shop_ui")]
 mod bench;
 #[cfg(feature = "shop_ui")]
+mod focus;
+#[cfg(feature = "shop_ui")]
 mod shop_ui;
 #[cfg(feature = "nature")]
 mod underground;
 mod settings;
+mod tacmap;
+mod ui;
 mod shot;
 mod sight;
+#[cfg(feature = "fx")]
+mod shell_holes;
+#[cfg(feature = "fx")]
+mod trench_view;
 #[cfg(feature = "fx")]
 mod collapse_view;
 #[cfg(feature = "fx")]
@@ -70,16 +118,22 @@ mod anim;
 #[cfg(feature = "soldier_view")]
 mod clips;
 #[cfg(feature = "soldier_view")]
+mod dig;
+#[cfg(feature = "soldier_view")]
 mod soldier_view;
+#[cfg(feature = "soldier_view")]
+mod moves;
+#[cfg(feature = "fx")]
+mod gunfx;
 mod guns;
 #[cfg(feature = "terrain")]
 mod terrain;
 #[cfg(feature = "fx")]
 mod walls;
+mod surface;
 mod water;
 mod weather;
 #[cfg(feature = "fx")]
-mod works;
 
 use std::collections::HashMap;
 
@@ -101,21 +155,31 @@ pub struct PrevPositions(pub HashMap<PlayerId, Vec2>);
 /// Fira Sans Condensed SemiBold, cut down to Latin (SIL Open Font License 1.1). The HUD and all menus use it.
 pub const UI_FONT: Handle<Font> = bevy::asset::uuid_handle!("6f1c2a43-0d1e-4b7a-9a52-3c8e1f0b7d21");
 
+/// Smaller letters cannot be read in a fight.
+const LEAST_LETTERS: f32 = 13.0;
+
 /// The UI font with tabular figures, so changing numbers do not shift sideways.
 pub fn ui_font(size: f32) -> TextFont {
-    TextFont { font: UI_FONT.into(), font_size: FontSize::Px(size), font_features: [bevy::text::FontFeatureTag::TABULAR_FIGURES].into(), ..default() }
+    TextFont { font: UI_FONT.into(), font_size: FontSize::Px(size.max(LEAST_LETTERS)), font_features: [bevy::text::FontFeatureTag::TABULAR_FIGURES].into(), ..default() }
 }
+
+/// Everything in a UI tree that has a colour, for `fade_tree`.
+pub type Paints<'w, 's> = Query<
+    'w,
+    's,
+    (Option<&'static mut TextColor>, Option<&'static mut BackgroundColor>, Option<&'static mut BorderColor>, Option<&'static mut TextShadow>, Option<&'static mut ImageNode>),
+>;
 
 /// Multiplies the alpha of every colour under `root`. The caller rebuilds the tree each frame while it fades.
 pub fn fade_tree(
     root: Entity,
     alpha: f32,
     children: &Query<&Children>,
-    colors: &mut Query<(Option<&mut TextColor>, Option<&mut BackgroundColor>, Option<&mut BorderColor>, Option<&mut TextShadow>)>,
+    colors: &mut Paints,
 ) {
     let fade = |c: &mut Color| c.set_alpha(c.alpha() * alpha);
     for entity in children.iter_descendants(root) {
-        let Ok((text, background, border, shadow)) = colors.get_mut(entity) else { continue };
+        let Ok((text, background, border, shadow, image)) = colors.get_mut(entity) else { continue };
         if let Some(mut c) = text {
             fade(&mut c.0);
         }
@@ -129,6 +193,9 @@ pub fn fade_tree(
             }
         }
         if let Some(mut c) = shadow {
+            fade(&mut c.color);
+        }
+        if let Some(mut c) = image {
             fade(&mut c.color);
         }
     }
@@ -311,21 +378,39 @@ pub enum NoiseKind {
     Fall,
     /// Roof tiles sliding and breaking.
     Tiles,
-    /// One stroke of a crossing bell.
-    Bell,
-    /// The two-tone horn of the train.
+    /// The long horn of the relief at the farm.
     Horn,
-    /// Wheels over a rail joint.
+    /// A latch that falls shut.
     Clack,
-    /// The siren on the dam.
+    /// A siren far off.
     Siren,
-    /// The wall of the dam gives way.
-    Burst,
-    /// A second of falling water.
+    /// A second of rushing air.
     Rush,
+    /// Thick steel struck.
+    Clank,
+    /// A whistle on two fingers.
+    Signal,
+    /// One tick of a clockwork fuse.
+    Tick,
+    /// Fuel under pressure before it burns.
+    Hiss,
+    /// Half a second of a flame thrower.
+    Roar,
+    /// The step of a man in heavy plates.
+    Tread,
+    /// A hammer on wood.
+    Hammer,
+    /// A mate says something on the radio.
+    Radio,
+    /// One of the dead, far off or near.
+    Groan,
+    /// A fast one that has seen somebody.
+    Snarl,
+    /// A round or a blast goes into a body.
+    Splat,
 }
 
-/// One sim event, sent after each tick. Read it with `MessageReader<SimEvent>`.
+/// One sim event of the world on screen, sent after each tick. In a film it comes from the tape, see `replay`. Read it with `MessageReader<SimEvent>`.
 #[derive(Message, Clone, Debug)]
 pub struct SimEvent(pub Event);
 
@@ -363,24 +448,28 @@ fn main() {
     app.world_mut().resource_mut::<Assets<Font>>().insert(UI_FONT.id(), Font::from_bytes(include_bytes!("ui_font.ttf").to_vec())).unwrap();
     let mut world = World::new(seed);
     let me = world.add_player("You", false);
+    modes::start_from_env(&mut world);
     app.insert_resource(Sim(world))
         .insert_resource(LocalPlayer(me))
         .insert_resource(Time::<Fixed>::from_hz(TICK_HZ as f64))
         .init_resource::<PrevPositions>()
         .init_resource::<Suppression>()
-        .insert_resource(graphics::Graphics::load())
+        .add_plugins(graphics::GraphicsPlugin)
         .insert_resource(settings::Settings::load())
-        .add_systems(FixedUpdate, near_misses.after(TickSet::Step))
+        .add_systems(FixedUpdate, near_misses.after(replay::show))
         .add_systems(Update, suppression)
         .add_message::<SimEvent>()
         .add_message::<NearMiss>()
         .add_message::<Scatter>()
         .add_message::<Noise>()
+        .add_message::<cue::Cue>()
         .configure_sets(FixedUpdate, (TickSet::Input, TickSet::Step).chain())
-        .add_systems(FixedUpdate, step_sim.in_set(TickSet::Step).run_if(not(resource_exists::<net_client::NetStatus>)))
+        .add_systems(FixedUpdate, step_sim.in_set(TickSet::Step).run_if(not(resource_exists::<net_client::NetStatus>).and_then(horde::runs).and_then(pages::runs).and_then(not(replay::filming))))
         .add_plugins(net_client::NetClientPlugin)
-        .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin, weather::WeatherPlugin, water::WaterPlugin, paint::PaintPlugin))
-        .add_plugins((progress::ProgressPlugin, callout::CalloutPlugin, highlights::HighlightsPlugin));
+        .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin, weather::WeatherPlugin, water::WaterPlugin, surface::SurfacePlugin, paint::PaintPlugin))
+        .add_plugins((ui::UiKitPlugin, pad::PadPlugin, calls::CallsPlugin, tacmap::TacMapPlugin, coach::CoachPlugin))
+        .add_plugins((progress::ProgressPlugin, callout::CalloutPlugin, highlights::HighlightsPlugin, modes::ModesPlugin, honours::HonoursPlugin, barracks::BarracksPlugin))
+        .add_plugins((replay::ReplayPlugin, replay_ui::ReplayUiPlugin, clip::ClipPlugin, spectate::SpectatePlugin));
     #[cfg(target_arch = "wasm32")]
     app.add_systems(Update, tell_page_ready);
     app.add_systems(Update, toggle_fullscreen);
@@ -391,29 +480,33 @@ fn main() {
     #[cfg(feature = "blood")]
     app.add_plugins(blood::BloodPlugin);
     #[cfg(feature = "fx")]
-    app.add_plugins((fx::FxPlugin, fixtures::FixturesPlugin, litter::LitterPlugin, walls::WallsPlugin, collapse_view::CollapseViewPlugin, interior::InteriorPlugin, street::StreetPlugin, roofs::RoofsPlugin, rail::RailPlugin, halls::HallPlugin, dam::DamPlugin));
+    app.add_plugins((fx::FxPlugin, smoke::SmokePlugin, fixtures::FixturesPlugin, (litter::LitterPlugin, tracks::TracksPlugin), walls::WallsPlugin, collapse_view::CollapseViewPlugin, interior::InteriorPlugin, street::StreetPlugin, roofs::RoofsPlugin, engineer_view::EngineerViewPlugin, roles_view::RolesViewPlugin));
+    #[cfg(feature = "fx")]
+    app.add_plugins((life::LifePlugin, sites::SitesPlugin));
     #[cfg(feature = "glass")]
     app.add_plugins(glass::GlassPlugin);
     #[cfg(feature = "hud")]
-    app.add_plugins((hud::HudPlugin, setpiece::SetPiecePlugin));
+    app.add_plugins((hud::HudPlugin, build_bar::BuildBarPlugin));
     #[cfg(feature = "nature")]
-    app.add_plugins((nature::NaturePlugin, underground::UndergroundPlugin));
+    app.add_plugins((nature::NaturePlugin, flora::FloraPlugin, underground::UndergroundPlugin));
     #[cfg(feature = "music")]
     app.add_plugins(music::MusicPlugin);
     #[cfg(feature = "ragdoll")]
     app.add_plugins(ragdoll::RagdollPlugin);
     #[cfg(feature = "shop_ui")]
-    app.add_plugins((shop_ui::ShopUiPlugin, bench::BenchPlugin));
+    app.add_plugins((focus::FocusPlugin, shop_ui::ShopUiPlugin, bench::BenchPlugin));
     #[cfg(feature = "soldier_view")]
-    app.add_plugins(soldier_view::SoldierViewPlugin);
+    app.add_plugins((soldier_view::SoldierViewPlugin, moves::MovesPlugin));
     #[cfg(feature = "terrain")]
     app.add_plugins(terrain::TerrainPlugin);
     #[cfg(feature = "menu")]
-    app.add_plugins(menu::MenuPlugin);
+    app.add_plugins((menu::MenuPlugin, horde::HordePlugin, pages::PagesPlugin, drill::DrillPlugin, hints::HintsPlugin, podium::PodiumPlugin));
     #[cfg(feature = "scoreboard")]
     app.add_plugins(scoreboard::ScoreboardPlugin);
     #[cfg(feature = "atmosphere")]
     app.add_plugins(atmosphere::AtmospherePlugin);
+    #[cfg(feature = "fx")]
+    app.add_plugins((trench_view::TrenchViewPlugin, shell_holes::ShellHolesPlugin));
     #[cfg(feature = "lighting")]
     app.add_plugins(lighting::LightingPlugin);
     #[cfg(feature = "post")]
@@ -421,10 +514,10 @@ fn main() {
     app.run();
 }
 
-fn step_sim(mut sim: ResMut<Sim>, mut prev: ResMut<PrevPositions>, mut events: MessageWriter<SimEvent>) {
+fn step_sim(mut sim: ResMut<Sim>, mut prev: ResMut<PrevPositions>, mut events: MessageWriter<replay::LiveEvent>) {
     prev.0 = sim.0.soldiers.iter().map(|s| (s.id, s.pos)).collect();
     sim.0.step();
-    events.write_batch(sim.0.events.iter().cloned().map(SimEvent));
+    events.write_batch(sim.0.events.iter().cloned().map(replay::LiveEvent));
 }
 
 /// Where to draw a soldier this frame: between its last two tick positions.
@@ -454,7 +547,7 @@ mod tests {
             let mut count = 0;
             for i in 0..20 {
                 let pos = from + vel * (kickback_sim::DT * i as f32);
-                app.world_mut().resource_mut::<Sim>().0.bullets = vec![kickback_sim::Bullet { id: 1, owner: 0, team: kickback_sim::Team::Red, kind: kickback_sim::WeaponKind::Rifle, pos, vel, damage: 1.0, life: 1.0, view_delay_ticks: 0 }];
+                app.world_mut().resource_mut::<Sim>().0.bullets = vec![kickback_sim::Bullet { id: 1, owner: 0, team: kickback_sim::Team::Red, kind: kickback_sim::WeaponKind::Rifle, pos, vel, damage: 1.0, life: 1.0, full_for: 1.0, view_delay_ticks: 0 }];
                 app.update();
                 count += app.world_mut().resource_mut::<Messages<NearMiss>>().drain().count();
             }

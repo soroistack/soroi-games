@@ -228,20 +228,6 @@ def crawl():
     return keys
 
 
-def bomb_work():
-    """Kneeling at the bomb, hands busy on it. The game eases into it, then loops it."""
-    hip = (-3.0, 12.0)
-    feet = (((7.0, 1.5), 0.0), ((-14.0, 2.0), -1.25))
-    gun = ((-6.0, -2.0), -2.1)
-    keys = []
-    for i in range(7):
-        u = i / 6
-        a, b = math.sin(u * 2 * math.pi), math.sin(u * 4 * math.pi + 1.0)
-        hands = ((13.0 + 1.5 * a, -12.0 + 2.0 * max(b, 0.0)), (11.0 - 1.0 * a, -13.0 + 1.5 * max(-b, 0.0)))
-        keys.append((u, dict(hip=hip, lean=-0.55 + 0.03 * a, head=-0.5 + 0.06 * b, feet=feet, hands=hands, gun=gun)))
-    return keys
-
-
 def throw():
     """Grenade throw. 0..0.3 draws the hand back behind the head (held while charging), then the whip and follow-through."""
     grip = ("grip", 0, 0)
@@ -489,7 +475,6 @@ def main():
     mocap_action(arm, "run", "09_01.bvh")
     mocap_action(arm, "walk", "02_01.bvh")
     keyed_action(arm, "crawl", crawl(), loop=True, stride=30.0)
-    keyed_action(arm, "bomb_work", bomb_work(), loop=True, seconds=1.2)
     keyed_action(arm, "throw", throw(), seconds=1.0)
     keyed_action(arm, "air", air(), seconds=0.5)
     keyed_action(arm, "land", land(), seconds=0.5)

@@ -12,12 +12,12 @@ const GRASS: f32 = 7.0;
 // Cool sky seen in wet surfaces.
 const SHEEN: vec3<f32> = vec3<f32>(0.30, 0.36, 0.46);
 
-// How wet the outside surfaces are in each biome, then seconds for running water.
-@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> wet: array<vec4<f32>, 2>;
+// Seconds, for running water.
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> clock: vec4<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> feet: array<vec4<f32>, 8>;
 // The map's biomes, see Biomes in weather.rs: the share of each biome (autumn, winter, steppe, marsh) in the end,
-// middle and centre bands, the band edges, then what falls and the fog in each biome now.
-@group(constants::MATERIAL_BIND_GROUP) @binding(2) var<uniform> biome: array<vec4<f32>, 6>;
+// middle and centre bands, the band edges, the front, then the weather and the ground in columns across the map.
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var<uniform> biome: array<vec4<f32>, 53>;
 // The brightest lights near the camera, two each: (x, y, radius, 0) and the colour. Last the colour of the sun or moon.
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var<uniform> lights: array<vec4<f32>, 9>;
 const SNOW: vec3<f32> = vec3<f32>(0.42, 0.44, 0.5);
@@ -49,9 +49,27 @@ fn biomes(x: f32) -> vec4<f32> {
     return mix(mix(biome[0], biome[1], middle), biome[2], centre);
 }
 
+// One value at world x from the columns that start at `first`. 5: rain, snow, dust, fog. 29: how wet the ground is,
+// fresh snow on it, gloom, wind. Must match COLUMNS in weather.rs.
+fn across(x: f32, first: u32) -> vec4<f32> {
+    let f = clamp(x / max(biome[4].x, 1.0), 0.0, 22.999);
+    let i = u32(f);
+    return mix(biome[first + i], biome[first + i + 1u], f - f32(i));
+}
+
 // How wet the outside surfaces are at x. The marsh is never quite dry.
-fn wetness(b: vec4<f32>) -> f32 {
-    return min(dot(b, wet[0]) + 0.3 * b.w, 1.0);
+fn wetness(x: f32, b: vec4<f32>) -> f32 {
+    return min(across(x, 29u).x + 0.3 * b.w, 1.0);
+}
+
+// How deep the snow lies at x: always some in winter, more after it fell, 0 to about 1.8.
+// It breaks up into patches where winter gives way.
+fn snow(x: f32, b: vec4<f32>) -> f32 {
+    if b.y <= 0.0 {
+        return 0.0;
+    }
+    let patches = smoothstep(0.0, 0.3, b.y - 0.65 * noise(vec2<f32>(x * 0.03, 12.0)));
+    return b.y * patches * (0.8 + across(x, 29u).y);
 }
 
 // Mixes the look of each biome by its share: autumn is `c`.
@@ -133,27 +151,38 @@ fn stone(v: vec4<f32>, r: f32, px: f32) -> vec2<f32> {
 // Each layer is a calm flat tone with a clear edge, so the soldiers in front stand out.
 // `dug` is 1 in a crater and fades out past its rim. `bare` ground under a roof has no turf.
 fn ground_color(p: vec2<f32>, d: f32, b: vec4<f32>, px: f32, dug: f32, bare: bool) -> vec3<f32> {
-    let top = by_biome(b, vec3<f32>(0.046, 0.030, 0.019), vec3<f32>(0.046, 0.041, 0.042), vec3<f32>(0.104, 0.070, 0.040), vec3<f32>(0.027, 0.025, 0.018));
-    let sub = by_biome(b, vec3<f32>(0.092, 0.060, 0.036), vec3<f32>(0.076, 0.066, 0.062), vec3<f32>(0.146, 0.102, 0.060), vec3<f32>(0.062, 0.055, 0.041));
-    let clay = by_biome(b, vec3<f32>(0.128, 0.070, 0.034), vec3<f32>(0.080, 0.076, 0.084), vec3<f32>(0.176, 0.106, 0.052), vec3<f32>(0.066, 0.064, 0.050));
-    let bed = by_biome(b, vec3<f32>(0.074, 0.060, 0.050), vec3<f32>(0.066, 0.066, 0.072), vec3<f32>(0.125, 0.092, 0.062), vec3<f32>(0.050, 0.050, 0.046));
+    let top = by_biome(b, vec3<f32>(0.046, 0.030, 0.019), vec3<f32>(0.046, 0.041, 0.042), vec3<f32>(0.104, 0.070, 0.040), vec3<f32>(0.040, 0.034, 0.023));
+    let sub = by_biome(b, vec3<f32>(0.092, 0.060, 0.036), vec3<f32>(0.076, 0.066, 0.062), vec3<f32>(0.146, 0.102, 0.060), vec3<f32>(0.084, 0.071, 0.050));
+    let clay = by_biome(b, vec3<f32>(0.128, 0.070, 0.034), vec3<f32>(0.080, 0.076, 0.084), vec3<f32>(0.176, 0.106, 0.052), vec3<f32>(0.096, 0.084, 0.058));
+    let bed = by_biome(b, vec3<f32>(0.074, 0.060, 0.050), vec3<f32>(0.066, 0.066, 0.072), vec3<f32>(0.125, 0.092, 0.062), vec3<f32>(0.066, 0.063, 0.055));
 
-    let clods = noise(p * 0.11) - 0.5;
     let grain = (noise(p * 0.8) - 0.5) * shows(1.6, px);
-    let roll = noise(vec2<f32>(p.x * 0.012, 1.7)) - 0.5;
-    let top_edge = 27.0 + 26.0 * roll + 7.0 * (noise(vec2<f32>(p.x * 0.06, 4.2)) - 0.5) + 3.0 * clods;
-    let sub_edge = 104.0 + 60.0 * (noise(vec2<f32>(p.x * 0.007, 8.3)) - 0.5) + 10.0 * (noise(vec2<f32>(p.x * 0.05, 6.1)) - 0.5);
+    let sub_edge = 104.0 + 60.0 * (noise(vec2<f32>(p.x * 0.007, 8.3)) - 0.5) + 34.0 * (noise(vec2<f32>(p.x * 0.028, 6.1)) - 0.5);
 
     // Beds of rock: tilted, wavy, each with its own shade and a dark joint on top.
-    let s = p.y + 46.0 * noise(vec2<f32>(p.x * 0.004, 2.0)) + 5.0 * noise(vec2<f32>(p.x * 0.04, p.y * 0.01)) + p.x * 0.035;
-    let under = fract(-s / 31.0) * 31.0;
-    let shade = hash12(vec2<f32>(floor(-s / 31.0), 3.0));
-    var rock = bed * (0.55 + 0.75 * shade) * (1.0 + 0.10 * (noise(p * vec2<f32>(0.02, 0.4)) - 0.5));
-    rock *= mix(0.5, 1.0, smoothstep(0.4, 1.4 + px, under)) * (1.0 + 0.22 * (1.0 - smoothstep(1.4, 4.5, under)));
+    let in_rock = smoothstep(sub_edge - px * 0.5, sub_edge + px * 0.5 + 0.4, d);
+    var rock = bed;
+    if in_rock > 0.0 {
+        let s = p.y + 46.0 * noise(vec2<f32>(p.x * 0.004, 2.0)) + 5.0 * noise(vec2<f32>(p.x * 0.04, p.y * 0.01)) + p.x * 0.035;
+        let under = fract(-s / 31.0) * 31.0;
+        let shade = hash12(vec2<f32>(floor(-s / 31.0), 3.0));
+        rock *= (0.55 + 0.75 * shade) * (1.0 + 0.10 * (noise(p * vec2<f32>(0.02, 0.4)) - 0.5));
+        rock *= mix(0.5, 1.0, smoothstep(0.4, 1.4 + px, under)) * (1.0 + 0.22 * (1.0 - smoothstep(1.4, 4.5, under)));
+    }
+
+    // Deeper is darker and cooler.
+    let deep = smoothstep(40.0, 380.0, d);
+    // Whole rock hides all that comes below, and it fills most of the picture under the ground.
+    if in_rock >= 1.0 && (bare || d > 90.0) {
+        let col = rock * mix(0.6, 1.0, smoothstep(0.0, 12.0, d - sub_edge)) * (1.0 + 0.22 * grain);
+        return mix(col, col.bbb * vec3<f32>(0.86, 0.9, 1.02), deep * 0.4) * mix(1.0, 0.56, deep);
+    }
 
     // Under each edge lies a soft shadow of the layer above.
+    let clods = noise(p * 0.11) - 0.5;
+    let roll = noise(vec2<f32>(p.x * 0.012, 1.7)) - 0.5;
+    let top_edge = 27.0 + 26.0 * roll + 7.0 * (noise(vec2<f32>(p.x * 0.06, 4.2)) - 0.5) + 3.0 * clods;
     let in_top = 1.0 - smoothstep(top_edge - px * 0.5, top_edge + px * 0.5 + 0.4, d);
-    let in_rock = smoothstep(sub_edge - px * 0.5, sub_edge + px * 0.5 + 0.4, d);
     // A band of clay cuts across the subsoil, with a seam of gravel on top.
     let seam = top_edge + (sub_edge - top_edge) * (0.52 + 0.7 * (noise(vec2<f32>(p.x * 0.009, 21.0)) - 0.5)) + 5.0 * (noise(vec2<f32>(p.x * 0.07, 15.0)) - 0.5);
     let in_clay = smoothstep(seam - px * 0.5, seam + px * 0.5 + 0.4, d);
@@ -189,19 +218,23 @@ fn ground_color(p: vec2<f32>, d: f32, b: vec4<f32>, px: f32, dug: f32, bare: boo
 
     col *= 1.0 + 0.22 * grain;
 
-    // Deeper is darker and cooler.
-    let deep = smoothstep(40.0, 380.0, d);
-    col = mix(col, col.bbb * vec3<f32>(0.7, 0.85, 1.15), deep * 0.55) * mix(1.0, 0.42, deep);
+    col = mix(col, col.bbb * vec3<f32>(0.86, 0.9, 1.02), deep * 0.4) * mix(1.0, 0.56, deep);
 
     // A crater: burnt black on the skin, torn fresh earth under it.
     var crater = col;
     if dug > 0.0 {
         let burn = 11.0 + 9.0 * (noise(vec2<f32>(p.x * 0.05, 3.0)) - 0.5) + 4.0 * (noise(p * 0.3) - 0.5);
         let torn = 2.0 * burn + 5.0 * (noise(vec2<f32>(p.x * 0.09, 9.0)) - 0.5);
-        crater = mix(loam * (1.25 + 0.6 * clods), col * mix(0.72, 1.0, smoothstep(0.0, 9.0, d - torn)), smoothstep(torn - 3.0, torn + 3.0, d));
+        // The torn earth is broken into lumps, dark in the cracks between them.
+        let lumps = mix(1.18, 0.62, smoothstep(0.3, 0.62, v.x)) * (0.86 + 0.28 * fract(v.y * 17.0));
+        crater = mix(loam * (1.25 + 0.6 * clods) * lumps, col * mix(0.72, 1.0, smoothstep(0.0, 9.0, d - torn)), smoothstep(torn - 3.0, torn + 3.0, d));
         crater = mix(vec3<f32>(0.011, 0.010, 0.010) * (1.0 + grain), crater, smoothstep(burn - 2.0, burn + 1.5, d));
     }
     if bare {
+        return col;
+    }
+    // Turf, snow, burnt skin and rain all end above this.
+    if d > 90.0 {
         return col;
     }
 
@@ -219,7 +252,7 @@ fn ground_color(p: vec2<f32>, d: f32, b: vec4<f32>, px: f32, dug: f32, bare: boo
     col = mix(turf, col * mix(0.45, 1.0, smoothstep(lip, lip + 10.0, d)), under_lip);
 
     // A blanket of snow over the top, thinning out where winter gives way.
-    let snow_depth = b.y * (9.0 + 5.0 * noise(vec2<f32>(p.x * 0.02, 5.0)) + 2.0 * noise(p * 0.3));
+    let snow_depth = snow(p.x, b) * (9.0 + 5.0 * noise(vec2<f32>(p.x * 0.02, 5.0)) + 2.0 * noise(p * 0.3));
     if d < snow_depth {
         let sparkle = step(0.97, hash12(floor(p * 0.8)));
         col = SNOW * (0.75 + 0.2 * noise(p * vec2<f32>(0.05, 0.4)) + 0.25 * (1.0 - d / max(snow_depth, 0.001))) + vec3<f32>(0.2) * sparkle;
@@ -235,10 +268,12 @@ fn ground_color(p: vec2<f32>, d: f32, b: vec4<f32>, px: f32, dug: f32, bare: boo
     col += rim_light() * (0.06 + 0.13 * fresh) * (1.0 - smoothstep(0.0, 2.5 + 2.5 * fresh * noise(p * 0.2), d));
 
     // Rain soaks the top soil: darker mud with a glossy skin and wet stones that catch the sky.
-    let w = wetness(b) * (1.0 - smoothstep(10.0, 90.0, d));
-    col *= 1.0 - 0.4 * w;
-    let gloss = pow(noise(p * vec2<f32>(0.08, 0.5) + vec2<f32>(0.0, wet[1].x * 0.05)), 4.0);
-    col += SHEEN * w * (0.08 * (1.0 - smoothstep(0.0, 3.0, d)) + 0.06 * gloss);
+    let w = wetness(p.x, b) * (1.0 - smoothstep(10.0, 90.0, d));
+    col *= 1.0 - 0.45 * w;
+    let gloss = pow(noise(p * vec2<f32>(0.08, 0.5) + vec2<f32>(0.0, clock.x * 0.05)), 4.0);
+    col += SHEEN * w * (0.11 * (1.0 - smoothstep(0.0, 3.0, d)) + 0.07 * gloss);
+    // Fresh earth sweats: a hole keeps a wet skin in any weather.
+    col += SHEEN * fresh * (1.0 - smoothstep(4.0, 26.0, d)) * (0.012 + 0.05 * gloss);
     col += SHEEN * w * 0.05 * big_stone.y * step(big.y, crowd) * step(0.0, big.w) * (1.0 - in_top);
     return col;
 }
@@ -261,7 +296,7 @@ fn grass(p: vec2<f32>, d: f32, b: vec4<f32>) -> vec3<f32> {
     let blade = GRASS * pow(hash12(vec2<f32>(col_id, 1.0)), 1.6) * (sparse + (1.0 - sparse) * tuft) * (1.0 - 0.65 * b.y) * step(0.3 * b.z, hash12(vec2<f32>(col_id, 5.0)));
     let up = -d;
     // Snow drifts a little above the ground line, in soft humps.
-    let drift = b.y * (1.5 + 2.0 * noise(vec2<f32>(p.x * 0.04, 2.0)));
+    let drift = snow(p.x, b) * (1.5 + 2.0 * noise(vec2<f32>(p.x * 0.04, 2.0)));
     if up < drift {
         return SNOW * (0.95 + 0.25 * up / max(drift, 0.001)) + rim_light() * 0.1 * (1.0 - smoothstep(0.0, 1.0, drift - up));
     }
@@ -273,7 +308,7 @@ fn grass(p: vec2<f32>, d: f32, b: vec4<f32>) -> vec3<f32> {
     c = by_biome(b, c, mix(c, SNOW * 0.5, 0.5), mix(vec3<f32>(0.12, 0.085, 0.035), vec3<f32>(0.2, 0.15, 0.07), dry), mix(vec3<f32>(0.02, 0.045, 0.014), vec3<f32>(0.06, 0.07, 0.025), dry));
     c *= 0.6 + 0.6 * (up / GRASS);
     c += rim_light() * 0.12 * (1.0 - smoothstep(0.0, 1.5, blade - up));
-    let w = wetness(b);
+    let w = wetness(p.x, b);
     c = mix(c, c * vec3<f32>(0.7, 0.85, 0.7), w) + SHEEN * 0.05 * w * (1.0 - smoothstep(0.0, 1.5, blade - up));
     return c;
 }
@@ -281,8 +316,8 @@ fn grass(p: vec2<f32>, d: f32, b: vec4<f32>) -> vec3<f32> {
 // Snow on a top edge under the open sky, down to a ragged line.
 fn snow_cap(col: vec3<f32>, p: vec2<f32>, d: f32, winter: f32, px: f32) -> vec3<f32> {
     let depth = winter * (4.5 + 3.0 * noise(vec2<f32>(p.x * 0.09, 5.0)) + 2.5 * smoothstep(0.6, 0.9, noise(vec2<f32>(p.x * 0.22, 9.0))));
-    let snow = SNOW * (0.85 + 0.25 * (1.0 - d / max(depth, 0.001)));
-    return mix(col * mix(0.6, 1.0, smoothstep(0.0, 3.0, d - depth)), snow, 1.0 - smoothstep(depth - 0.5 * px, depth + 0.5 * px, d));
+    let cap = SNOW * (0.85 + 0.25 * (1.0 - d / max(depth, 0.001)));
+    return mix(col * mix(0.6, 1.0, smoothstep(0.0, 3.0, d - depth)), cap, 1.0 - smoothstep(depth - 0.5 * px, depth + 0.5 * px, d));
 }
 
 // Poured concrete: pale and plain, with the joints and tie holes of its formwork and dark streaks from the rain.
@@ -398,18 +433,18 @@ fn platform_color(p: vec2<f32>, d: f32, e: f32, kind: f32, level: f32, open: boo
 
     // In rain the outside walls darken and thin rivulets run down them.
     let b = biomes(p.x);
-    let w = dot(b, wet[0]);
+    let w = across(p.x, 29u).x;
     if w > 0.0 {
         col *= 1.0 - 0.3 * w;
         let lane = floor(p.x / 5.0);
-        let run = fract(p.y * 0.004 + wet[1].x * (0.25 + 0.3 * hash12(vec2<f32>(lane, 4.0))) + hash12(vec2<f32>(lane, 9.0)));
+        let run = fract(p.y * 0.004 + clock.x * (0.25 + 0.3 * hash12(vec2<f32>(lane, 4.0))) + hash12(vec2<f32>(lane, 9.0)));
         let rivulet = step(0.8, hash12(vec2<f32>(lane, 6.0))) * smoothstep(0.75, 1.0, run) * (1.0 - smoothstep(1.0, 2.2, abs(fract(p.x / 5.0) * 5.0 - 2.5)));
         col += SHEEN * w * (0.05 * rivulet + 0.05 * (1.0 - smoothstep(0.0, 4.0, d)));
     }
     // Frost greys the walls in winter, dust browns them on the steppe.
     col = by_biome(b, col, col * vec3<f32>(0.95, 1.0, 1.15), col * vec3<f32>(1.15, 1.05, 0.88), col);
     if open && b.y > 0.02 && level < 3.5 {
-        col = snow_cap(col, p, d, b.y, px);
+        col = snow_cap(col, p, d, snow(p.x, b), px);
     }
     return col;
 }
@@ -464,9 +499,9 @@ fn heap_color(p: vec2<f32>, d: f32, px: f32) -> vec3<f32> {
     col += rim_light() * 0.07 * (1.0 - smoothstep(0.0, 2.0, d));
     let b2 = biomes(p.x);
     if b2.y > 0.02 {
-        col = snow_cap(col, p, d + 2.0, b2.y * 0.6, px);
+        col = snow_cap(col, p, d + 2.0, snow(p.x, b2) * 0.6, px);
     }
-    return col * (1.0 - 0.25 * dot(b2, wet[0]));
+    return col * (1.0 - 0.25 * across(p.x, 29u).x);
 }
 
 // Must match BUNKER_W in map.rs.
@@ -645,8 +680,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     rgb *= in.color.z;
     // Brighter means higher: its slope on screen stands in for the bumps.
     let height = dot(rgb, vec3<f32>(0.4, 0.4, 0.2));
-    let slope = -vec2<f32>(dpdx(height), -dpdy(height)) / (height + 0.012);
-    rgb = max(rgb * (1.0 + relief(in.world_position.xy, clamp(slope * 2.5, vec2<f32>(-1.0), vec2<f32>(1.0)))), vec3<f32>(0.0));
+    // A jump between two layers is an edge and no bump. Lit as one it would break up into dashes.
+    let step = -vec2<f32>(dpdx(height), -dpdy(height)) / (height + 0.012) * 2.5;
+    let slope = step / (1.0 + pow(dot(step, step) * 3.0, 2.0));
+    // Close to a blast the bumps stay bumps and do not turn into black and white grains.
+    let bumps = relief(in.world_position.xy, slope);
+    rgb *= 1.0 + bumps / (1.0 + 1.4 * abs(bumps));
     var color = vec4<f32>(rgb, 1.0);
 
 @if(TONEMAP_IN_SHADER)

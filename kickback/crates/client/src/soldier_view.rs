@@ -2,25 +2,35 @@ use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bevy::asset::{AssetPath, RenderAssetUsages, embedded_asset, embedded_path};
+use bevy::camera::visibility::RenderLayers;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
 use kickback_sim::climb::{Climb, ClimbKind};
+use kickback_sim::engineer::{STROKE, Work};
 use kickback_sim::melee;
 use kickback_sim::movement::{ROLL_SECONDS, SETTLE_SECONDS, SLIDE_SECONDS};
 use kickback_sim::rules::REVIVE_REACH;
 use kickback_sim::squads::Signal;
-use kickback_sim::{Cause, DT, Event, Mods, PlayerId, Soldier, WeaponKind};
+use kickback_sim::{Cause, DT, Event, Look, PlayerId, Soldier, WeaponKind, WeaponState};
 
 use crate::anim::Pose;
+use crate::camera::{CursorWorld, MainCamera};
 use crate::clips;
-use crate::guns::{self, Eject, Fallen, GunArt, Load, Moment};
+use crate::dig;
+use crate::guns::{self, Eject, Fallen, Gun, GunArt, Load, Moment};
+use crate::moves::{self, care, feet, flow, gesture, ground, react, toll};
+use crate::ragdoll::{DRAG_HOLD, Ragdoll};
+use crate::wardrobe::{HAT_REST, SCARF_KNOT, SCARF_LENGTH, Wardrobe, hat_crown};
 use crate::{LocalPlayer, PrevPositions, Sim, SimEvent, lerp_pos, lighting::SceneLights, sight::Seen, z};
 
 /// How long the throw takes from the drawn-back hand to the hand back on the gun.
 const THROW_SECONDS: f32 = 0.5;
+/// The arrow over a mate, above his hat and above the layer that darkens the night.
+const TAG_HEIGHT: f32 = 57.0;
+const TAG_Z: f32 = z::LIGHTS - z::SOLDIERS + 1.0;
 const LAND_SECONDS: f32 = 0.45;
 /// Seconds a whole turn takes when a cut-short roll finishes on its own.
 const SPIN_FINISH: f32 = 0.22;
@@ -32,9 +42,11 @@ impl Plugin for SoldierViewPlugin {
         embedded_asset!(app, "soldier.wesl");
         app.add_plugins(Material2dPlugin::<SoldierMaterial>::default())
             .init_resource::<GunArt>()
+            .init_resource::<Wardrobe>()
             .add_message::<Eject>()
             .add_systems(Startup, make_art)
-            .add_systems(Update, ((sync_rigs, animate, dirty).chain(), draw_drops, soak, thrown, guns::fall));
+            .add_systems(Update, (pose_figures.after(soak), names))
+            .add_systems(Update, ((sync_rigs, animate.in_set(moves::Dressed), dirty.in_set(moves::Dressed)).chain(), draw_drops, soak, thrown, guns::fall));
     }
 }
 
@@ -46,20 +58,55 @@ pub struct SoldierMaterial {
     tint: LinearRgba,
     /// x: how wet the soldiers are, from the rain. y: world height of the mud on the uniform, z: of the wet cloth,
     /// w: how wet that cloth still is.
-    #[uniform(1)]
+    #[uniform(0)]
     wet: Vec4,
     /// The colour of the sun or moon with how dark the night is, of the sky, then two per nearest light: (x, y, radius, 0)
     /// and its colour.
-    #[uniform(2)]
+    #[uniform(0)]
     lights: [Vec4; 6],
+    /// The snow on him, 0..1, how much of him is gone, and where his feet are, so that mud stays put on moving cloth.
+    /// Then the colour of his side along his outline, with its strength.
+    #[uniform(0)]
+    more: [Vec4; 2],
 }
+
+/// The outline of the attackers and of the defenders, close to their kit and to their colours on the map.
+const SIDES: [Vec4; 2] = [Vec4::new(1.0, 0.3, 0.1, 0.55), Vec4::new(0.2, 0.52, 1.0, 0.62)];
+/// Mud and wet cloth of a clean and dry man end down here.
+const NONE: f32 = -1e6;
+
+/// How strong the rim is in the studio. Only studio materials have this alpha.
+const STUDIO_RIM: f32 = 1.3;
 
 impl SoldierMaterial {
     /// A warm lamp from the front and a cool wall behind, whatever the time of day outside.
     pub fn studio() -> SoldierMaterial {
         let mut lights = [Vec4::ZERO; 6];
         (lights[0], lights[1]) = (Vec4::new(2.0, 1.85, 1.6, 0.0), Vec4::new(0.55, 0.65, 0.85, 0.0));
-        SoldierMaterial { tint: LinearRgba::rgb(1.5, 1.5, 1.5), wet: Vec4::new(0.0, -1e6, -1e6, 0.0), lights }
+        SoldierMaterial { tint: LinearRgba::new(1.5, 1.5, 1.5, STUDIO_RIM), wet: Vec4::new(0.0, NONE, NONE, 0.0), lights, more: [Vec4::ZERO; 2] }
+    }
+
+    /// How high mud and water reach over `feet` on a man who stands there.
+    pub fn grime(&self, feet: f32) -> Vec2 {
+        vec2(self.wet.y - feet, self.wet.z - feet).max(Vec2::ZERO)
+    }
+
+    /// The same clothes on a man who fell: no gun flash on them and no hot barrel.
+    pub fn on_the_dead(&self) -> SoldierMaterial {
+        let mut m = self.clone();
+        m.lights[2..].fill(Vec4::ZERO);
+        m.lights[1].w = 0.0;
+        m
+    }
+
+    /// Mud and water up to these heights of the world.
+    pub fn lies_in(&mut self, mud: f32, water: f32) {
+        (self.wet.y, self.wet.z) = (mud, water);
+    }
+
+    /// 0 all there, 1 gone.
+    pub fn fade(&mut self, gone: f32) {
+        self.more[0].y = gone;
     }
 }
 
@@ -73,14 +120,14 @@ impl Material2d for SoldierMaterial {
     }
 }
 
-/// A gun with the parts on it.
-type Gun = (WeaponKind, Mods);
-
 /// Root entity of one drawn soldier. It also carries `SoldierPose`.
 #[derive(Component)]
 pub struct SoldierRig {
     pub id: PlayerId,
     role: usize,
+    look: Look,
+    /// Dressed for the farm.
+    farm: bool,
     tagged: bool,
     weapon: Gun,
     parts: [Entity; PARTS],
@@ -138,6 +185,8 @@ pub struct SoldierRig {
     /// 1 while pulling a fallen teammate along, eased, and where the body is from the feet.
     haul: f32,
     haul_at: Vec2,
+    /// How far the revive is, 0..1, and where the patient lies from the feet.
+    tended: (f32, Vec2),
     /// The hand signal that shows, its age and how far the arm is in it.
     signal: Signal,
     signal_age: f32,
@@ -148,9 +197,8 @@ pub struct SoldierRig {
     switch: f32,
     /// Seconds standing still.
     still: f32,
-    /// Seconds since the last hit, and which way it pushed (+1 toward the back) and how hard.
+    /// Seconds since the last hit.
     hit_age: f32,
-    hit_push: f32,
     /// Eased speed. How far the real speed is ahead of it pushes the body into starts and stops.
     slow_vx: f32,
     /// Where that push has swung the body, 1 forward to -1 back, on a spring.
@@ -169,6 +217,7 @@ pub struct SoldierRig {
     ladder: f32,
     slide: f32,
     swing: f32,
+    dig: f32,
     reel: f32,
     settle: f32,
     carry: f32,
@@ -180,6 +229,9 @@ pub struct SoldierRig {
     reel_time: f32,
     reel_way: f32,
     knife: bool,
+    /// Seconds since the last stroke with the tools, and whether it was one of the spade.
+    stroke_age: f32,
+    spade: bool,
     /// Lying down rather than getting up, for the clip of the change.
     going_down: bool,
     /// Seconds the swing still sticks in what it hit, and how far that put the shown swing behind.
@@ -199,7 +251,36 @@ pub struct SoldierRig {
     sling: Swing,
     /// How far that has swung it, as drawn last.
     sling_angle: f32,
+    /// Feet on their spots, 0..1 how much they rule the legs, and what else makes the body alive.
+    feet: feet::Feet,
+    on_feet: f32,
+    /// What the ground around and the weather do to the pose, and what keeps it from jumping.
+    ground: ground::Ground,
+    toll: toll::Toll,
+    flow: flow::Flow,
+    glide: flow::Glide,
+    /// He was helped up from lying on his face.
+    from_belly: bool,
+    react: react::React,
+    gestures: gesture::Gestures,
+    /// Seconds since the team took a base and since the last kill, and how long the fight has been over.
+    won_age: f32,
+    kill_age: f32,
+    quiet: f32,
+    /// Seconds since a mate brought this soldier back.
+    risen: f32,
+    paint: [Handle<SoldierMaterial>; 2],
 }
+
+impl SoldierRig {
+    /// Its own lit and shaded materials.
+    pub fn paint(&self) -> &[Handle<SoldierMaterial>; 2] {
+        &self.paint
+    }
+}
+
+/// Seconds a revived soldier takes to get up, for show. The sim lets it move at once.
+const RISE_SECONDS: f32 = 1.5;
 
 /// A point on a short cord, dragged by the air and pulled down, in world space.
 #[derive(Clone, Copy, Default)]
@@ -249,30 +330,19 @@ pub struct SoldierPose {
 /// guns point along +X from the shoulder. All face +X.
 #[derive(Resource)]
 pub struct SoldierArt {
-    pub teams: [TeamArt; 2],
     pub boot: Handle<Mesh>,
     pub hand: Handle<Mesh>,
     pub shadow: Handle<Mesh>,
     /// Grenades by `GrenadeKind as usize`, then `SHELL_ITEM`, `ROUND_ITEM` and `KNIFE_ITEM`.
     pub in_hand: [Handle<Mesh>; 6],
-    canteen: Handle<Mesh>,
+    pub canteen: Handle<Mesh>,
     pub lit: Handle<SoldierMaterial>,
     /// Darker tint for the far limbs.
     pub shade: Handle<SoldierMaterial>,
     pub shadow_material: Handle<ColorMaterial>,
-}
-
-pub struct TeamArt {
-    pub thigh: Handle<Mesh>,
-    pub shin: Handle<Mesh>,
-    pub upper_arm: Handle<Mesh>,
-    pub forearm: Handle<Mesh>,
-    pub torso: Handle<Mesh>,
-    /// With the hat tip and the scarf at rest, for a ragdoll.
-    pub head: Handle<Mesh>,
-    bare_head: Handle<Mesh>,
-    hat_tip: Handle<Mesh>,
-    scarf: Handle<Mesh>,
+    /// The small arrow over a mate, in the colour of his side.
+    mark: Handle<Mesh>,
+    mark_colors: [Handle<ColorMaterial>; 2],
 }
 
 const SHELL_ITEM: usize = 3;
@@ -309,13 +379,7 @@ const SLING: usize = 22;
 const CANTEEN: usize = 23;
 const PARTS: usize = 24;
 /// How much smaller than its hitbox the head is drawn: adult proportions instead of a doll.
-const HEAD_SCALE: f32 = 0.84;
-const SCARF_LENGTH: f32 = 7.5;
-/// Where the scarf ties at the neck, and the length of the hat's loose tip, in head space.
-const SCARF_KNOT: Vec2 = vec2(-3.4, 1.4);
-const HAT_TIP_LENGTH: f32 = 7.2;
-/// The hat's crown per role, in head space.
-const HAT_TOP: [f32; 2] = [11.6, 13.2];
+pub(crate) const HEAD_SCALE: f32 = 0.84;
 /// The share of a weapon change that puts the old gun away.
 const PUT_AWAY: f32 = 0.36;
 /// Where a long gun hangs on the back and a sidearm sits in the holster, from the shoulder: place and angle.
@@ -331,33 +395,65 @@ const IDLE_AFTER: f32 = 2.5;
 
 /// Motion capture strides are human; game soldiers move about twice as fast, so steps get longer.
 const STRIDE_SCALE: f32 = 1.5;
-const THIGH: f32 = 11.2;
-const SHIN: f32 = 11.2;
-const UPPER_ARM: f32 = 10.5;
-const FOREARM: f32 = 10.5;
+pub(crate) const THIGH: f32 = 11.2;
+pub(crate) const SHIN: f32 = 11.2;
+pub(crate) const UPPER_ARM: f32 = 10.5;
+pub(crate) const FOREARM: f32 = 10.5;
 
 fn sync_rigs(
     mut commands: Commands,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     art: Res<SoldierArt>,
-    mut guns: ResMut<GunArt>,
+    (mut wardrobe, mut guns): (ResMut<Wardrobe>, ResMut<GunArt>),
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<SoldierMaterial>>,
     rigs: Query<(Entity, &SoldierRig)>,
 ) {
+    let farm = sim.0.scripted();
+    if wardrobe.farm != farm {
+        wardrobe.farm = farm;
+    }
     let soldiers = &sim.0.soldiers;
     let my_team = soldiers.iter().find(|s| s.id == me.0).map(|s| s.team);
     let wants_tag = |s: &Soldier| Some(s.team) == my_team && s.id != me.0;
     let mut have = Vec::new();
     for (entity, rig) in &rigs {
         match soldiers.iter().find(|s| s.id == rig.id) {
-            Some(s) if role(&sim.0, s) == rig.role && wants_tag(s) == rig.tagged => have.push(rig.id),
+            Some(s) if role(&sim.0, s) == rig.role && wants_tag(s) == rig.tagged && s.look == rig.look && farm == rig.farm => have.push(rig.id),
             _ => commands.entity(entity).despawn(),
         }
     }
     for s in soldiers.iter().filter(|s| !have.contains(&s.id)) {
-        spawn_rig(&mut commands, &art, (&mut guns, &mut meshes), &mut materials, s, role(&sim.0, s), wants_tag(s));
+        spawn_rig(&mut commands, &art, (&mut wardrobe, &mut guns, &mut meshes), &mut materials, s, role(&sim.0, s), wants_tag(s));
+    }
+}
+
+/// The name over this mate.
+#[derive(Component)]
+struct NameOf(PlayerId);
+
+/// The name of a person always shows, the name of a bot only at the crosshair. All at once they lie over each other.
+/// Those of people who stand together go up in steps.
+fn names(sim: Res<Sim>, cursor: Res<CursorWorld>, time: Res<Time>, mut tags: Query<(&NameOf, &mut Visibility, &mut Transform)>) {
+    let from_cursor = |id| sim.0.soldier(id).map_or(f32::MAX, |s| s.head_center().distance(cursor.0));
+    let aimed = tags.iter().map(|t| t.0.0).min_by(|a, b| from_cursor(*a).total_cmp(&from_cursor(*b))).filter(|id| from_cursor(*id) < 70.0);
+    let mut all: Vec<_> = tags.iter_mut().collect();
+    all.sort_by_key(|t| t.0.0);
+    let mut taken: Vec<Rect> = Vec::new();
+    for (tag, mut shown, mut at) in all {
+        let seen = sim.0.soldier(tag.0).filter(|s| s.alive && (!s.is_bot || aimed == Some(tag.0)));
+        shown.set_if_neq(if seen.is_some() { Visibility::Inherited } else { Visibility::Hidden });
+        let Some(s) = seen else { continue };
+        let half = vec2(3.1 * s.name.chars().count() as f32 + 3.0, 5.5);
+        let low = s.pos.y + TAG_HEIGHT + 9.0;
+        let mut spot = Rect::from_center_half_size(vec2(s.pos.x, low), half);
+        while let Some(o) = taken.iter().find(|o| !o.intersect(spot).is_empty()) {
+            spot = Rect::from_center_half_size(vec2(s.pos.x, o.max.y + half.y + 0.5), half);
+        }
+        taken.push(spot);
+        let up = 9.0 + spot.center().y - low;
+        at.translation.y += (up - at.translation.y) * (12.0 * time.delta_secs()).min(1.0);
     }
 }
 
@@ -378,10 +474,35 @@ const FLAKE: f32 = 0.15;
 
 /// Marks what a soldier wades through on the uniform: mud up to where it reached, dark wet cloth up to the water line.
 /// Lying down in either covers the whole body. Water slowly washes the mud off. A new life starts clean.
-fn dirty(time: Res<Time>, sim: Res<Sim>, scene: Res<SceneLights>, mut rigs: Query<(&SoldierRig, &mut Dirt)>, mut materials: ResMut<Assets<SoldierMaterial>>) {
+#[allow(clippy::too_many_arguments)]
+fn dirty(
+    time: Res<Time>,
+    sim: Res<Sim>,
+    biomes: Res<crate::weather::Biomes>,
+    mut events: MessageReader<SimEvent>,
+    scene: Res<SceneLights>,
+    camera: Single<(&Transform, &Projection), With<MainCamera>>,
+    mut rigs: Query<(&SoldierRig, &mut Dirt, &mut moves::Frame)>,
+    mut materials: ResMut<Assets<SoldierMaterial>>,
+) {
     let dt = time.delta_secs();
+    let Projection::Orthographic(view) = camera.1 else { return };
+    let (middle, reach) = (camera.0.translation.truncate(), view.area.half_size() + 80.0);
     let world = &sim.0;
-    for (rig, mut dirt) in &mut rigs {
+    // A blast in water comes down on everyone near it.
+    let burst: Vec<Vec2> = events
+        .read()
+        .filter_map(|SimEvent(e)| match *e {
+            Event::Explosion { pos, .. } => Some(pos),
+            _ => None,
+        })
+        .collect();
+    let fell: Vec<Vec2> = burst
+        .iter()
+        .copied()
+        .filter(|p| kickback_sim::water::water_at(&world.map, &world.water, p.x).is_some_and(|l| p.y < l + 12.0 && l - world.map.ground_height(p.x) > 14.0))
+        .collect();
+    for (rig, mut dirt, mut frame) in &mut rigs {
         let Some(s) = world.soldier(rig.id) else { continue };
         if !s.alive {
             (dirt.mud, dirt.soak, dirt.wet) = (0.0, 0.0, 0.0);
@@ -392,7 +513,21 @@ fn dirty(time: Res<Time>, sim: Res<Sim>, scene: Res<SceneLights>, mut rigs: Quer
         if sink > 0.5 {
             dirt.mud = dirt.mud.max(if s.prone { whole } else { sink * 1.5 });
         }
+        // Rain turns the open ground into mud: boots and shins on the run, the whole front on the belly.
+        let slop = if s.grounded && !world.map.indoors(s.pos.x) { smooth((biomes.ground(s.pos.x).wet - 0.25) / 0.5) } else { 0.0 };
+        let pace = (s.vel.x.abs() / 120.0).min(1.0) * dt * slop;
+        let (to, takes) = if s.prone || s.slide_left > 0.0 { (whole * 0.8, 0.5) } else { (11.0, 0.35) };
+        if dirt.mud < to {
+            dirt.mud += (to - dirt.mud) * takes * pace;
+        }
+        // A shell throws the earth over everyone near it.
+        for near in burst.iter().map(|p| 1.0 - p.distance(s.pos) / 130.0).filter(|k| *k > 0.0) {
+            dirt.mud = (dirt.mud + 20.0 * near).min(whole);
+        }
         let depth = kickback_sim::water::water_at(&world.map, &world.water, s.pos.x).map_or(0.0, |level| level - s.pos.y);
+        if fell.iter().any(|p| p.distance(s.pos) < 230.0) {
+            (dirt.soak, dirt.wet) = (whole, 1.0);
+        }
         if depth > 1.0 {
             dirt.soak = dirt.soak.max(if s.prone { whole } else { depth });
             dirt.wet = 1.0;
@@ -405,14 +540,23 @@ fn dirty(time: Res<Time>, sim: Res<Sim>, scene: Res<SceneLights>, mut rigs: Quer
             dirt.soak = 0.0;
         }
         dirt.mud = (dirt.mud - dt * FLAKE).max(0.0);
+        frame.wet = dirt.wet * (dirt.soak / whole).min(1.0);
+        let frost = (rig.toll.frost() * 24.0).floor() / 24.0;
         // In steps, so a slowly cooling barrel does not send the material again on every frame.
         let glow = (rig.heat * 24.0).floor() / 24.0;
+        if (s.head_center() - middle).abs().cmpgt(reach).any() {
+            continue;
+        }
         let near = scene.brightest::<2>(s.head_center());
         for handle in &dirt.paint {
             let Some(now) = materials.get(handle) else { continue };
-            let (mut wet, mut lights) = (now.wet, now.lights);
-            wet.y = if dirt.mud > 0.0 { s.pos.y + dirt.mud } else { -1e6 };
-            wet.z = if dirt.soak > 0.0 { s.pos.y + dirt.soak } else { -1e6 };
+            let (mut wet, mut lights, mut more) = (now.wet, now.lights, now.more);
+            wet.y = if dirt.mud > 0.0 { s.pos.y + dirt.mud } else { NONE };
+            wet.z = if dirt.soak > 0.0 { s.pos.y + dirt.soak } else { NONE };
+            more[0].x = frost;
+            if frame.shown && (dirt.mud > 0.5 || dirt.soak > 0.5 || frost > 0.0) {
+                (more[0].z, more[0].w) = (frame.origin.x, frame.origin.y);
+            }
             wet.w = dirt.wet;
             lights[1].w = glow;
             for (slot, light) in lights[2..].chunks_mut(2).zip(near) {
@@ -420,11 +564,14 @@ fn dirty(time: Res<Time>, sim: Res<Sim>, scene: Res<SceneLights>, mut rigs: Quer
                 slot[0] = pos.extend(radius).extend(0.0);
                 slot[1] = color.extend(0.0);
             }
-            // A written material goes to the GPU again, so skip the ones that stay the same.
-            if (now.wet, now.lights) != (wet, lights)
+            // A written material goes to the GPU again, so skip the ones that look the same.
+            let same = |a: Vec4, b: Vec4, by: f32| (a - b).abs().max_element() <= by;
+            let lamps_same = (2..6).all(|k| same(now.lights[k], lights[k], if k % 2 == 0 { 3.0 } else { 0.06 }));
+            let changed = !lamps_same || (now.wet, now.lights[1].w, now.more) != (wet, glow, more);
+            if changed
                 && let Some(mut m) = materials.get_mut(handle)
             {
-                (m.wet, m.lights) = (wet, lights);
+                (m.wet, m.lights, m.more) = (wet, lights, more);
             }
         }
     }
@@ -437,14 +584,16 @@ fn soak(wet: Res<crate::terrain::Wet>, daylight: Res<crate::weather::Daylight>, 
     if !wet.is_changed() && !daylight.is_changed() {
         return;
     }
-    for (_, m) in materials.iter_mut() {
+    // The studio keeps its own light.
+    for (_, m) in materials.iter_mut().filter(|m| m.1.tint.alpha != STUDIO_RIM) {
         m.wet.x = w;
-        m.lights[0] = daylight.sun().extend(daylight.night);
+        // Dusk gives him back what the shade of the low sun takes, as the night does.
+        m.lights[0] = daylight.sun().extend(daylight.night.max(0.2 * daylight.dusk()));
         m.lights[1] = daylight.sky().extend(m.lights[1].w);
     }
 }
 
-fn role(world: &kickback_sim::World, s: &Soldier) -> usize {
+pub fn role(world: &kickback_sim::World, s: &Soldier) -> usize {
     (s.team != world.attackers) as usize
 }
 
@@ -484,16 +633,17 @@ fn thrown(
     }
 }
 
-fn spawn_rig(commands: &mut Commands, art: &SoldierArt, (guns, meshes): (&mut GunArt, &mut Assets<Mesh>), materials: &mut Assets<SoldierMaterial>, s: &Soldier, role: usize, tagged: bool) {
-    let team = &art.teams[role];
+fn spawn_rig(commands: &mut Commands, art: &SoldierArt, (wardrobe, guns, meshes): (&mut Wardrobe, &mut GunArt, &mut Assets<Mesh>), materials: &mut Assets<SoldierMaterial>, s: &Soldier, role: usize, tagged: bool) {
+    let team = &wardrobe.outfit(meshes, role, &s.look);
     let mut own = |h: &Handle<SoldierMaterial>| {
-        let m = materials.get(h).expect("made at startup").clone();
+        let mut m = materials.get(h).expect("made at startup").clone();
+        m.more[1] = SIDES[role.min(1)];
         materials.add(m)
     };
     let paint = [own(&art.lit), own(&art.shade)];
-    let gun = (s.held().kind, s.held().mods);
-    let drawn = [guns.mag(meshes, gun.0), guns.body(meshes, gun, false), guns.bolt(meshes, gun.0), guns.whole(meshes, (s.weapon.kind, s.weapon.mods))];
-    let root = commands.spawn((Transform::default(), Visibility::Hidden, SoldierPose::default())).id();
+    let gun = gun_of(s, s.held());
+    let drawn = [guns.mag(meshes, gun.0, gun.2), guns.body(meshes, gun, false), guns.bolt(meshes, gun.0, gun.2), guns.whole(meshes, gun_of(s, &s.weapon))];
+    let root = commands.spawn((Transform::default(), Visibility::Hidden, SoldierPose::default(), moves::Frame::default())).id();
     let parts = std::array::from_fn(|i| {
         let mesh = match i {
             BACK_THIGH | FRONT_THIGH => &team.thigh,
@@ -529,11 +679,19 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, (guns, meshes): (&mut Gu
     let tag = tagged.then(|| {
         commands
             .spawn((
-                Text2d::new(s.name.clone()),
-                TextFont::from_font_size(9.0),
-                TextColor(Color::srgba(0.86, 0.84, 0.76, 0.7)),
-                Transform::from_xyz(0.0, 58.0, 1.0),
+                Mesh2d(art.mark.clone()),
+                MeshMaterial2d(art.mark_colors[role.min(1)].clone()),
+                Transform::from_xyz(0.0, TAG_HEIGHT, TAG_Z),
                 ChildOf(root),
+            ))
+            .with_child((
+                NameOf(s.id),
+                Text2d::new(s.name.clone()),
+                TextFont::from_font_size(10.0),
+                TextColor(Color::srgb(0.96, 0.94, 0.88)),
+                bevy::sprite::Text2dShadow { offset: Vec2::new(0.0, -1.0), color: Color::BLACK.with_alpha(0.75) },
+                Transform::from_xyz(0.0, 9.0, 0.0),
+                Visibility::Hidden,
             ))
             .id()
     });
@@ -541,6 +699,8 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, (guns, meshes): (&mut Gu
     commands.entity(root).insert(SoldierRig {
         id: s.id,
         role,
+        look: s.look,
+        farm: wardrobe.farm,
         tagged,
         weapon: gun,
         parts,
@@ -579,6 +739,7 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, (guns, meshes): (&mut Gu
         kneel: 0.0,
         haul: 0.0,
         haul_at: Vec2::ZERO,
+        tended: (0.0, Vec2::ZERO),
         signal: Signal::None,
         signal_age: 0.0,
         signal_w: 0.0,
@@ -586,7 +747,6 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, (guns, meshes): (&mut Gu
         switch: 0.0,
         still: 0.0,
         hit_age: 10.0,
-        hit_push: 0.0,
         slow_vx: 0.0,
         sway: 0.0,
         sway_speed: 0.0,
@@ -600,6 +760,7 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, (guns, meshes): (&mut Gu
         ladder: 0.0,
         slide: 0.0,
         swing: 0.0,
+        dig: 0.0,
         reel: 0.0,
         settle: 0.0,
         carry: 0.0,
@@ -609,6 +770,8 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, (guns, meshes): (&mut Gu
         reel_time: 1.0,
         reel_way: 1.0,
         knife: false,
+        stroke_age: 10.0,
+        spade: false,
         going_down: false,
         jolt: 0.0,
         lag: 0.0,
@@ -620,7 +783,26 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, (guns, meshes): (&mut Gu
         canteen: default(),
         sling: default(),
         sling_angle: 0.0,
+        feet: default(),
+        on_feet: 0.0,
+        ground: default(),
+        toll: default(),
+        flow: default(),
+        glide: default(),
+        from_belly: false,
+        react: default(),
+        gestures: default(),
+        won_age: 10.0,
+        kill_age: 10.0,
+        quiet: 0.0,
+        risen: RISE_SECONDS,
+        paint,
     });
+}
+
+/// A gun as this soldier carries it, with the finish they picked for it.
+pub fn gun_of(s: &Soldier, weapon: &WeaponState) -> Gun {
+    (weapon.kind, weapon.mods, s.look.finish[weapon.kind as usize])
 }
 
 fn depth(part: usize) -> f32 {
@@ -641,6 +823,24 @@ struct Over {
     hands: [f32; 2],
 }
 
+/// A pose made on flat ground, laid along a slope.
+fn on_slope(p: Pose, slope: f32) -> Pose {
+    let angle = slope.atan();
+    let turn = Vec2::from_angle(angle);
+    let up = |v: Vec2| v + vec2(0.0, v.x * slope);
+    Pose {
+        hip: up(p.hip),
+        lean: p.lean + angle,
+        head: p.head + 0.6 * angle,
+        ankles: p.ankles.map(up),
+        boots: p.boots.map(|b| b + angle),
+        hands: p.hands.map(|v| turn.rotate(v)),
+        gun: turn.rotate(p.gun),
+        gun_angle: p.gun_angle + angle,
+        ..p
+    }
+}
+
 /// One drawn gun lying on the ground, by index in `World::drops`.
 #[derive(Component)]
 struct DropView(usize);
@@ -654,7 +854,7 @@ fn draw_drops(mut commands: Commands, sim: Res<Sim>, art: Res<SoldierArt>, mut g
             continue;
         };
         shown = shown.max(view.0 + 1);
-        let gun = guns.whole(&mut meshes, (d.weapon.kind, d.weapon.mods));
+        let gun = guns.whole(&mut meshes, (d.weapon.kind, d.weapon.mods, 0));
         if mesh.0 != gun {
             mesh.0 = gun;
         }
@@ -662,7 +862,7 @@ fn draw_drops(mut commands: Commands, sim: Res<Sim>, art: Res<SoldierArt>, mut g
         *transform = Transform::from_xyz(d.pos.x - 12.0, d.pos.y + 3.0, z::SOLDIERS - 1.0).with_rotation(Quat::from_rotation_z(0.06));
     }
     for i in shown..drops.len() {
-        let gun = guns.whole(&mut meshes, (drops[i].weapon.kind, drops[i].weapon.mods));
+        let gun = guns.whole(&mut meshes, (drops[i].weapon.kind, drops[i].weapon.mods, 0));
         commands.spawn((DropView(i), Mesh2d(gun), MeshMaterial2d(art.lit.clone()), Transform::default()));
     }
 }
@@ -677,12 +877,12 @@ fn animate(
     seen: Res<Seen>,
     art: Res<SoldierArt>,
     (mut commands, mut gun_art, mut made, mut cases): (Commands, ResMut<GunArt>, ResMut<Assets<Mesh>>, MessageWriter<Eject>),
-    weather: Res<crate::weather::Weather>,
+    (weather, biomes, online): (Res<crate::weather::Weather>, Res<crate::weather::Biomes>, Option<Res<crate::net_client::NetStatus>>),
     mut events: MessageReader<SimEvent>,
-    mut rigs: Query<(&mut SoldierRig, &mut SoldierPose, &mut Transform, &mut Visibility)>,
+    mut rigs: Query<(&mut SoldierRig, &mut SoldierPose, &mut moves::Frame, &mut Transform, &mut Visibility)>,
     mut parts: Query<&mut Transform, Without<SoldierRig>>,
     mut meshes: Query<&mut Mesh2d>,
-    mut bodies: Local<HashMap<PlayerId, (Vec2, f32)>>,
+    (mut bodies, mut lain, mut whizz, fallen): (Local<HashMap<PlayerId, (Vec2, f32)>>, Local<HashMap<PlayerId, SoldierPose>>, Local<react::Whizz>, Query<&Ragdoll>),
 ) {
     let dt = time.delta_secs().min(0.05);
     let t = time.elapsed_secs();
@@ -691,30 +891,51 @@ fn animate(
     let mut landings = Vec::new();
     let mut jumps = Vec::new();
     let mut throws = Vec::new();
-    let mut hits = Vec::new();
+    let mut hits: HashMap<PlayerId, Vec<react::Blow>> = HashMap::new();
     let mut struck = Vec::new();
-    for SimEvent(event) in events.read() {
+    let mut strokes = Vec::new();
+    let mut killers = Vec::new();
+    let mut raised = Vec::new();
+    let mut won = None;
+    let mut bangs = Vec::new();
+    whizz.gather(&sim.0);
+    let news: Vec<&Event> = events.read().map(|e| &e.0).collect();
+    for event in &news {
         match event {
+            Event::Killed { killer: Some(by), .. } => killers.push(*by),
+            Event::Explosion { pos, .. } => bangs.push(react::Bang { at: *pos, force: 1.0 }),
+            Event::Captured { team, .. } => won = Some(*team),
+            Event::RoundOver { winner } => won = Some(*winner),
+            Event::Spawned { id, pos } if bodies.get(id).is_some_and(|b| b.0.distance(*pos) < 60.0) => raised.push(*id),
             Event::Shot { shooter, .. } => shots.push(*shooter),
             Event::Landed { id, speed } => landings.push((*id, *speed)),
             Event::Jumped { id } => jumps.push(*id),
             Event::Struck { by, .. } => struck.push(*by),
+            Event::Stroke { id, work, .. } => strokes.push((*id, matches!(work, Work::Trench | Work::Bags))),
             Event::GrenadeThrown { id, .. } => throws.push(*id),
-            Event::Hit { victim, dir, zone, damage, .. } => hits.push((*victim, *dir, *zone == kickback_sim::HitZone::Head, *damage)),
+            Event::Hit { victim, pos, dir, zone, damage, .. } => hits.entry(*victim).or_default().push(react::Blow { at: *pos, dir: *dir, zone: *zone, damage: *damage }),
             _ => {}
         }
+    }
+    // At the flag after the round the winners cheer again and again.
+    if sim.0.staged() && sim.0.round_over_in % 2.6 < dt {
+        won = Some(kickback_sim::tally::winner(&sim.0));
     }
     let ease = |v: &mut f32, target: f32, rate: f32| *v += (target - *v) * (1.0 - (-rate * dt).exp());
     let soldiers = &sim.0.soldiers;
     let revivals = kickback_sim::rules::revivals(&sim.0);
     // The fallen teammate a kneeling soldier revives.
-    let work_at = |id| revivals.iter().find(|r| r.0 == id).and_then(|r| sim.0.soldier(r.1)).map(|p| p.pos);
+    let work_at = |id| revivals.iter().find(|r| r.0 == id).and_then(|r| sim.0.soldier(r.1)).map(|p| (fallen.iter().find(|b| b.holds(p.id)).map_or(p.pos + Vec2::Y * 4.5, |b| b.chest().0), p.revive));
     // Snapshots do not say who pulls a body, but it only moves sideways when someone does.
     for d in soldiers.iter().filter(|d| !d.alive) {
         let last = bodies.entry(d.id).or_insert((d.pos, -1.0));
         *last = (d.pos, if (d.pos.x - last.0.x).abs() > 0.05 && d.pos.distance(last.0) < 30.0 { t } else { last.1 });
     }
     bodies.retain(|id, _| soldiers.iter().any(|d| d.id == *id && !d.alive));
+    // How everyone lies, kept for the frame in which he is helped up. By then the body may be gone.
+    lain.extend(fallen.iter().filter_map(|b| Some((b.victim, b.joints()?))));
+    lain.retain(|id, _| raised.contains(id) || bodies.contains_key(id));
+    let bands = kickback_sim::biome::bands(&sim.0.map);
     let haul_at = |s: &Soldier| {
         let pulled = soldiers.iter().filter(|d| d.team == s.team && d.pos.distance(s.pos) < REVIVE_REACH && bodies.get(&d.id).is_some_and(|b| t - b.1 < 0.15));
         pulled.map(|d| d.pos).next().filter(|_| s.grounded && s.vel.x.abs() > 5.0)
@@ -722,16 +943,17 @@ fn animate(
     let squad = kickback_sim::squads::squad_of(&sim.0, me.0);
     let boss = sim.0.soldier(me.0).filter(|b| b.alive);
 
-    for (mut rig, mut pose, mut root, mut vis) in &mut rigs {
+    for (mut rig, mut pose, mut frame, mut root, mut vis) in &mut rigs {
         let Some((slot, s)) = soldiers.iter().enumerate().find(|(_, s)| s.id == rig.id) else { continue };
         if !s.alive || !seen.shows(s.id) {
             vis.set_if_neq(Visibility::Hidden);
+            frame.shown = false;
             rig.last_pos = None;
             continue;
         }
         vis.set_if_neq(Visibility::Inherited);
         let ids = rig.parts;
-        let gun = (s.held().kind, s.held().mods);
+        let gun = gun_of(s, s.held());
         if rig.next != gun {
             rig.next = gun;
             // Swapping back before the old gun is away draws it again at once.
@@ -742,10 +964,10 @@ fn animate(
             rig.weapon = rig.next;
             (rig.open, rig.loading, rig.heat, rig.push, rig.rise) = (false, None, 0.0, Vec2::ZERO, Vec2::ZERO);
             let drawn = [
-                (MAG, gun_art.mag(&mut made, gun.0)),
+                (MAG, gun_art.mag(&mut made, gun.0, gun.2)),
                 (GUN, gun_art.body(&mut made, gun, false)),
-                (BOLT, gun_art.bolt(&mut made, gun.0)),
-                (SLING, gun_art.whole(&mut made, (s.weapon.kind, s.weapon.mods))),
+                (BOLT, gun_art.bolt(&mut made, gun.0, gun.2)),
+                (SLING, gun_art.whole(&mut made, gun_of(s, &s.weapon))),
             ];
             for (part, new) in drawn {
                 if let Ok(mut mesh) = meshes.get_mut(ids[part]) {
@@ -755,6 +977,14 @@ fn animate(
         }
 
         let pos = lerp_pos(&prev, s.id, s.pos, alpha);
+        let pos = if online.is_some() && s.id != me.0 {
+            let off = rig.glide.step(pos, s.vel, dt);
+            let n = s.ground_normal;
+            pos + vec2(off, if s.grounded { -off * n.x / n.y.max(0.3) } else { 0.0 })
+        } else {
+            rig.glide.forget();
+            pos
+        };
         let moved = rig.last_pos.map_or(Vec2::ZERO, |p| pos - p);
         // A big jump is a respawn or teleport, not walking.
         let moved = if moved.length() > 40.0 { Vec2::ZERO } else { moved };
@@ -766,7 +996,7 @@ fn animate(
         let haul = haul_at(s);
         // A climber faces the wall.
         let ladder = s.on_ladder.then(|| sim.0.map.ladders.iter().min_by(|a, b| (a.foot.x - s.pos.x).abs().total_cmp(&(b.foot.x - s.pos.x).abs()))).flatten();
-        let facing = work.or(haul).map_or(s.facing, |at| at.x - s.pos.x + s.facing * 0.1);
+        let facing = work.map(|w| w.0).or(haul).map_or(s.facing, |at| at.x - s.pos.x + s.facing * 0.1);
         let facing = s.climb.map(|c| c.dir()).or(ladder.map(|l| l.wall)).unwrap_or(facing);
         let f = if facing < 0.0 { -1.0 } else { 1.0 };
         let aim_dir = Vec2::from_angle(s.aim_angle);
@@ -788,6 +1018,9 @@ fn animate(
         ease(&mut rig.ads, (s.aiming && s.held().reload_left <= 0.0) as u8 as f32, 12.0);
         ease(&mut rig.kneel, work.is_some() as u8 as f32, 8.0);
         ease(&mut rig.haul, haul.is_some() as u8 as f32, 9.0);
+        if let Some((at, done)) = work {
+            rig.tended = (done, vec2((at.x - pos.x) * f, at.y - pos.y));
+        }
         if let Some(at) = haul {
             rig.haul_at = vec2((at.x - pos.x) * f, at.y - pos.y);
         }
@@ -904,6 +1137,12 @@ fn animate(
             }
             rig.reel_p = 1.0 - left(s.stagger) / rig.reel_time;
         }
+        rig.stroke_age += dt;
+        if let Some(&(_, spade)) = strokes.iter().find(|k| k.0 == s.id) {
+            (rig.stroke_age, rig.spade) = (0.0, spade);
+        }
+        let digs = rig.stroke_age < STROKE * 1.3 && s.held().kind == WeaponKind::Tools && s.grounded;
+        ease(&mut rig.dig, digs as u8 as f32, if digs { 26.0 } else { 9.0 });
         ease(&mut rig.reel, (s.stagger > 0.0) as u8 as f32, if s.stagger > 0.0 { 40.0 } else { 9.0 });
         if s.settle > 0.0 {
             rig.going_down = s.prone;
@@ -929,20 +1168,72 @@ fn animate(
         // Idle: weight shifts, then now and then a look over the gun and a glance up.
         let idle_time = (rig.still - IDLE_AFTER).max(0.0);
         let idle_on = (idle_time / 0.6).min(1.0) * (1.0 - p);
-        let cycle = idle_time % 7.0;
-        let inspect = bump(cycle, 0.3, 2.4) * idle_on;
-        let glance = bump(cycle, 3.6, 5.4) * idle_on;
         let kick = (rig.push.x / spec.push.max(0.1)).clamp(-0.3, 1.3);
         // Nothing to shoot at: the muzzle sinks. The player's own gun follows the mouse until it lies still.
         let calm = !ready && rig.shot_age > 3.0 && s.held().reload_left <= 0.0 && if s.id == me.0 { rig.still > 1.6 } else { !aimed };
         ease(&mut rig.low, calm as u8 as f32, if calm { 2.5 } else { 13.0 });
-        // A hit snaps the body away from the shot, then it springs back.
-        if let Some(&(_, dir, head, damage)) = hits.iter().find(|h| h.0 == s.id) {
-            rig.hit_age = 0.0;
-            rig.hit_push = -dir.x.signum() * f * (0.5 + damage / 40.0).min(1.4) * if head { 1.5 } else { 1.0 };
+        let blows = hits.get(&s.id).map_or(&[][..], |b| b);
+        rig.hit_age = if blows.is_empty() { rig.hit_age + dt } else { 0.0 };
+        let feel = react::Feel { f, pos, vel: s.vel, grounded: s.grounded, crouch: c, prone: p, run: rig.run, ads: rig.ads, aim, health: s.health, bleed: s.bleed, pinned: s.pinned, seed: s.id, misses: whizz.misses(s.id), blows, bangs: &bangs };
+        let twist = rig.react.step(&feel, dt);
+        rig.won_age = if won == Some(s.team) { 0.0 } else { rig.won_age + dt };
+        rig.kill_age = if killers.contains(&s.id) { 0.0 } else { rig.kill_age + dt };
+        rig.quiet = if rig.shot_age < 0.5 || rig.hit_age < 0.5 || rig.react.fear() > 0.1 { 0.0 } else { rig.quiet + dt };
+        rig.flow.begin(fresh, dt);
+        if raised.contains(&s.id) {
+            rig.risen = 0.0;
+            if let Some(b) = lain.get(&s.id) {
+                let at = |v: Vec2| vec2((v.x - pos.x) * f, v.y - pos.y);
+                // How far a direction is turned from straight up.
+                let tip = |v: Vec2| vec2(v.y, -v.x).to_angle();
+                let from = flow::Lying { hip: at(b.hips), lean: tip(at(b.neck) - at(b.hips)), head: tip(at(b.head) - at(b.neck)) + 0.1, ankles: b.feet.map(at), hand: at(b.hands[1]) - at(b.shoulders[1]) };
+                rig.from_belly = from.lean < 0.0;
+                rig.flow.rise(&from);
+            } else {
+                rig.from_belly = false;
+            }
         }
-        rig.hit_age += dt;
-        let flinch = rig.hit_push * (-rig.hit_age * 7.0).exp() * (rig.hit_age * 16.0).cos();
+        // He gets up faster when he has to run or shoot.
+        rig.risen += dt * (1.0 + 3.0 * rig.run + if s.input.fire { 4.0 } else { 0.0 }) / RISE_SECONDS;
+        let busy = !s.grounded || p > 0.3 || s.input.fire || s.aiming || s.held().reload_left > 0.0 || s.holding.is_some() || s.climb.is_some() || s.on_ladder || s.mount.is_some() || work.is_some() || haul.is_some() || rig.switch > 0.0 || rig.swing > 0.05 || rig.reel > 0.05 || rig.risen < 1.0 || signals || rig.run > 0.3;
+        let mate = soldiers.iter().filter(|m| m.id != s.id && m.alive && m.team == s.team && (m.pos.x - pos.x).abs() < 30.0 && (m.pos.y - pos.y).abs() < 12.0).map(|m| vec2((m.pos.x - pos.x) * f, m.pos.y - pos.y)).find(|m| m.x > 6.0);
+        let mood = gesture::Mood { calm: rig.still > IDLE_AFTER && rig.quiet > 4.0, still: rig.still, seed: s.id, won: rig.won_age < 1.0, killed: rig.kill_age < 1.0, dry: s.input.fire && s.held().ammo == 0, after_fight: (3.0..9.0).contains(&rig.quiet), tired: rig.toll.tired() > 0.4, cold: rig.toll.cold() > 0.4, mate, busy };
+        let act = rig.gestures.step(&mood, dt);
+        // Whatever holds the whole body leaves no room for more.
+        let held_down = if rig.risen < 1.0 { 1.0 } else { p.max(rig.tuck).max(rig.slide).max(rig.kneel).max(rig.haul).max(rig.dig) };
+        let around = ground::Around {
+            map: &sim.0.map,
+            pos,
+            f,
+            seed: s.id,
+            run: rig.run,
+            crouch: c,
+            prone: held_down,
+            grounded: s.grounded,
+            slope: rig.slope,
+            ahead: s.vel.x * f,
+            phase: rig.phase,
+            ready,
+            calm,
+            climb: s.climb.map(|c| c.kind),
+            fear: rig.react.fear(),
+        };
+        let bends = rig.ground.step(&around, fresh, dt);
+        let winter: f32 = bands.into_iter().zip(kickback_sim::biome::band_weights(&sim.0.map, pos.x)).filter(|b| b.0 == kickback_sim::biome::Biome::Winter).map(|b| b.1).sum();
+        let lies = biomes.ground(pos.x);
+        let strain = toll::Strain {
+            speed: s.vel.x.abs(),
+            toils: s.climb.is_some() || s.on_ladder || haul.is_some() || (s.prone && rig.run > 0.5),
+            run: rig.run,
+            prone: held_down,
+            ready,
+            fear: rig.react.fear(),
+            cold: (0.7 * winter + 0.3 * lies.snow + 0.15 * lies.wet).min(1.0),
+            snow: weather.snow,
+            open: rig.ground.open(),
+            seed: s.id,
+        };
+        let extra = bends + rig.toll.step(&strain, fresh, dt);
         // The body has weight: it swings into a start, digs in against a stop, then settles.
         ease(&mut rig.slow_vx, s.vel.x, 12.0);
         let push = ((s.vel.x - rig.slow_vx) * f / 110.0).clamp(-1.0, 1.0) * s.grounded as u8 as f32;
@@ -951,10 +1242,12 @@ fn animate(
         // The mirror of a turn is instant, but the weight is not: the body starts from its old pose in the world.
         if fresh {
             rig.face = f;
+            rig.react = default();
         }
         rig.turn_age += dt;
         if rig.face != f {
             rig.face = f;
+            rig.flow.turn();
             rig.turned_from = rig.stance.map(|v| -v);
             rig.turn_age = 0.0;
             (rig.sway, rig.sway_speed) = (-rig.sway, -rig.sway_speed);
@@ -979,9 +1272,9 @@ fn animate(
         let run = clips::RUN.sample(rig.phase);
         let gait = [0.0, 0.5].map(|o| gait((rig.phase + o).fract(), reach, stance, lift));
         // Full-body clips: the crawl while prone and moving, the kneel to revive.
-        let crawl = clips::CRAWL.sample(rig.phase);
+        let crawl = on_slope(clips::CRAWL.sample(rig.phase), rig.slope);
         let crawl_w = p * rig.run;
-        let work = clips::BOMB_WORK.sample(t / 1.2);
+        let work = care::tend(rig.tended.0, t, rig.tended.1);
         let kneel_w = rig.kneel;
         let body = |v: Vec2, get: fn(&Pose) -> Vec2| v.lerp(get(&crawl), crawl_w).lerp(get(&work), kneel_w);
         let body_f = |v: f32, get: fn(&Pose) -> f32| lerp(lerp(v, get(&crawl), crawl_w), get(&work), kneel_w);
@@ -991,8 +1284,10 @@ fn animate(
         let land = clips::LAND.sample(rig.land);
         let land_w = rig.land_hard * (1.0 - smooth(rig.land)) * (1.0 - 0.6 * rig.run) * (1.0 - rig.air) * (1.0 - p) * (1.0 - kneel_w);
         let throw = clips::THROW.sample(if rig.throw > 0.0 { 0.3 + 0.7 * (1.0 - rig.throw) } else { 0.3 * rig.windup });
-        let throw_w = rig.windup.max(smooth((rig.throw * 4.0).min(1.0))) * (1.0 - p);
-        let throw_legs = throw_w * (1.0 - rig.run) * (1.0 - rig.air);
+        let arm_w = rig.windup.max(smooth((rig.throw * 4.0).min(1.0)));
+        let throw_w = arm_w * (1.0 - p);
+        // Behind cover he throws out of the crouch and does not stand up for it.
+        let throw_legs = throw_w * (1.0 - rig.run) * (1.0 - rig.air) * (1.0 - 0.85 * c);
         let load = gait[0].2.max(gait[1].2);
         let idle = [
             (vec2(3.5, 1.5).lerp(vec2(7.5, 1.5), c), 0.0),
@@ -1031,12 +1326,22 @@ fn animate(
             ankles[i] = ankles[i].lerp(crawl.ankles[i], crawl_w).lerp(work.ankles[i], kneel_w);
             boot_angles[i] = lerp(lerp(lerp(ground_angle, air_angle, rig.air), -0.4, rig.tuck), -1.3, p);
             boot_angles[i] = lerp(lerp(boot_angles[i], crawl.boots[i], crawl_w), work.boots[i], kneel_w);
-            ankles[i].x = lerp(ankles[i].x, rig.turned_from[3 + i], turn_w);
-            ankles[i].y += [2.5, 1.0][i] * turn_mid;
+            // Feet on the ground stay where they are in a turn and step round by themselves.
+            ankles[i].x = lerp(ankles[i].x, rig.turned_from[3 + i], turn_w * (1.0 - rig.on_feet));
+            ankles[i].y += [2.5, 1.0][i] * turn_mid * (1.0 - rig.on_feet);
         }
         // What lies over the plain walk, aim and reload, in this order.
         let standing = (1.0 - rig.run) * (1.0 - rig.air);
         let mut overs = Vec::new();
+        if rig.dig > 0.01 {
+            let clip = if rig.spade { &dig::DIG } else { &dig::KNOCK };
+            let mut pose = clip.sample(rig.stroke_age / STROKE);
+            if !rig.spade {
+                let tilt = Vec2::from_angle(aim * 0.5);
+                (pose.gun, pose.gun_angle) = (tilt.rotate(pose.gun), pose.gun_angle + aim * 0.5);
+            }
+            overs.push(Over { pose, legs: rig.dig * standing, body: rig.dig, gun: rig.dig, hands: [0.0; 2] });
+        }
         if rig.reel > 0.01 {
             let mut pose = clips::STAGGER.sample(rig.reel_p);
             pose.lean *= rig.reel_way;
@@ -1060,7 +1365,17 @@ fn animate(
             let w = rig.settle * (1.0 - rig.climb.max(rig.ladder));
             overs.push(Over { pose, legs: w, body: w, gun: w * 0.85, hands: [0.0, w * (bump(settle_p, 0.0, 0.85) * 1.6).min(1.0)] });
         }
+        if rig.risen < 1.0 {
+            let w = 1.0 - smooth((rig.risen - 0.85) / 0.15);
+            let pose = if rig.from_belly { clips::PRONE_UP.sample(rig.risen) } else { care::rise(rig.risen) };
+            overs.push(Over { pose, legs: w, body: w, gun: w, hands: [0.0, w] });
+        }
+        if rig.haul > 0.01 {
+            overs.push(Over { pose: care::pull(rig.phase, rig.haul_at + vec2(0.0, DRAG_HOLD - 4.0), t), legs: rig.haul, body: rig.haul, gun: 0.0, hands: [0.0; 2] });
+        }
         for over in &mut overs {
+            // Who lies, lies along the ground.
+            over.pose.lean += rig.slope.atan() * smooth((over.pose.lean.abs() - 0.7) / 0.6);
             for i in 0..2 {
                 over.pose.ankles[i].y += over.pose.ankles[i].x * rig.slope;
                 over.pose.boots[i] += rig.slope.atan();
@@ -1126,10 +1441,32 @@ fn animate(
                 boot_angles[i] = lerp(boot_angles[i], over.pose.boots[i], over.legs);
             }
         }
-        // The foot on the high side of a step is up there already.
-        for ankle in &mut ankles {
-            ankle.y -= rig.step * smooth(ankle.x / 5.0) * (1.0 - rig.air);
+        // The feet keep their spots in the world and stand on the real ground.
+        let stands = s.grounded && !s.prone && !spinning && s.slide_left <= 0.0 && s.climb.is_none() && !s.on_ladder;
+        let unplanted = fresh || rig.on_feet < 0.05;
+        ease(&mut rig.on_feet, stands as u8 as f32, if stands { 16.0 } else { 24.0 });
+        let drift = moved.x - s.vel.x * dt;
+        let on_ground = feet::Walk {
+            face: f,
+            at: pos + vec2(0.0, rig.step),
+            carried: if drift.abs() > 1.2 { drift } else { 0.0 },
+            ankles: ankles.map(|a| a - vec2(0.0, a.x * slope)),
+            boots: boot_angles.map(|b| b - slope.atan()),
+            run: rig.run,
+            slope: slope * f,
+            fresh: unplanted,
+        };
+        let floor = |x: f32| {
+            let hit = if s.on_stairs { None } else { sim.0.map.floor_ray(vec2(x, pos.y + 14.0), vec2(x, pos.y - 16.0)) };
+            hit.map(|h| (h.point.y, -h.normal.x / h.normal.y.max(0.3)))
+        };
+        let stand = rig.feet.step(&on_ground, floor, dt);
+        for i in 0..2 {
+            ankles[i].y -= rig.step * smooth(ankles[i].x / 5.0) * (1.0 - rig.air);
+            ankles[i] = ankles[i].lerp(stand.ankles[i], rig.on_feet) + twist.ankles[i];
+            boot_angles[i] = lerp(boot_angles[i], stand.boots[i], rig.on_feet);
         }
+        hip += vec2(0.0, stand.hip * rig.on_feet) + twist.hip + act.hip + extra.hip;
 
         // Aiming down the sights: the chest leans in, the gun comes up to the cheek and the head drops onto the stock.
         let ads = rig.ads * (1.0 - p) * (1.0 - rig.tuck);
@@ -1138,21 +1475,26 @@ fn animate(
         let travel = (s.vel.x * f / 260.0).clamp(-1.0, 1.2);
         let lean = -ads * 0.12 + aim * 0.22 - rig.run * (0.08 + 0.22 * travel) * (1.0 - rig.air) - c * 0.5 + c * aim * 0.15
             + kick * 0.06
-            + flinch * 0.22
             - sway * 0.24
             + breath * 0.01;
         // Curled up in a roll: chest over the knees, chin down, gun pulled in along the back.
         let lean = lerp(lerp(lean, -1.0, rig.tuck), -FRAC_PI_2 + 0.12 + aim.clamp(-0.4, 0.6) * 0.15 + slope.atan(), p);
         let lean = lean + in_air.lean * rig.air;
-        let lean = lerp(lerp(lean, land.lean + aim * 0.1, land_w), throw.lean + aim * 0.1, throw_w);
+        let lean = lerp(lerp(lean, land.lean + aim * 0.1, land_w), throw.lean + aim * 0.1 - 0.36 * c, throw_w);
+        // On the belly the chest comes up for the throw.
+        let lean = lean + 0.3 * arm_w * p;
         let lean = body_f(lean, |p| p.lean) - (0.07 * heavy + 0.05) * rig.carry - 0.1 * rig.reload * rig.run;
         let lean = overs.iter().fold(lean, |lean, over| lerp(lean, over.pose.lean + aim * 0.08, over.body));
-        let lean = lerp(lerp(lean, -0.6, rig.haul), rig.turned_from[0], turn_w);
+        let lean = lerp(lean, rig.turned_from[0], turn_w);
         let (draw_q, drawing) = if rig.switch > 1.0 - PUT_AWAY { ((rig.switch - 1.0 + PUT_AWAY) / PUT_AWAY, true) } else { (1.0 - rig.switch / (1.0 - PUT_AWAY), rig.switch > 0.0) };
-        let long = !rig.weapon.0.is_secondary() || rig.weapon.0 == WeaponKind::Rocket;
+        let long = !rig.weapon.0.is_secondary() || matches!(rig.weapon.0, WeaponKind::Rocket | WeaponKind::Tools);
         let draw = if long { clips::DRAW_LONG.sample(draw_q) } else { clips::DRAW_SIDE.sample(draw_q) };
         let draw_w = if drawing { (1.0 - smooth((draw_q - 0.6) / 0.4)) * (1.0 - stowed) } else { 0.0 };
-        let lean = lean + draw.lean * draw_w * (1.0 - p);
+        let straight = lean;
+        let lean = lean + draw.lean * draw_w * (1.0 - p) + twist.lean + act.lean + extra.lean;
+        let (at, lean) = rig.flow.body(hip, lean);
+        hip = at;
+        (ankles, boot_angles) = rig.flow.legs(ankles, boot_angles);
         let rot = Vec2::from_angle(lean);
         // The body hangs from hands that hold on to something out of reach.
         for (pin, w) in pins {
@@ -1166,11 +1508,11 @@ fn animate(
         let ankles = [0, 1].map(|i| reach_to(hips[i], ankles[i], THIGH + SHIN));
         let knees = [0, 1].map(|i| ik(hips[i], ankles[i], THIGH, SHIN, 1.0));
         // Recoil pushes the shoulder back, not just the gun.
-        let shoulder = hip + rot.rotate(vec2(-0.5 - 1.2 * kick, 8.0)) + vec2(0.0, 0.25 * breath);
-        let neck = hip + rot.rotate(vec2(0.0, 10.5)) + vec2(0.0, 0.25 * breath) + vec2(1.2, -1.0) * ads;
-        let head_angle = lerp(lerp(lean * 0.4 + aim.clamp(-0.8, 0.8) * 0.5, -0.9, rig.tuck), -1.1 + aim.clamp(-0.4, 0.8) * 0.4, p) + 0.35 * glance - 0.2 * inspect;
+        let shoulder = hip + rot.rotate(vec2(-0.5 - 1.2 * kick, 8.0)) + vec2(0.0, 0.25 * breath) + twist.shoulder + extra.shoulder;
+        let neck = hip + rot.rotate(vec2(0.0, 10.5)) + vec2(0.0, 0.25 * breath) + vec2(1.2, -1.0) * ads + (twist.shoulder + extra.shoulder) * 0.4;
+        let head_angle = lerp(lerp(lean * 0.4 + aim.clamp(-0.8, 0.8) * 0.5, -0.9, rig.tuck), -1.1 + aim.clamp(-0.4, 0.8) * 0.4, p);
         let head_angle = lerp(lerp(head_angle, land.head + aim * 0.3, land_w), throw.head + aim * 0.3, throw_w);
-        let head_angle = body_f(head_angle, |p| p.head) + flinch * 0.45 + kick * 0.05 - ads * 0.3;
+        let head_angle = body_f(head_angle, |p| p.head) + kick * 0.05 - ads * 0.3 + 0.25 * arm_w * p;
         let head_angle = head_angle - 0.28 * rig.reload * lerp(0.6, 1.0, rig.run) * (1.0 - p);
         let head_angle = overs.iter().fold(head_angle, |head, over| lerp(head, over.pose.head + aim * 0.15, over.body));
         // The head turns over the shoulder when the player is behind.
@@ -1181,7 +1523,9 @@ fn animate(
         let head_back = behind_back && rig.heed > 0.5;
         let head_angle = lerp(head_angle, if head_back { -over_to } else { over_to }, rig.heed);
         let head_angle = lerp(head_angle, rig.turned_from[1], turn_w);
-        rig.stance = [lean, head_angle, hip.x, ankles[0].x, ankles[1].x];
+        rig.stance = [straight, head_angle, hip.x - twist.hip.x - act.hip.x - extra.hip.x, ankles[0].x, ankles[1].x];
+        let head_angle = head_angle + if head_back { -1.0 } else { 1.0 } * (twist.head + act.head + extra.head);
+        let head_angle = rig.flow.head(head_angle, aim);
 
         let was = rig.loading.as_ref().map_or(Load::In, |m| m.load);
         if s.held().reload_left > 0.0 {
@@ -1193,6 +1537,15 @@ fn animate(
         let loading = if s.held().reload_left > 0.0 || rig.reload > 0.02 { rig.loading.as_ref().unwrap_or(&idle_hands) } else { &idle_hands };
         let (at_hand, at_pouch, load, tilt, open, pull, on_knob) = (loading.hand, loading.at_pouch, loading.load, loading.tilt, loading.open, loading.pull, loading.on_knob);
         let load = if s.held().reload_left > 0.0 { load } else { Load::In };
+        // The magazine sticks before it lets go, and a slap sends the new one home. The whole gun shows it.
+        if s.held().reload_left > 0.0 {
+            rig.rise.y += match (was, load) {
+                (Load::In, Load::Old) => -1.6,
+                (Load::New, Load::In) => 2.6,
+                (Load::Round, Load::In) => 1.5,
+                _ => 0.0,
+            };
+        }
         let open = open && s.held().reload_left > 0.0;
         let broke = open && !rig.open;
         if open != rig.open {
@@ -1215,7 +1568,7 @@ fn animate(
             - rig.low * (0.3 + 0.3 * spec.weight)
             + (rig.phase * TAU * 2.0).sin() * (0.025 + 0.045 * spec.weight) * trot
             + (t * 1.3 + s.id as f32).sin() * 0.012 * spec.weight * (1.0 - rig.run);
-        let gun_angle = lerp(lerp(gun_angle, -2.4, rig.tuck), 0.75 + 0.12 * (idle_time * 2.6).sin(), inspect);
+        let gun_angle = lerp(gun_angle, -2.4, rig.tuck) + twist.gun_angle + act.gun_angle + extra.gun_angle;
         // The gun swings up last, unless it is firing.
         let gun_angle = gun_angle - 0.45 * turn_w * smooth(rig.shot_age / 0.25);
         let gun_angle = body_f(lerp(gun_angle, throw.gun_angle, throw_w), |p| p.gun_angle);
@@ -1228,14 +1581,19 @@ fn animate(
         let gun_angle = lerp(gun_angle, -0.65, rig.signal_w);
         let (rest_at, rest_angle) = if long { SLUNG } else { HOLSTER };
         let gun_angle = lerp(gun_angle, rest_angle + lean + rig.sling_angle, stowed);
+        let gun_angle = rig.flow.gun_turn(gun_angle, aim);
         let gun_dir = Vec2::from_angle(gun_angle);
         let gun = vec2(-3.0, -1.0) * rig.reload * rig.run * (1.0 - p) + vec2(-3.0, 2.0) * rig.tuck + vec2(-1.0, 2.4) * ads + shoulder + vec2(2.0, -1.0) + vec2(-1.6, -1.6) * rig.reload
             - vec2(0.4, 2.2) * rig.low
             + vec2(0.0, (rig.phase * TAU * 2.0).cos() * (0.25 + 0.9 * spec.weight) * trot)
-            - gun_dir * rig.push.x;
+            - gun_dir * rig.push.x
+            + twist.gun
+            + act.gun
+            + extra.gun;
         let gun = body((gun - shoulder).lerp(throw.gun, throw_w).lerp(carry.gun, carry_w), |p| p.gun);
         let gun = overs.iter().fold(gun, |gun, over| gun.lerp(over.pose.gun, over.gun));
         let gun = shoulder + gun.lerp(Vec2::from_angle(lean * (1.0 - draw_q)).rotate(draw.gun), draw_w).lerp(rot.rotate(rest_at), stowed);
+        let gun = shoulder + rig.flow.gun(gun - shoulder);
         let on_gun = |v: Vec2| gun + gun_dir.rotate(v);
         let pump = if rig.weapon.0 == WeaponKind::Shotgun { bolt_back } else { Vec2::ZERO };
         let pouch = hip + rot.rotate(vec2(6.4, 3.6));
@@ -1245,18 +1603,26 @@ fn animate(
         let off_hand = on_gun(spec.fore + pump).lerp(loads, rig.reload);
         let off_hand = shoulder + body(off_hand - shoulder, |p| p.hands[1]);
         // Grenade: the free hand draws back behind the head while fire is held with a grenade out, then whips forward over the shoulder.
-        let off_hand = shoulder + (off_hand - shoulder).lerp(throw.hands[1], throw_w);
+        let off_hand = shoulder + (off_hand - shoulder).lerp(throw.hands[1], arm_w);
         let off_hand = off_hand.lerp(shoulder + draw.hands[1], draw_w * (1.0 - smooth((draw_q - 0.5) / 0.25)));
         // Hands on the clip's marks, then on the edge itself.
         let held = |hand: Vec2, i: usize| {
             let hand = shoulder + overs.iter().fold(hand - shoulder, |hand, over| hand.lerp(over.pose.hands[i], over.hands[i]));
             let hand = hand.lerp(pins[i].0, pins[i].1);
-            if i == 1 { hand.lerp(shoulder + signal_hand(rig.signal, rig.signal_age, aim), rig.signal_w) } else { hand }
+            let (at, w) = if i == 0 { (act.near, act.near_w) } else { (act.hand, act.hand_w) };
+            let hand = hand.lerp(shoulder + at, w);
+            if i == 0 {
+                return hand.lerp(shoulder + vec2(3.0, -16.0), twist.arm_off);
+            }
+            let hand = extra.hand.map_or(hand, |(at, w)| hand.lerp(at, w * (1.0 - rig.reload)));
+            let hand = twist.hold.map_or(hand, |(at, w)| hand.lerp(hip + at, w * smooth(rig.shot_age / 0.4)));
+            hand.lerp(shoulder + signal_hand(rig.signal, rig.signal_age, aim), rig.signal_w)
         };
         let shoulders = [shoulder + vec2(0.4, 0.0), shoulder + vec2(-0.4, 0.4)];
         // The grip hand stays on the gun, except in a crawl or a kneel, where the clip moves it.
         let grip = spec.grip.lerp(spec.knob + bolt_back, (working * 3.0).min(1.0));
         let targets = [held(shoulder + body(on_gun(grip) - shoulder, |p| p.hands[0]), 0), held(off_hand, 1)];
+        let targets = [targets[0], shoulder + rig.flow.hand(targets[1] - shoulder, gun_dir)];
         let hands = [0, 1].map(|i| reach_to(shoulders[i], targets[i], UPPER_ARM + FOREARM));
         let elbows = [0, 1].map(|i| ik(shoulders[i], hands[i], UPPER_ARM, FOREARM, -1.0));
 
@@ -1281,7 +1647,7 @@ fn animate(
         }
         place(&mut parts, TORSO, hip, lean, Vec2::ONE);
         let knife = rig.swing > 0.3 && rig.knife && clips::KNIFE.sample(rig.swing_p).item > 0;
-        let round = if matches!(rig.weapon.0, WeaponKind::GrenadeLauncher | WeaponKind::Rocket | WeaponKind::Mortar) { ROUND_ITEM } else { SHELL_ITEM };
+        let round = if matches!(rig.weapon.0, WeaponKind::GrenadeLauncher | WeaponKind::Rocket) { ROUND_ITEM } else { SHELL_ITEM };
         let item = if knife { Some(KNIFE_ITEM) } else { (load == Load::Round).then_some(round) };
         let in_hand = s.holding.map(|kind| kind as usize).or(item);
         if let Some(key) = in_hand
@@ -1332,8 +1698,8 @@ fn animate(
         if let Some(tag) = rig.tag {
             if let Ok(mut tf) = parts.get_mut(tag) {
                 // The name stays upright over the head while the body turns.
-                let at = (vec2(0.0, 58.0) - pivot).rotate(vec2(turn.x, -turn.y)) + pivot;
-                tf.translation = (at / scale).extend(1.0);
+                let at = (vec2(0.0, TAG_HEIGHT) - pivot).rotate(vec2(turn.x, -turn.y)) + pivot;
+                tf.translation = (at / scale).extend(TAG_Z);
                 tf.rotation = Quat::from_rotation_z(-turn_angle * f);
                 tf.scale = (1.0 / scale).extend(1.0);
             }
@@ -1346,7 +1712,7 @@ fn animate(
             WeaponKind::Shotgun | WeaponKind::Sniper => (rig.fired && action > 0.85) as u8,
             WeaponKind::SawnOff => 2 * broke as u8,
             WeaponKind::Revolver | WeaponKind::GrenadeLauncher => 6 * broke as u8,
-            WeaponKind::Rocket | WeaponKind::Mortar => 0,
+            WeaponKind::Rocket => 0,
             _ => rig.fired as u8,
         };
         if count > 0 {
@@ -1354,7 +1720,7 @@ fn animate(
             let throw = if broke { vec2(-0.6, 0.35) } else { vec2(-0.42, 1.0) };
             cases.write(Eject { at: w(on_gun(spec.port)), vel: s.vel * 0.6 + (gun_dir.rotate(throw) * vec2(f, 1.0)) * if broke { 60.0 } else { 210.0 }, kind: rig.weapon.0, count });
         }
-        if dropped && let Some(mesh) = gun_art.loose_mag(&mut made, rig.weapon.0) {
+        if dropped && let Some(mesh) = gun_art.loose_mag(&mut made, rig.weapon.0, rig.weapon.2) {
             commands.spawn((
                 Fallen { vel: s.vel * 0.6 + vec2(f * 26.0, -30.0), spin: -f * 4.0, age: 0.0 },
                 Mesh2d(mesh),
@@ -1391,6 +1757,38 @@ fn animate(
             let (from, to) = (local(from), local(to));
             place(&mut parts, part, from, bone(from, to), Vec2::splat(if part == HAT_TIP { HEAD_SCALE } else { 1.0 }));
         }
+        *frame = moves::Frame {
+            shown: true,
+            fresh,
+            face,
+            origin,
+            turn: turn_angle,
+            scale,
+            vel: s.vel,
+            grounded: s.grounded,
+            prone: p,
+            neck,
+            head_angle,
+            head_back,
+            hip,
+            lean,
+            shoulders,
+            elbows,
+            hands,
+            hips,
+            knees,
+            ankles,
+            gun,
+            gun_angle,
+            aim: s.aim_angle,
+            shot_age: rig.shot_age,
+            fear: rig.react.fear(),
+            breath: rig.toll.breath(),
+            cold: rig.toll.cold(),
+            wet: frame.wet,
+            role: rig.role,
+            paint: rig.paint.clone(),
+        };
         *pose = SoldierPose {
             facing: f,
             head: w(neck + Vec2::from_angle(head_angle).rotate(vec2(0.6, 6.0))),
@@ -1404,6 +1802,109 @@ fn animate(
             gun: w(gun),
             gun_angle: vec2(gun_dir.x * f, gun_dir.y).to_angle() + turn_angle,
         };
+    }
+}
+
+/// A soldier who stands at ease for a picture, with the gun held low across the body.
+#[derive(Component)]
+pub struct Figure {
+    parts: [Entity; PARTS],
+    gun: Gun,
+}
+
+/// Spawns a `Figure` at the origin: feet at 0, about 50 units high, looking to the right. `pose_figures` moves its parts, and the
+/// caller owns the root's transform. `role` is 0 for the red team and 1 for the blue one.
+#[allow(clippy::too_many_arguments)]
+pub fn figure(
+    commands: &mut Commands,
+    layer: RenderLayers,
+    wardrobe: &mut Wardrobe,
+    guns: &mut GunArt,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<SoldierMaterial>,
+    art: &SoldierArt,
+    look: &Look,
+    role: usize,
+    gun: Gun,
+) -> Entity {
+    let team = wardrobe.outfit(meshes, role, look);
+    let shaded = SoldierMaterial { tint: LinearRgba::new(0.85, 0.85, 0.95, STUDIO_RIM), ..SoldierMaterial::studio() };
+    let paint = [materials.add(SoldierMaterial::studio()), materials.add(shaded)];
+    let drawn = [guns.mag(meshes, gun.0, gun.2), guns.body(meshes, gun, false), guns.bolt(meshes, gun.0, gun.2)];
+    let root = commands.spawn((Transform::default(), Visibility::default(), layer.clone())).id();
+    let parts = std::array::from_fn(|i| {
+        let mesh = match i {
+            BACK_THIGH | FRONT_THIGH => &team.thigh,
+            BACK_SHIN | FRONT_SHIN => &team.shin,
+            BACK_BOOT | FRONT_BOOT => &art.boot,
+            BACK_UPPER | FRONT_UPPER => &team.upper_arm,
+            BACK_FORE | FRONT_FORE => &team.forearm,
+            BACK_HAND | FRONT_HAND => &art.hand,
+            TORSO => &team.torso,
+            HEAD => &team.head,
+            CANTEEN => &art.canteen,
+            MAG => &drawn[0],
+            GUN => &drawn[1],
+            BOLT => &drawn[2],
+            // The room has its own shadows, and nothing hangs loose indoors.
+            _ => return Entity::PLACEHOLDER,
+        };
+        let far = matches!(i, BACK_THIGH | BACK_SHIN | BACK_BOOT | BACK_UPPER | BACK_FORE | BACK_HAND);
+        commands.spawn((Mesh2d(mesh.clone()), MeshMaterial2d(paint[usize::from(far)].clone()), Transform::from_xyz(0.0, 0.0, depth(i)), layer.clone(), ChildOf(root))).id()
+    });
+    commands.entity(root).insert(Figure { parts, gun });
+    root
+}
+
+/// Breath, weight that goes from one leg to the other, a look around now and then.
+pub fn pose_figures(time: Res<Time>, figures: Query<&Figure>, mut parts: Query<&mut Transform>) {
+    let t = time.elapsed_secs();
+    for figure in &figures {
+        let breath = (t * 1.7).sin();
+        let shift = (t * 0.42).sin() + 0.35 * (t * 0.97).sin();
+        // A slow look up the road, a glance down at the gun, then back.
+        let cycle = t % 11.0;
+        let look = 0.24 * bump(cycle, 1.0, 4.4) - 0.34 * bump(cycle, 6.0, 8.8);
+        let hip = vec2(0.5 * shift, 22.6 + 0.12 * breath - 0.25 * shift.abs());
+        let ankles = [vec2(5.2, 1.5), vec2(-4.6, 1.5)];
+        let hips = [hip + vec2(0.6, 0.0), hip + vec2(-0.6, 0.3)];
+        let lean = 0.02 + 0.012 * breath - 0.02 * shift;
+        let rot = Vec2::from_angle(lean);
+        let shoulder = hip + rot.rotate(vec2(-0.5, 8.0 + 0.2 * breath));
+        let neck = hip + rot.rotate(vec2(0.0, 10.5 + 0.2 * breath));
+        let spec = guns::spec(figure.gun.0, figure.gun.1);
+        let long = !figure.gun.0.is_secondary() || figure.gun.0 == WeaponKind::Rocket;
+        let (at, angle) = if long { (vec2(-1.2, -5.0), -0.5) } else { (vec2(5.0, -8.6), -0.72) };
+        let angle = angle + 0.014 * breath + 0.05 * bump(cycle, 6.0, 8.8);
+        let (gun, dir) = (shoulder + at, Vec2::from_angle(angle));
+        let shoulders = [shoulder + vec2(0.4, 0.0), shoulder + vec2(-0.4, 0.4)];
+        let hands = [spec.grip, spec.fore].map(|p| gun + dir.rotate(p));
+        let hands = [0, 1].map(|i| reach_to(shoulders[i], hands[i], UPPER_ARM + FOREARM));
+        let mut place = |i: usize, at: Vec2, angle: f32, scale: f32| {
+            if let Ok(mut tf) = parts.get_mut(figure.parts[i]) {
+                (tf.translation.x, tf.translation.y) = (at.x, at.y);
+                tf.rotation = Quat::from_rotation_z(angle);
+                tf.scale = Vec3::new(scale, scale, 1.0);
+            }
+        };
+        let bone = |a: Vec2, b: Vec2| (b - a).to_angle() + FRAC_PI_2;
+        for (i, [thigh, shin, boot, upper, fore, hand]) in [[FRONT_THIGH, FRONT_SHIN, FRONT_BOOT, FRONT_UPPER, FRONT_FORE, FRONT_HAND], [BACK_THIGH, BACK_SHIN, BACK_BOOT, BACK_UPPER, BACK_FORE, BACK_HAND]].into_iter().enumerate() {
+            let ankle = reach_to(hips[i], ankles[i], THIGH + SHIN);
+            let knee = ik(hips[i], ankle, THIGH, SHIN, 1.0);
+            let elbow = ik(shoulders[i], hands[i], UPPER_ARM, FOREARM, -1.0);
+            place(thigh, hips[i], bone(hips[i], knee), 1.0);
+            place(shin, knee, bone(knee, ankle), 1.0);
+            place(boot, ankle, 0.0, 1.0);
+            place(upper, shoulders[i], bone(shoulders[i], elbow), 1.0);
+            place(fore, elbow, bone(elbow, hands[i]), 1.0);
+            place(hand, hands[i], bone(elbow, hands[i]), 1.0);
+        }
+        place(TORSO, hip, lean, 1.0);
+        place(HEAD, neck, lean * 0.5 + look, HEAD_SCALE);
+        place(CANTEEN, hip + rot.rotate(vec2(-3.6, 1.6)), 0.03 * (t * 1.1).sin(), 1.0);
+        for part in [MAG, GUN, BOLT] {
+            place(part, gun, angle, 1.0);
+        }
     }
 }
 
@@ -1440,13 +1941,6 @@ fn warms(kind: WeaponKind) -> f32 {
 fn spring(v: &mut Vec2, rate: f32, damping: f32, dt: f32) {
     v.y -= (v.x * rate * rate + v.y * rate * damping) * dt;
     v.x += v.y * dt;
-}
-
-/// The hat's tip at rest, from its crown.
-const HAT_REST: Vec2 = vec2(-6.6, -2.9);
-
-fn hat_crown(role: usize) -> Vec2 {
-    vec2(-2.4, HAT_TOP[role] + 4.2)
 }
 
 /// How far through its stroke the bolt, slide or pump is, 0 closed to 1 fully back.
@@ -1490,7 +1984,7 @@ fn bump(t: f32, a: f32, b: f32) -> f32 {
     (u * PI).sin().powi(2)
 }
 
-fn ik(a: Vec2, b: Vec2, l1: f32, l2: f32, bend: f32) -> Vec2 {
+pub(crate) fn ik(a: Vec2, b: Vec2, l1: f32, l2: f32, bend: f32) -> Vec2 {
     let d = b - a;
     let len = d.length().clamp(0.01, l1 + l2 - 0.01);
     let dir = d.normalize_or(Vec2::NEG_Y);
@@ -1567,6 +2061,57 @@ impl Shape {
         self
     }
 
+    /// Prints convex `motifs` on what is drawn so far. Each is cut to the triangles under it, so it ends where they end and keeps
+    /// the order they are drawn in. `ink` gets the key of the motif and the colour under it, and gives the new one or none.
+    pub(crate) fn print(&mut self, motifs: &[(usize, Vec<Vec2>)], ink: impl Fn(usize, LinearRgba) -> Option<LinearRgba>) {
+        let bounds = |pts: &[Vec2]| pts.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        let boxes: Vec<(Vec2, Vec2)> = motifs.iter().map(|m| bounds(&m.1)).collect();
+        for tri in std::mem::take(&mut self.idx).chunks_exact(3) {
+            self.idx.extend(tri);
+            let ids = [0, 1, 2].map(|i| tri[i] as usize);
+            let at = ids.map(|i| vec2(self.pos[i][0], self.pos[i][1]));
+            let area = (at[1] - at[0]).perp_dot(at[2] - at[0]);
+            if area.abs() < 1e-3 {
+                continue;
+            }
+            let (lo, hi) = bounds(&at);
+            for ((key, motif), (from, to)) in motifs.iter().zip(&boxes) {
+                if from.x >= hi.x || from.y >= hi.y || to.x <= lo.x || to.y <= lo.y {
+                    continue;
+                }
+                let cut = clip(motif, &at, area.signum());
+                if cut.len() < 3 {
+                    continue;
+                }
+                let shares = |p: Vec2| {
+                    let (b, c) = ((p - at[0]).perp_dot(at[2] - at[0]) / area, (at[1] - at[0]).perp_dot(p - at[0]) / area);
+                    [1.0 - b - c, b, c]
+                };
+                let blend = |p: Vec2, of: &dyn Fn(usize) -> Vec4| shares(p).into_iter().zip(ids).map(|(share, i)| of(i) * share).sum::<Vec4>();
+                let Some(colours) = cut.iter().map(|&p| ink(*key, LinearRgba::from_vec4(blend(p, &|i| Vec4::from_array(self.col[i]))))).collect::<Option<Vec<_>>>() else { continue };
+                let normals: Vec<Vec3> = cut.iter().map(|&p| blend(p, &|i| Vec3::from_array(self.nrm[i]).extend(0.0)).truncate()).collect();
+                let base = self.pos.len() as u32;
+                for ((p, c), n) in cut.iter().zip(colours).zip(normals) {
+                    self.pos.push([p.x, p.y, 0.0]);
+                    self.col.push(c.to_f32_array());
+                    self.nrm.push(n.to_array());
+                }
+                self.idx.extend((1..cut.len() as u32 - 1).flat_map(|i| [base, base + i, base + i + 1]));
+            }
+        }
+    }
+
+    /// Gives each point a new colour from its place, its old colour and whether it lies on the outline of its piece.
+    pub(crate) fn recolour(&mut self, paint: impl Fn(Vec2, LinearRgba, bool) -> LinearRgba) {
+        for ((p, c), n) in self.pos.iter().zip(&mut self.col).zip(&self.nrm) {
+            *c = paint(vec2(p[0], p[1]), LinearRgba::from_f32_array(*c), n[2] == 0.0).to_f32_array();
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> (Vec2, Vec2) {
+        self.pos.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(vec2(p[0], p[1])), hi.max(vec2(p[0], p[1]))))
+    }
+
     pub(crate) fn mesh(self) -> Mesh {
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
@@ -1576,7 +2121,7 @@ impl Shape {
     }
 }
 
-fn grow(pts: &[Vec2], w: f32) -> Vec<Vec2> {
+pub(crate) fn grow(pts: &[Vec2], w: f32) -> Vec<Vec2> {
     let n = pts.len();
     let area: f32 = (0..n).map(|i| pts[i].perp_dot(pts[(i + 1) % n])).sum();
     let out = |d: Vec2| (vec2(d.y, -d.x) * area.signum()).normalize_or_zero();
@@ -1590,12 +2135,33 @@ fn grow(pts: &[Vec2], w: f32) -> Vec<Vec2> {
         .collect()
 }
 
+/// The part of `pts` inside a triangle, whose corners turn the way `turn` says.
+fn clip(pts: &[Vec2], tri: &[Vec2; 3], turn: f32) -> Vec<Vec2> {
+    let mut out = pts.to_vec();
+    for i in 0..3 {
+        let (a, edge) = (tri[i], tri[(i + 1) % 3] - tri[i]);
+        let inside = |p: Vec2| edge.perp_dot(p - a) * turn;
+        let from = std::mem::take(&mut out);
+        for (j, &p) in from.iter().enumerate() {
+            let q = from[(j + 1) % from.len()];
+            let (dp, dq) = (inside(p), inside(q));
+            if dp >= 0.0 {
+                out.push(p);
+            }
+            if (dp > 0.0 && dq < 0.0) || (dp < 0.0 && dq > 0.0) {
+                out.push(p.lerp(q, dp / (dp - dq)));
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn arc(c: Vec2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Vec2> {
     (0..=n).map(|i| c + Vec2::from_angle(lerp(a0, a1, i as f32 / n as f32)) * r).collect()
 }
 
 /// Rounded limb hanging from (0, 0) down to (0, -len).
-fn capsule(r0: f32, r1: f32, len: f32) -> Vec<Vec2> {
+pub(crate) fn capsule(r0: f32, r1: f32, len: f32) -> Vec<Vec2> {
     let mut p = arc(Vec2::ZERO, r0, 0.0, PI, 8);
     p.extend(arc(vec2(0.0, -len), r1, PI, TAU, 8));
     p
@@ -1620,47 +2186,18 @@ pub(crate) fn tone(c: LinearRgba, f: f32) -> LinearRgba {
     LinearRgba::new(c.red * f, c.green * f, c.blue * f, c.alpha)
 }
 
-fn flat(c: LinearRgba) -> impl Fn(Vec2) -> LinearRgba {
+pub(crate) fn flat(c: LinearRgba) -> impl Fn(Vec2) -> LinearRgba {
     move |_| c
 }
 
 /// Lit from above: dark at `y0`, light at `y1`.
-fn vgrad(c: LinearRgba, y0: f32, y1: f32) -> impl Fn(Vec2) -> LinearRgba {
+pub(crate) fn vgrad(c: LinearRgba, y0: f32, y1: f32) -> impl Fn(Vec2) -> LinearRgba {
     move |p| tone(c, 0.72 + 0.45 * ((p.y - y0) / (y1 - y0)).clamp(0.0, 1.0))
 }
 
-const HAT_RED: (f32, f32, f32) = (0.62, 0.05, 0.06);
-const HAT_FUR: (f32, f32, f32) = (0.9, 0.9, 0.86);
-
-/// A Santa hat on the head. Its loose top is a part of its own. `top` is the height of the crown.
-fn santa_hat(head: &mut Shape, top: f32) {
-    let red = rgb(HAT_RED.0, HAT_RED.1, HAT_RED.2);
-    let fur = rgb(HAT_FUR.0, HAT_FUR.1, HAT_FUR.2);
-    head.inked(&poly(&[(-5.6, top - 0.6), (6.0, top), (3.4, top + 4.4), (-0.6, top + 6.2), (-3.6, top + 5.6), (-5.2, top + 3.0)]), vgrad(red, top - 1.0, top + 6.0));
-    head.inked(&rrect(-6.4, top - 2.2, 6.8, top + 0.4, 1.2), vgrad(fur, top - 2.2, top + 0.4));
-}
-
-/// The hat's top from the crown to the bobble, hanging along -Y.
-fn hat_tip() -> Shape {
-    let mut tip = Shape::default();
-    tip.inked(&capsule(2.1, 1.1, HAT_TIP_LENGTH - 1.0), side(rgb(HAT_RED.0, HAT_RED.1, HAT_RED.2), 2.4));
-    tip.inked(&arc(vec2(0.0, -HAT_TIP_LENGTH), 1.9, 0.0, TAU, 10), flat(rgb(HAT_FUR.0, HAT_FUR.1, HAT_FUR.2)));
-    tip
-}
-
 /// Round limb: dark back edge, light front edge (front turns to top when the limb points forward).
-fn side(c: LinearRgba, r: f32) -> impl Fn(Vec2) -> LinearRgba {
+pub(crate) fn side(c: LinearRgba, r: f32) -> impl Fn(Vec2) -> LinearRgba {
     move |p| tone(c, 0.7 + 0.5 * (p.x / r * 0.5 + 0.5).clamp(0.0, 1.0))
-}
-
-struct Kit {
-    fatigue: LinearRgba,
-    trousers: LinearRgba,
-    /// Helmet colour for the blue team, the balaclava colour for the red team.
-    headgear: LinearRgba,
-    mask: bool,
-    armband: LinearRgba,
-    vest: LinearRgba,
 }
 
 fn make_art(
@@ -1669,130 +2206,8 @@ fn make_art(
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut soldier_materials: ResMut<Assets<SoldierMaterial>>,
 ) {
-    let gear = rgb(0.21, 0.21, 0.17);
-    let strap = rgb(0.11, 0.11, 0.09);
     let metal = rgb(0.12, 0.12, 0.13);
-    let skin = rgb(0.64, 0.47, 0.37);
-    // Index 0 attacks (red team), 1 defends (blue team), as in `role`.
-    let kits = [
-        Kit {
-            fatigue: rgb(0.46, 0.40, 0.27),
-            // Warm from hat to boots, where the blue team is cool, and light enough to stand out at night.
-            trousers: rgb(0.24, 0.21, 0.17),
-            // A sand shemagh: reads as a head against the dark, where a black balaclava was a blob.
-            headgear: rgb(0.42, 0.36, 0.26),
-            mask: true,
-            armband: rgb(0.78, 0.17, 0.08),
-            vest: rgb(0.29, 0.24, 0.16),
-        },
-        Kit {
-            fatigue: rgb(0.27, 0.34, 0.45),
-            trousers: rgb(0.17, 0.21, 0.29),
-            headgear: rgb(0.21, 0.25, 0.31),
-            mask: false,
-            armband: rgb(0.2, 0.46, 0.9),
-            vest: rgb(0.14, 0.16, 0.20),
-        },
-    ];
     let mut add = |shape: Shape| meshes.add(shape.mesh());
-
-    let mut role = 0;
-    let teams = kits.map(|k| {
-        let mut thigh = Shape::default();
-        thigh.inked(&capsule(3.0, 2.5, THIGH), side(k.trousers, 3.0));
-        thigh.fill(&rrect(-2.4, -7.8, 0.2, -4.0, 0.6), side(tone(k.trousers, 0.82), 3.0));
-
-        let mut shin = Shape::default();
-        shin.inked(&capsule(2.5, 2.0, SHIN), side(k.trousers, 2.5));
-        shin.inked(&rrect(0.3, -3.6, 3.0, 0.8, 1.0), side(gear, 3.0));
-
-        let mut upper = Shape::default();
-        upper.inked(&capsule(2.05, 1.75, UPPER_ARM), side(k.fatigue, 2.05));
-        upper.fill(&poly(&[(-2.0, -3.0), (2.0, -3.0), (1.95, -5.0), (-1.95, -5.0)]), side(k.armband, 2.0));
-
-        let mut fore = Shape::default();
-        fore.inked(&capsule(1.75, 1.45, FOREARM), side(k.fatigue, 1.75));
-        fore.fill(&rrect(-1.75, -2.4, 1.75, -0.8, 0.4), side(tone(k.fatigue, 0.82), 1.75));
-
-        let g = |c| vgrad(c, -3.0, 12.0);
-        let mut torso = Shape::default();
-        torso.inked(&rrect(-10.5, 0.5, -5.0, 11.0, 1.4), g(rgb(0.17, 0.17, 0.15)));
-        torso.fill(&rrect(-9.8, 6.5, -5.6, 7.4, 0.3), flat(strap));
-        // Team colour on the pack flap and a chest patch, so a soldier reads red or blue at a glance from behind or in front.
-        torso.inked(&rrect(-10.8, 9.0, -4.8, 11.4, 1.0), g(k.armband));
-        torso.fill(&rrect(-10.2, 3.0, -9.0, 6.0, 0.3), flat(tone(gear, 0.9)));
-        torso.inked(&poly(&[(-9.6, 0.8), (-6.4, 0.8), (-6.9, -1.2), (-9.1, -1.2)]), g(metal));
-        torso.inked(&rrect(-5.0, -3.0, 5.0, 3.5, 2.4), g(k.trousers));
-        let shirt = [(-5.2, 1.0), (4.6, 1.0), (5.4, 6.0), (4.8, 10.5), (2.0, 11.8), (-3.0, 11.8), (-5.6, 9.0)];
-        torso.inked(&poly(&shirt), g(k.fatigue));
-        let vest = [(-5.9, 2.8), (5.3, 2.8), (6.2, 6.5), (5.6, 10.0), (1.5, 10.6), (-4.0, 10.6), (-6.3, 8.0)];
-        torso.inked(&poly(&vest), g(k.vest));
-        torso.fill(&rrect(-3.8, 7.2, -0.6, 9.2, 0.3), flat(k.armband));
-        torso.fill(&rrect(-3.4, 7.6, -1.0, 8.8, 0.2), flat(tone(k.armband, 1.3)));
-        for y in [3.3, 5.7] {
-            torso.inked(&rrect(5.0, y, 7.6, y + 2.1, 0.5), g(tone(k.vest, 1.12)));
-            torso.fill(&rrect(5.2, y + 1.5, 7.4, y + 2.1, 0.2), flat(tone(k.vest, 0.7)));
-        }
-        torso.fill(&poly(&[(0.4, 10.3), (2.6, 10.3), (1.8, 12.4), (-0.4, 12.4)]), flat(strap));
-        torso.fill(&rrect(-5.4, 1.0, 5.3, 2.6, 0.3), g(strap));
-        torso.fill(&rrect(3.4, 1.1, 4.6, 2.5, 0.2), flat(rgb(0.3, 0.28, 0.22)));
-        torso.fill(&poly(&[(-2.2, 11.2), (2.4, 11.2), (2.0, 12.6), (-1.8, 12.6)]), g(tone(k.fatigue, 0.85)));
-
-        let hg = |c| vgrad(c, 0.0, 14.0);
-        let mut head = Shape::default();
-        head.inked(&rrect(-1.8, -1.5, 2.0, 3.2, 0.8), flat(tone(skin, 0.7)));
-        let mut face = arc(vec2(0.6, 5.6), 4.8, -0.17, 4.0, 14);
-        face.extend(poly(&[(1.6, 0.5), (4.0, 0.9), (5.6, 2.6)]));
-        if k.mask {
-            // A shemagh: a hood over the skull, the face open from the brows to the nose, cloth over mouth and neck.
-            head.inked(&face, hg(skin));
-            head.fill(&arc(vec2(4.4, 5.6), 0.55, 0.0, TAU, 8), flat(rgb(0.05, 0.04, 0.04)));
-            head.fill(&poly(&[(2.6, 6.6), (5.6, 6.9), (5.5, 6.4), (2.8, 6.1)]), flat(tone(skin, 0.6)));
-            head.inked(&poly(&[(6.2, 4.4), (6.0, 2.2), (4.2, 0.2), (-1.0, -0.4), (-3.2, 2.8), (0.0, 4.6)]), hg(tone(k.headgear, 0.92)));
-            head.inked(&arc(vec2(0.0, 6.4), 5.6, 0.25, PI + 0.5, 16), hg(k.headgear));
-            head.fill(&poly(&[(-4.6, 9.0), (3.6, 10.6), (3.8, 10.0), (-4.4, 8.3)]), flat(tone(k.headgear, 0.75)));
-            // A red scarf around the neck under the shemagh.
-            head.inked(&poly(&[(-2.6, 2.4), (3.6, 1.2), (5.2, -0.6), (-0.6, -1.4), (-4.8, 0.2)]), side(k.armband, 3.0));
-            santa_hat(&mut head, HAT_TOP[role]);
-        } else {
-            head.inked(&face, hg(skin));
-            head.fill(&poly(&[(5.3, 5.4), (6.6, 4.2), (5.5, 3.6)]), flat(tone(skin, 0.85)));
-            head.fill(&arc(vec2(-0.6, 5.0), 1.2, 0.0, TAU, 8), flat(tone(skin, 0.72)));
-            head.fill(&rrect(-4.4, 5.0, 4.0, 6.4, 0.3), flat(strap));
-            head.inked(&rrect(3.6, 4.6, 6.0, 6.6, 0.7), vgrad(rgb(0.08, 0.09, 0.11), 4.6, 6.6));
-            head.fill(&poly(&[(4.9, 6.1), (5.7, 6.3), (5.5, 5.8)]), flat(LinearRgba::rgb(2.0, 1.7, 1.3)));
-            head.fill(&poly(&[(1.6, 6.6), (2.3, 6.6), (3.0, 1.0), (2.4, 0.9)]), flat(strap));
-            head.inked(&poly(&[(4.9, 7.0), (7.4, 6.6), (7.3, 6.0), (4.7, 6.3)]), hg(k.headgear));
-            head.inked(&arc(vec2(0.3, 7.9), 6.0, -0.17, PI + 0.17, 16), hg(k.headgear));
-            // A blue band around the helmet cover.
-            head.fill(&poly(&[(-5.5, 8.0), (6.0, 8.6), (5.9, 9.8), (-5.3, 9.3)]), flat(k.armband));
-            // Night-vision mount on the helmet front.
-            head.inked(&rrect(3.2, 11.0, 5.4, 12.6, 0.4), flat(rgb(0.08, 0.08, 0.09)));
-            santa_hat(&mut head, HAT_TOP[role]);
-        }
-
-        // One piece of the scarf that streams behind the neck.
-        let mut scarf = Shape::default();
-        scarf.inked(&poly(&[(-1.2, 0.6), (1.2, 0.6), (1.5, -SCARF_LENGTH), (-1.5, -SCARF_LENGTH)]), side(tone(k.armband, 0.7), 1.6));
-        let tip = hat_tip();
-        let whole_head = Shape::default()
-            .join(&scarf, SCARF_KNOT, -0.35)
-            .join(&tip, hat_crown(role), HAT_REST.to_angle() + FRAC_PI_2)
-            .join(&head, Vec2::ZERO, 0.0);
-        role += 1;
-
-        TeamArt {
-            thigh: add(thigh),
-            shin: add(shin),
-            upper_arm: add(upper),
-            forearm: add(fore),
-            torso: add(torso),
-            head: add(whole_head),
-            bare_head: add(head),
-            hat_tip: add(tip),
-            scarf: add(scarf),
-        }
-    });
 
     let mut boot = Shape::default();
     let boot_color = rgb(0.10, 0.09, 0.08);
@@ -1852,7 +2267,6 @@ fn make_art(
     canteen.fill(&rrect(-1.9, -5.3, 1.9, -4.6, 0.1), flat(rgb(0.16, 0.14, 0.09)));
 
     let art = SoldierArt {
-        teams,
         in_hand: [
             add(nade(rgb(0.2, 0.23, 0.15), metal, true)),
             add(nade(rgb(0.5, 0.52, 0.53), rgb(0.85, 0.75, 0.2), false)),
@@ -1865,9 +2279,11 @@ fn make_art(
         boot: add(boot),
         hand: add(hand),
         shadow: add(shadow),
-        lit: soldier_materials.add(SoldierMaterial { tint: LinearRgba::WHITE, wet: Vec4::new(0.0, -1e6, -1e6, 0.0), lights: [Vec4::ZERO; 6] }),
-        shade: soldier_materials.add(SoldierMaterial { tint: Color::srgba(0.6, 0.6, 0.65, 0.5).into(), wet: Vec4::new(0.0, -1e6, -1e6, 0.0), lights: [Vec4::ZERO; 6] }),
+        lit: soldier_materials.add(SoldierMaterial { tint: LinearRgba::WHITE, wet: Vec4::new(0.0, NONE, NONE, 0.0), lights: [Vec4::ZERO; 6], more: [Vec4::ZERO; 2] }),
+        shade: soldier_materials.add(SoldierMaterial { tint: Color::srgba(0.6, 0.6, 0.65, 0.5).into(), wet: Vec4::new(0.0, NONE, NONE, 0.0), lights: [Vec4::ZERO; 6], more: [Vec4::ZERO; 2] }),
         shadow_material: materials.add(ColorMaterial::default()),
+        mark: meshes.add(Triangle2d::new(vec2(-3.6, 2.4), vec2(0.0, -2.4), vec2(3.6, 2.4))),
+        mark_colors: [Color::srgb(1.0, 0.42, 0.26), Color::srgb(0.42, 0.68, 1.0)].map(|c| materials.add(c)),
     };
     commands.insert_resource(art);
 }

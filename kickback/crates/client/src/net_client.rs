@@ -2,9 +2,9 @@ use std::collections::VecDeque;
 
 use bevy::prelude::*;
 use kickback_sim::net::{self, ClientMsg, PlayerInfo, ServerMsg};
-use kickback_sim::{DT, Fits, Input, WeaponKind, World, movement};
+use kickback_sim::{DT, Fits, Input, Look, WeaponKind, World, horde, movement};
 
-use crate::{LocalPlayer, PrevPositions, Sim, SimEvent, TickSet};
+use crate::{LocalPlayer, PrevPositions, Sim, TickSet, own_shots::OwnShots, replay::LiveEvent, struck::Touch};
 
 /// Above this prediction error the local soldier jumps to the server's answer instead of easing there.
 const SNAP_DISTANCE: f32 = 48.0;
@@ -13,7 +13,7 @@ const KEEP_ERROR: f32 = 0.8;
 const SENT_INPUTS: usize = 3;
 const INPUT_HISTORY: usize = 128;
 
-/// `--connect ws://host:7777 [--name Kaarel]` (in the browser: `?connect=ws://host:7777&name=Kaarel`)
+/// `--connect ws://host:7777 [--name Miller]` (in the browser: `?connect=ws://host:7777&name=Miller`)
 /// plays on a server at once. Else the menu's Play joins `transport::server_url()`.
 pub struct NetClientPlugin;
 
@@ -43,12 +43,15 @@ struct Net {
     last_ping: f32,
     /// The rank last told to the server.
     rank_sent: u16,
+    own: OwnShots,
     fits_sent: Fits,
+    look_sent: Look,
 }
 
 impl Plugin for NetClientPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<ToServer>()
+            .add_message::<Touch>()
             .add_systems(FixedUpdate, net_tick.in_set(TickSet::Step).run_if(resource_exists::<NetStatus>));
         #[cfg(feature = "menu")]
         app.add_systems(Update, join_from_menu.run_if(resource_exists_and_changed::<crate::menu::JoinRequest>));
@@ -77,12 +80,27 @@ fn join_from_menu(ecs: &mut bevy::ecs::world::World) {
     connect(ecs, &url, request.name, request.spectate);
 }
 
-/// Back to the offline game, and to the menu so the player sees why.
-fn disconnect(ecs: &mut bevy::ecs::world::World) {
+/// Joins a farm on the server that Play joins. `NetStatus::connected` turns true once the player is in.
+#[cfg(feature = "menu")]
+pub fn join_farm(ecs: &mut bevy::ecs::world::World, name: String) {
+    connect(ecs, &server("farm"), name, false);
+}
+
+pub fn leave(ecs: &mut bevy::ecs::world::World) -> bool {
     ecs.remove_non_send::<transport::Conn>();
     ecs.remove_resource::<Net>();
-    let was_joined = ecs.remove_resource::<NetStatus>().is_some_and(|s| s.connected);
-    if was_joined {
+    ecs.remove_resource::<NetStatus>().is_some_and(|s| s.connected)
+}
+
+/// Back to the offline game, and to the menu so the player sees why.
+fn disconnect(ecs: &mut bevy::ecs::world::World) {
+    let was_joined = leave(ecs);
+    // Also when the server never answered: the farm behind the menu goes too.
+    if ecs.resource::<Sim>().0.horde.is_some() {
+        crate::horde::leave(ecs);
+    } else if *ecs.resource::<crate::pages::Page>() != crate::pages::Page::None {
+        crate::pages::leave(ecs);
+    } else if was_joined {
         let mut world = World::new(fastrand::u64(..));
         let me = world.add_player("You", false);
         ecs.insert_resource(Sim(world));
@@ -104,9 +122,10 @@ fn net_tick(
     mut sim: ResMut<Sim>,
     mut me: ResMut<LocalPlayer>,
     mut prev: ResMut<PrevPositions>,
-    mut events: MessageWriter<SimEvent>,
+    mut events: MessageWriter<LiveEvent>,
+    mut touches: MessageWriter<Touch>,
     mut outbox: MessageReader<ToServer>,
-    profile: Res<crate::progress::Profile>,
+    profile: Res<crate::career::Profile>,
     time: Res<Time<Real>>,
     mut commands: Commands,
 ) {
@@ -119,7 +138,8 @@ fn net_tick(
         match msg {
             Incoming::Msg(ServerMsg::Welcome { your_id, seed, .. }) => {
                 info!("joined as player {your_id}");
-                *world = World::new(seed);
+                // The night the server plays comes with the first snapshot. Till then this is still a farm.
+                *world = if horde::here(seed) { horde::host(seed as u8) } else { World::new(seed) };
                 me.0 = your_id;
                 status.connected = true;
             }
@@ -140,7 +160,8 @@ fn net_tick(
                 snapshot = Some(snap);
             }
             Incoming::Msg(ServerMsg::Events { events: list, .. }) => {
-                events.write_batch(list.into_iter().map(SimEvent));
+                let id = me.0;
+                events.write_batch(list.into_iter().filter(|e| net.own.news(world, id, e)).map(LiveEvent));
             }
             Incoming::Msg(ServerMsg::PlayerList(list)) => net.players = list,
             Incoming::Msg(ServerMsg::Pong { t }) => status.ping_ms = now_ms.wrapping_sub(t),
@@ -155,7 +176,6 @@ fn net_tick(
         return;
     }
 
-    world.coast();
     let id = me.0;
     // Read before the snapshot: apply_snapshot overwrites the soldier with the server's.
     let input = world.soldier(id).map(|s| s.input);
@@ -173,10 +193,14 @@ fn net_tick(
     for msg in outbox.read() {
         conn.send(net::encode_client(&msg.0));
     }
-    let rank = crate::progress::rank(profile.xp).0 as u16;
+    let rank = crate::career::rank(profile.xp).0 as u16;
     if net.rank_sent != rank {
         net.rank_sent = rank;
         conn.send(net::encode_client(&ClientMsg::Rank { rank }));
+    }
+    if net.look_sent != profile.look {
+        net.look_sent = profile.look;
+        conn.send(net::encode_client(&ClientMsg::Look(profile.look)));
     }
     for weapon in WeaponKind::EVERY {
         let mods = profile.fits[weapon as usize];
@@ -199,6 +223,9 @@ fn net_tick(
             }
             let predicted = world.soldier(id).map(|s| s.pos);
             net::apply_snapshot(world, &snap);
+            if let Some(s) = world.soldier_mut(id) {
+                s.recoil = net.own.recoil();
+            }
             // The replay must see new key presses against the input before it, as the server did.
             let acked = net.sent.iter().find(|(seq, _)| *seq == snap.last_input_tick_for_you).map(|(_, i)| *i);
             if let (Some(acked), Some(s)) = (acked, world.soldier_mut(id)) {
@@ -207,7 +234,7 @@ fn net_tick(
             for s in &mut world.soldiers {
                 if let Some(p) = net.players.iter().find(|p| p.id == s.id) {
                     s.name.clone_from(&p.name);
-                    (s.kills, s.deaths, s.score, s.rank) = (p.kills, p.deaths, p.score, p.rank);
+                    (s.kills, s.deaths, s.score, s.rank, s.look) = (p.kills, p.deaths, p.score, p.rank, p.look);
                 }
             }
             for (_, input) in net.sent.iter().filter(|(seq, _)| *seq > snap.last_input_tick_for_you) {
@@ -229,6 +256,9 @@ fn net_tick(
             for b in &mut world.bullets {
                 b.pos += b.vel * DT;
             }
+            if let Some(s) = world.soldier_mut(id) {
+                s.recoil = net.own.recoil();
+            }
             if let Some(input) = input {
                 world.set_input(id, input);
                 movement::step_one(world, id);
@@ -238,6 +268,10 @@ fn net_tick(
     if let Some(input) = input {
         world.set_input(id, input);
     }
+    let mut fired = Vec::new();
+    net.own.step(world, id, input, &mut fired);
+    events.write_batch(fired.into_iter().map(LiveEvent));
+    touches.write_batch(net.own.touched.drain(..));
     // Only the server's events count; the prediction's own would play twice.
     world.events.clear();
 }
@@ -245,21 +279,33 @@ fn net_tick(
 /// Asks the server that Play joins for its leaderboard: one `table\tpoints\tkills\tname` line per row.
 #[cfg(feature = "menu")]
 pub fn fetch_board() -> std::sync::mpsc::Receiver<String> {
+    transport::fetch_text(&server("leaderboard"))
+}
+
+/// Another address of the server that Play joins.
+#[cfg(feature = "menu")]
+fn server(path: &str) -> String {
     let url = transport::connect_args().map_or_else(transport::server_url, |(url, _)| url);
     let base = url.strip_suffix("/ws").unwrap_or(url.trim_end_matches('/'));
-    transport::fetch_text(&format!("{base}/leaderboard"))
+    format!("{base}/{path}")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod transport {
-    use std::sync::mpsc;
+    use std::{sync::mpsc, time::Duration};
 
     use futures_util::{SinkExt, StreamExt};
     use kickback_sim::net;
-    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+    use tokio::{
+        sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        time::{Instant, sleep_until, timeout},
+    };
     use tokio_tungstenite::tungstenite::Message;
 
     use super::Incoming;
+
+    /// A server that says nothing for this long is gone. A living one sends 30 snapshots a second.
+    const SILENCE: Duration = Duration::from_secs(10);
 
     pub struct Conn {
         out: UnboundedSender<Vec<u8>>,
@@ -302,7 +348,7 @@ mod transport {
         let url = url.to_string();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-            runtime.block_on(async {
+            let ask = async {
                 let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&url).await else { return };
                 while let Some(Ok(msg)) = ws.next().await {
                     if let Message::Text(text) = msg {
@@ -310,42 +356,51 @@ mod transport {
                         return;
                     }
                 }
-            });
+            };
+            let _ = runtime.block_on(async { timeout(SILENCE, ask).await });
         });
         rx
     }
 
     /// Returns why the connection ended.
     async fn run(url: &str, join: Vec<u8>, mut out: UnboundedReceiver<Vec<u8>>, tx: &mpsc::Sender<Incoming>) -> String {
-        let ws = match tokio_tungstenite::connect_async(url).await {
-            Ok((ws, _)) => ws,
-            Err(e) => return format!("cannot connect to {url}: {e}"),
+        let ws = match timeout(SILENCE, tokio_tungstenite::connect_async(url)).await {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(e)) => return format!("cannot connect to {url}: {e}"),
+            Err(_) => return format!("{url} does not answer"),
         };
         let (mut sink, mut stream) = ws.split();
         if let Err(e) = sink.send(Message::binary(join)).await {
             return e.to_string();
         }
+        let mut heard = Instant::now();
         loop {
             tokio::select! {
+                _ = sleep_until(heard + SILENCE) => return "the server went silent".into(),
                 bytes = out.recv() => {
                     let Some(bytes) = bytes else { return "game closed".into() };
-                    if let Err(e) = sink.send(Message::binary(bytes)).await {
-                        return e.to_string();
+                    match timeout(SILENCE, sink.send(Message::binary(bytes))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return e.to_string(),
+                        Err(_) => return "the server takes nothing".into(),
                     }
                 }
-                msg = stream.next() => match msg {
-                    Some(Ok(Message::Binary(bytes))) => match net::decode_server(&bytes) {
-                        Ok(msg) => {
-                            if tx.send(Incoming::Msg(msg)).is_err() {
-                                return "game closed".into();
+                msg = stream.next() => {
+                    heard = Instant::now();
+                    match msg {
+                        Some(Ok(Message::Binary(bytes))) => match net::decode_server(&bytes) {
+                            Ok(msg) => {
+                                if tx.send(Incoming::Msg(msg)).is_err() {
+                                    return "game closed".into();
+                                }
                             }
-                        }
-                        Err(_) => bevy::log::warn!("skipped a server message this client cannot read"),
-                    },
-                    Some(Ok(Message::Close(Some(frame)))) => return format!("server closed: {}", frame.reason),
-                    Some(Ok(Message::Close(None))) | None => return "server closed the connection".into(),
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => return e.to_string(),
+                            Err(_) => bevy::log::warn!("skipped a server message this client cannot read"),
+                        },
+                        Some(Ok(Message::Close(Some(frame)))) => return format!("server closed: {}", frame.reason),
+                        Some(Ok(Message::Close(None))) | None => return "server closed the connection".into(),
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => return e.to_string(),
+                    }
                 }
             }
         }

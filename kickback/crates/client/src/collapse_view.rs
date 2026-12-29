@@ -389,7 +389,7 @@ fn tremble(sim: Res<Sim>, time: Res<Time>, camera: Single<&Transform, With<MainC
         }
     }
     for e in events.read() {
-        let (Event::Explosion { pos, .. } | Event::StrikeLanded { pos }) = e.0 else { continue };
+        let Event::Explosion { pos, .. } = e.0 else { continue };
         for (i, r) in map.structure.rooms.iter().enumerate().filter(|(_, r)| r.stands()) {
             let d = pos.clamp(r.min, r.max).distance(pos);
             if d < 620.0 && r.min.distance(center) < 1500.0 {

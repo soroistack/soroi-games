@@ -1,31 +1,31 @@
-use bevy::{prelude::*, text::LetterSpacing};
+//! The score board on Tab and after a match: two teams side by side, and for each player only the rank, the name, the score,
+//! kills and deaths.
+
+use std::cmp::Reverse;
+
+use bevy::prelude::*;
 use kickback_sim::{
-    Soldier, Team,
-    rules::{self, MAX_PER_TEAM},
+    PlayerId, Soldier, Team, World,
+    rules::{self, FOBS, ROUNDS_TO_WIN},
 };
 
 use crate::{
     LocalPlayer, Sim,
-    progress::{self, Profile, Round},
+    career::Profile,
+    highlights::{Highlight, Highlights},
+    medal_art::MedalArt,
+    progress,
+    round::Round,
+    ui::{self, DIM, FAINT, GOLD, INK, Icon, PANEL, RUST, SHADE, SLATE, caps, icon, plate, text},
 };
 
-const INK: Color = Color::srgb(0.93, 0.92, 0.88);
-const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
-const FAINT: Color = Color::srgba(0.93, 0.92, 0.88, 0.32);
-/// Darkens every other row. Light overlays blend too bright in linear colour.
-const STRIPE: Color = Color::srgba(0.0, 0.0, 0.0, 0.28);
-const RUST: Color = Color::srgb(0.84, 0.38, 0.27);
-const SLATE: Color = Color::srgb(0.5, 0.62, 0.84);
-const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.72);
-const BACKDROP: Color = Color::srgba(0.02, 0.025, 0.03, 0.6);
-const SHADOW: TextShadow = TextShadow { offset: Vec2::new(0.0, 1.5), color: Color::srgba(0.0, 0.0, 0.0, 0.6) };
-
-const COLUMN_WIDTH: f32 = 510.0;
-const STAT_WIDTH: f32 = 58.0;
-const RANK_WIDTH: f32 = 34.0;
-const ROW_HEIGHT: f32 = 32.0;
+const COLUMN_WIDTH: f32 = 540.0;
+const SCORE_WIDTH: f32 = 128.0;
+const STAT_WIDTH: f32 = 44.0;
 const OPEN_TIME: f32 = 0.16;
 const CLOSE_TIME: f32 = 0.12;
+/// The clock and the counting XP move this often after a round.
+const REFRESH: f32 = 12.0;
 
 pub struct ScoreboardPlugin;
 
@@ -57,17 +57,23 @@ fn setup(mut commands: Commands) {
             flex_direction: FlexDirection::Column,
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
-            row_gap: px(24),
+            row_gap: px(18),
             display: Display::None,
             ..default()
         },
         BackgroundColor(Color::NONE),
-        GlobalZIndex(90),
+        GlobalZIndex(145),
     ));
 }
 
-fn ease(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(3)
+/// Everything on the board that can change. The board is built again only when this does.
+#[derive(PartialEq)]
+struct Shown {
+    players: Vec<(PlayerId, u32, u32, u32, bool, u16)>,
+    score: [u32; 2],
+    fobs: [Option<Team>; FOBS],
+    best: Vec<(PlayerId, Icon)>,
+    tick: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -79,139 +85,152 @@ fn show(
     mut board_open: ResMut<ScoreboardOpen>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
-    (profile, round, highlights): (Res<Profile>, Res<Round>, Res<crate::highlights::Highlights>),
+    (profile, round, medals, highlights): (Res<Profile>, Res<Round>, Res<MedalArt>, Res<Highlights>),
     board: Single<(Entity, &mut Board, &mut Node, &mut BackgroundColor)>,
+    mut last: Local<Option<Shown>>,
 ) {
     let (entity, mut board, mut node, mut backdrop) = board.into_inner();
     let w = &sim.0;
-    let match_over = rules::match_decided(w) && w.round_over_in > 0.0;
+    let over = w.round_over_in > 0.0;
     // Tab picks the flag style while the panel is open.
-    let open = demo.0 || match_over || (keys.pressed(KeyCode::Tab) && !rules::making(w, me.0));
+    let open = demo.0 || (keys.pressed(KeyCode::Tab) && !rules::making(w, me.0));
     board_open.0 = open;
     let step = time.delta_secs() / if open { OPEN_TIME } else { -CLOSE_TIME };
     board.0 = (board.0 + step).clamp(0.0, 1.0);
-    let shown = board.0 > 0.0;
-    if node.display != if shown { Display::Flex } else { Display::None } {
-        node.display = if shown { Display::Flex } else { Display::None };
+    let display = if board.0 > 0.0 { Display::Flex } else { Display::None };
+    if node.display != display {
+        node.display = display;
     }
-    if !shown {
+    if board.0 == 0.0 {
+        *last = None;
         return;
     }
-    let a = ease(board.0);
-    backdrop.0 = BACKDROP.with_alpha(BACKDROP.alpha() * a);
+    let a = ui::ease(board.0);
+    backdrop.0 = SHADE.with_alpha(0.66 * a);
+    let best = crate::highlights::best(w, &highlights, true, |t| color_of(w, t));
+    let shown = Shown {
+        players: w.soldiers.iter().map(|s| (s.id, s.score, s.kills, s.deaths, s.alive, s.rank)).collect(),
+        score: w.score,
+        fobs: std::array::from_fn(|k| rules::owner(w, k)),
+        best: best.iter().map(|b| (b.id, b.icon)).collect(),
+        tick: if over { (time.elapsed_secs() * REFRESH) as u32 } else { 0 },
+    };
+    // While it fades it needs fresh colours in each frame.
+    if board.0 < 1.0 {
+        *last = None;
+    } else if last.as_ref() == Some(&shown) {
+        return;
+    } else {
+        *last = Some(shown);
+    }
+
     let rise = Val2::px(0.0, 18.0 * (1.0 - a));
-    // Rebuilt every frame while open: a few dozen nodes, and no state to keep in sync.
     commands.entity(entity).despawn_children().with_children(|p| {
-        if match_over {
-            p.spawn((Node::default(), UiTransform::from_translation(rise))).with_children(|p| result(p, w));
-            let best = crate::highlights::best(w, &highlights, true, |t| role(w, t).0);
-            p.spawn((Node::default(), UiTransform::from_translation(rise))).with_children(|p| crate::highlights::cards(p, &best));
+        if over {
+            p.spawn((Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(14), ..default() }, UiTransform::from_translation(rise))).with_children(|p| {
+                result(p, w, w.soldier(me.0).map(|s| s.team));
+                crate::highlights::cards(p, &best);
+            });
         }
-        p.spawn((Node { column_gap: px(40), ..default() }, UiTransform::from_translation(rise))).with_children(|p| {
+        p.spawn((Node { column_gap: px(28), ..default() }, UiTransform::from_translation(rise))).with_children(|p| {
             for team in [Team::Red, Team::Blue] {
-                let mut players: Vec<&Soldier> = w.soldiers.iter().filter(|s| s.team == team).collect();
-                players.sort_by_key(|s| (std::cmp::Reverse(s.score), s.deaths));
-                p.spawn((
-                    Node { width: px(COLUMN_WIDTH), flex_direction: FlexDirection::Column, padding: UiRect::new(px(20), px(20), px(16), px(18)), border: UiRect::top(px(3)), ..default() },
-                    BackgroundColor(PANEL),
-                    BorderColor::all(role(w, team).0),
-                ))
-                .with_children(|p| column(p, w, team, &players, me.0));
+                p.spawn(Node { width: px(COLUMN_WIDTH), flex_direction: FlexDirection::Column, row_gap: px(3), ..default() }).with_children(|p| column(p, w, team, me.0, &best, over));
             }
         });
         // The round's XP card sits under the teams, not on top of them.
-        if w.round_over_in > 0.0 {
-            p.spawn((Node::default(), UiTransform::from_translation(rise))).with_children(|p| progress::round_summary(p, &profile, &round));
+        if over {
+            p.spawn((Node::default(), UiTransform::from_translation(rise))).with_children(|p| crate::debrief::card(p, &profile, &round, &medals));
         }
     });
 }
 
 /// Runs after `show` has rebuilt the board, so the colours it fades are fresh.
-fn fade(
-    board: Single<(Entity, &Board)>,
-    children: Query<&Children>,
-    mut colors: Query<(Option<&mut TextColor>, Option<&mut BackgroundColor>, Option<&mut BorderColor>, Option<&mut TextShadow>)>,
-) {
+fn fade(board: Single<(Entity, &Board)>, children: Query<&Children>, mut colors: crate::Paints) {
     let (entity, board) = *board;
     if board.0 > 0.0 && board.0 < 1.0 {
-        crate::fade_tree(entity, ease(board.0), &children, &mut colors);
+        crate::fade_tree(entity, ui::ease(board.0), &children, &mut colors);
     }
 }
 
-/// The match winner and final score, above the player lists until the next match starts.
-fn result(p: &mut ChildSpawnerCommands, world: &kickback_sim::World) {
-    let winner = if world.score[0] >= world.score[1] { Team::Red } else { Team::Blue };
-    let (accent, name) = role(world, winner);
-    let [red, blue] = world.score;
-    p.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(10), ..default() }).with_children(|p| {
-        p.spawn(caps("MATCH OVER", 14.0, DIM, 4.0));
-        p.spawn(caps(format!("{name} WIN"), 48.0, accent, 3.0));
-        p.spawn(text(format!("{red}  :  {blue}"), 56.0, INK));
-        p.spawn(caps(format!("NEW MATCH IN {:.0}", world.round_over_in.ceil()), 13.0, FAINT, 2.4));
+fn color_of(world: &World, team: Team) -> Color {
+    if team == world.attackers { RUST } else { SLATE }
+}
+
+/// Who won, over the player lists.
+fn result(p: &mut ChildSpawnerCommands, world: &World, mine: Option<Team>) {
+    let winner = kickback_sim::tally::winner(world);
+    let title = match mine {
+        Some(t) if rules::match_decided(world) => if t == winner { "VICTORY" } else { "DEFEAT" }.to_string(),
+        Some(t) => if t == winner { "ROUND WON" } else { "ROUND LOST" }.to_string(),
+        None => crate::modes::words::won(world, winner),
+    };
+    let ours = mine.unwrap_or(winner);
+    let (a, b) = (world.score[ours.index()], world.score[ours.other().index()]);
+    p.spawn((Node { align_items: AlignItems::Center, column_gap: px(34), padding: UiRect::new(px(34), px(44), px(4), px(6)), ..default() }, plate(color_of(world, winner)))).with_children(|p| {
+        p.spawn((caps(title, 44.0, INK), TextLayout::no_wrap()));
+        p.spawn((text(format!("{a} : {b}"), 40.0, INK), TextLayout::no_wrap()));
     });
 }
 
-fn role(world: &kickback_sim::World, team: Team) -> (Color, String) {
-    (if team == world.attackers { RUST } else { SLATE }, rules::team_name(world, team).to_string())
-}
-
-fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team, players: &[&Soldier], me: u32) {
-    let score = world.score[team.index()];
-    let (accent, name) = role(world, team);
-    p.spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::FlexEnd, ..default() })
-        .with_children(|p| {
-            p.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(4), ..default() }).with_children(|p| {
-                p.spawn(caps(name, 22.0, accent, 3.0));
-                p.spawn(caps(format!("{} / {MAX_PER_TEAM}", players.len()), 12.0, DIM, 1.6));
+fn column(p: &mut ChildSpawnerCommands, world: &World, team: Team, me: PlayerId, best: &[Highlight], short: bool) {
+    let color = color_of(world, team);
+    let mut players: Vec<&Soldier> = world.soldiers.iter().filter(|s| s.team == team).collect();
+    players.sort_by_key(|s| (Reverse(s.score), s.deaths));
+    p.spawn((Node { flex_direction: FlexDirection::Column, padding: UiRect::new(px(18), px(24), px(10), px(14)), row_gap: px(8), margin: UiRect::bottom(px(5)), ..default() }, plate(color.mix(&SHADE, 0.45)))).with_children(|p| {
+        p.spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::Center, ..default() }).with_children(|p| {
+            p.spawn((caps(rules::team_name(world, team), 28.0, INK), TextLayout::no_wrap()));
+            p.spawn(Node { column_gap: px(5), align_items: AlignItems::Center, ..default() }).with_children(|p| {
+                for _ in (0..FOBS).filter(|&k| rules::owner(world, k) == Some(team)) {
+                    p.spawn((Node { width: px(26), height: px(26), align_items: AlignItems::Center, justify_content: JustifyContent::Center, ..default() }, plate(INK))).with_child(icon(Icon::Flag, 16.0, SHADE));
+                }
             });
-            p.spawn(text(score.to_string(), 56.0, INK));
         });
-    p.spawn(Node { padding: UiRect::new(px(38), px(8), px(0), px(0)), margin: UiRect::top(px(12)), ..row_node() }).with_children(|p| {
-        p.spawn((Node { width: px(RANK_WIDTH), margin: UiRect::right(px(10)), ..default() }, children![caps("RANK", 11.0, FAINT, 1.6)]));
-        p.spawn((Node { flex_grow: 1.0, ..default() }, children![caps("PLAYER", 11.0, FAINT, 1.6)]));
-        for label in ["SCORE", "K", "D", "PING"] {
-            p.spawn(stat_cell(caps(label, 11.0, FAINT, 1.6)));
+        p.spawn(Node { align_items: AlignItems::Center, column_gap: px(12), ..default() }).with_children(|p| {
+            for i in 0..ROUNDS_TO_WIN {
+                let won = i < world.score[team.index()];
+                p.spawn((Node { width: px(12), height: px(12), border_radius: BorderRadius::MAX, ..default() }, BackgroundColor(if won { GOLD } else { SHADE.with_alpha(0.6) })));
+            }
+        });
+    });
+    p.spawn(Node { padding: UiRect::right(px(14)), justify_content: JustifyContent::FlexEnd, align_items: AlignItems::Center, ..default() }).with_children(|p| {
+        for (kind, width) in [(Icon::Star, SCORE_WIDTH), (Icon::Skull, STAT_WIDTH), (Icon::Down, STAT_WIDTH)] {
+            p.spawn(Node { width: px(width), justify_content: JustifyContent::FlexEnd, ..default() }).with_child(icon(kind, 15.0, DIM));
         }
     });
-    for (rank, soldier) in players.iter().enumerate() {
-        let mine = soldier.id == me;
-        let stripe = if rank % 2 == 1 { STRIPE } else { Color::NONE };
-        p.spawn((row_node(), BackgroundColor(if mine { accent.with_alpha(0.08) } else { stripe })))
-            .with_children(|p| {
-                p.spawn((Node { width: px(2), height: percent(100), margin: UiRect::right(px(10)), ..default() }, BackgroundColor(if mine { accent } else { Color::NONE })));
-                p.spawn(Node { flex_grow: 1.0, align_items: AlignItems::Center, column_gap: px(10), ..default() })
-                    .with_children(|p| {
-                        p.spawn((Node { width: px(16), ..default() }, children![text((rank + 1).to_string(), 12.0, FAINT)]));
-                        p.spawn(Node { width: px(RANK_WIDTH), ..default() }).with_children(|p| {
-                            if soldier.rank > 0 {
-                                p.spawn(progress::rank_badge(soldier.rank, 11.0));
-                            }
-                        });
-                        p.spawn(text(soldier.name.clone(), 17.0, INK));
-                        if soldier.is_bot {
-                            p.spawn(caps("BOT", 10.0, FAINT, 1.6));
-                        }
-                    });
-                p.spawn(stat_cell(text(soldier.score.to_string(), 17.0, INK)));
-                p.spawn(stat_cell(text(soldier.kills.to_string(), 17.0, DIM)));
-                p.spawn(stat_cell(text(soldier.deaths.to_string(), 17.0, DIM)));
-                p.spawn(stat_cell(text("-", 17.0, FAINT)));
-            });
+    let top = world.soldiers.iter().map(|s| s.score).max().unwrap_or(0).max(1) as f32;
+    // After a match the medals take the room of the last rows. The player always stays on the list.
+    let rows = if short { 8 } else { players.len() };
+    for (_, s) in players.iter().enumerate().filter(|(i, s)| *i < rows || s.id == me) {
+        row(p, s, s.id == me, color, top, best);
     }
 }
 
-fn row_node() -> Node {
-    Node { height: px(ROW_HEIGHT), align_items: AlignItems::Center, padding: UiRect::right(px(8)), ..default() }
-}
-
-fn stat_cell(content: impl Bundle) -> impl Bundle {
-    (Node { width: px(STAT_WIDTH), justify_content: JustifyContent::FlexEnd, ..default() }, children![content])
-}
-
-fn text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
-    (Text::new(value), crate::ui_font(size), TextColor(color), SHADOW)
-}
-
-fn caps(value: impl Into<String>, size: f32, color: Color, spacing: f32) -> impl Bundle {
-    (text(value, size, color), LetterSpacing::Px(spacing))
+fn row(p: &mut ChildSpawnerCommands, s: &Soldier, mine: bool, color: Color, top: f32, best: &[Highlight]) {
+    let ink = match (mine, s.alive) {
+        (true, true) => GOLD,
+        (true, false) => GOLD.with_alpha(0.6),
+        (_, true) => INK,
+        _ => INK.with_alpha(0.42),
+    };
+    let back = if mine { PANEL.mix(&GOLD, 0.16) } else { PANEL };
+    p.spawn((Node { height: px(28), align_items: AlignItems::Center, column_gap: px(9), padding: UiRect::new(px(9), px(14), px(0), px(0)), ..default() }, BackgroundColor(back))).with_children(|p| {
+        p.spawn(Node { width: px(30), justify_content: JustifyContent::Center, ..default() }).with_children(|p| {
+            if s.rank > 0 {
+                p.spawn(progress::rank_badge(s.rank, 11.0));
+            }
+        });
+        p.spawn((text(s.name.clone(), 17.0, ink), TextLayout::no_wrap()));
+        if !s.alive {
+            p.spawn(icon(Icon::Down, 16.0, ink));
+        }
+        for medal in best.iter().filter(|b| b.id == s.id) {
+            p.spawn(icon(medal.icon, 16.0, GOLD));
+        }
+        p.spawn(Node { flex_grow: 1.0, ..default() });
+        p.spawn(Node { width: px(SCORE_WIDTH - 40.0), flex_shrink: 0.0, justify_content: JustifyContent::FlexEnd, ..default() })
+            .with_child((Node { width: percent(100.0 * s.score as f32 / top), height: px(5), ..default() }, BackgroundColor(if mine { GOLD } else { color.with_alpha(if s.alive { 0.9 } else { 0.4 }) })));
+        for (value, width, ink) in [(s.score, 31.0, ink), (s.kills, STAT_WIDTH - 9.0, ink), (s.deaths, STAT_WIDTH - 9.0, if s.alive { DIM } else { FAINT.with_alpha(0.4) })] {
+            p.spawn(Node { width: px(width), flex_shrink: 0.0, justify_content: JustifyContent::FlexEnd, ..default() }).with_child(text(value.to_string(), 17.0, ink));
+        }
+    });
 }

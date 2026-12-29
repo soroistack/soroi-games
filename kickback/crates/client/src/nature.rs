@@ -42,8 +42,8 @@ const BURN_SPEED: f32 = 8.0;
 const CORE: LinearRgba = LinearRgba::rgb(0.42, 0.26, 0.12);
 
 // What a piece is. Must match leaf.wesl.
-const WOOD: f32 = 0.0;
-const LEAF: f32 = 1.0;
+pub(crate) const WOOD: f32 = 0.0;
+pub(crate) const LEAF: f32 = 1.0;
 /// The foot of the trunk, which stays behind as the stump.
 const BUTT: f32 = 2.0;
 /// Raw wood that shows once the trunk broke.
@@ -62,21 +62,34 @@ impl Plugin for NaturePlugin {
 }
 
 #[derive(ShaderType, Clone, Copy, PartialEq)]
-struct LeafData {
+pub(crate) struct LeafData {
     sun: Vec4,
     sky: Vec4,
     /// Height, bend from a push, shake of the leaves, 1 once the trunk broke.
     shape: Vec4,
     /// Where the fire started, how far it has burnt, the share of leaves that is gone.
     fire: Vec4,
-    holes: [Vec4; HOLES],
-    light: [Vec4; 2],
+    pub(crate) holes: [Vec4; HOLES],
+    pub(crate) light: [Vec4; 2],
+}
+
+impl LeafData {
+    pub(crate) fn new(daylight: &Daylight, weather: &Weather, tall: f32) -> LeafData {
+        LeafData {
+            sun: daylight.sun().extend(daylight.night),
+            sky: daylight.sky().extend((weather.wind * 20.0).round() / 20.0),
+            shape: Vec4::new(tall, 0.0, 0.0, 0.0),
+            fire: Vec4::ZERO,
+            holes: [Vec4::ZERO; HOLES],
+            light: [Vec4::ZERO; 2],
+        }
+    }
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 pub struct LeafMaterial {
     #[uniform(0)]
-    data: LeafData,
+    pub(crate) data: LeafData,
 }
 
 impl Material2d for LeafMaterial {
@@ -110,12 +123,13 @@ impl Material2d for LeafMaterial {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Oak,
     Maple,
     Birch,
     Willow,
     Pine,
+    /// A bare red trunk with needles only at its top.
     /// A dead tree, bare branches only.
     Bare,
     Bush,
@@ -176,8 +190,8 @@ impl Plant {
 
 /// Pieces that each turn about their own pivot in the shader.
 #[derive(Default)]
-struct Foliage {
-    pivot: Vec<[f32; 3]>,
+pub(crate) struct Foliage {
+    pub(crate) pivot: Vec<[f32; 3]>,
     normal: Vec<[f32; 3]>,
     offset: Vec<[f32; 2]>,
     tag: Vec<[f32; 2]>,
@@ -189,7 +203,7 @@ type Corner = (Vec2, Vec3, LinearRgba);
 
 impl Foliage {
     /// One convex piece. `hold` 0..1 is how well it holds on, `sheer` how much light it lets through.
-    fn piece(&mut self, what: f32, hold: f32, sheer: f32, pivot: Vec2, corners: &[Corner]) {
+    pub(crate) fn piece(&mut self, what: f32, hold: f32, sheer: f32, pivot: Vec2, corners: &[Corner]) {
         let first = self.pivot.len() as u32;
         for &(at, n, c) in corners {
             self.pivot.push(pivot.extend(0.0).to_array());
@@ -204,7 +218,7 @@ impl Foliage {
     }
 
     /// A round piece of wood from `a` to `b`, half as wide as `wa` and `wb` to each side.
-    fn wood(&mut self, what: f32, a: (Vec2, f32), b: (Vec2, f32), c: LinearRgba) {
+    pub(crate) fn wood(&mut self, what: f32, a: (Vec2, f32), b: (Vec2, f32), c: LinearRgba) {
         self.branch(what, 1.0, (a.0 + b.0) * 0.5, a, b, c);
     }
 
@@ -229,7 +243,18 @@ impl Foliage {
         self.piece(LEAF, hold, sheer, at, &[(at, n, tone(c, 0.72)), (belly - side, n - fold, tone(c, 0.9)), (tip, n, tone(c, 1.12)), (belly + side, n + fold, c)]);
     }
 
-    fn mesh(self) -> Mesh {
+    /// Takes over the pieces of a plant that stands at `foot`.
+    pub(crate) fn add(&mut self, plant: Foliage, foot: Vec2) {
+        let first = self.pivot.len() as u32;
+        self.pivot.extend(plant.pivot.iter().map(|p| [p[0] + foot.x, p[1] + foot.y, 0.0]));
+        self.normal.extend(plant.normal);
+        self.offset.extend(plant.offset);
+        self.tag.extend(plant.tag);
+        self.color.extend(plant.color);
+        self.index.extend(plant.index.iter().map(|i| i + first));
+    }
+
+    pub(crate) fn mesh(self) -> Mesh {
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pivot)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normal)
@@ -243,12 +268,12 @@ impl Foliage {
 type Rng = fastrand::Rng;
 
 /// Between -1 and 1.
-fn sway(rng: &mut Rng) -> f32 {
+pub(crate) fn sway(rng: &mut Rng) -> f32 {
     rng.f32() * 2.0 - 1.0
 }
 
 /// `c` a little lighter or darker, warmer or cooler.
-fn vary(rng: &mut Rng, c: LinearRgba, by: f32) -> LinearRgba {
+pub(crate) fn vary(rng: &mut Rng, c: LinearRgba, by: f32) -> LinearRgba {
     let (k, warm) = (1.0 + by * sway(rng), 1.0 + by * 0.5 * sway(rng));
     LinearRgba::rgb(c.red * k * warm, c.green * k, c.blue * k / warm)
 }
@@ -453,8 +478,8 @@ fn snowfall(f: &mut Foliage, rng: &mut Rng, a: Vec2, b: Vec2, deep: f32) {
     f.piece(SNOW, 0.03 + 0.12 * rng.f32(), 0.0, (a + b) * 0.5, &[(a - up * 0.4, n, tone(c, 0.72)), (b - up * 0.4, n, tone(c, 0.72)), (b.lerp(mid, 0.4) + up * 0.3, n, c), (mid, n, tone(c, 1.08)), (a.lerp(mid, 0.4) + up * 0.3, n, c)]);
 }
 
-struct Grown {
-    mesh: Foliage,
+pub(crate) struct Grown {
+    pub(crate) mesh: Foliage,
     center: Vec2,
     radius: f32,
     clumps: Vec<Vec2>,
@@ -462,7 +487,7 @@ struct Grown {
     /// How tall the wind takes it for.
     tall: f32,
     /// Half the width of the trunk where it breaks, and its bark.
-    trunk: (f32, LinearRgba),
+    pub(crate) trunk: (f32, LinearRgba),
 }
 
 fn look(rng: &mut Rng, kind: Kind, biome: Biome) -> Look {
@@ -473,7 +498,9 @@ fn look(rng: &mut Rng, kind: Kind, biome: Biome) -> Look {
             let hues = [rgb(0.68, 0.34, 0.15), rgb(0.6, 0.24, 0.15), rgb(0.74, 0.5, 0.2)];
             Look { leaf: hues[rng.usize(..3)], other: hues[rng.usize(..3)], mixed: 0.3, size: size(5.4, 3.5), dense: 1.7, droop: -0.1 }
         }
+        (Kind::Birch, Biome::Steppe) => Look { leaf: vary(rng, rgb(0.66, 0.5, 0.22), 0.12), other: rgb(0.5, 0.34, 0.17), mixed: 0.3, size: size(4.2, 2.4), dense: 1.5, droop: -0.4 },
         (Kind::Birch, _) => Look { leaf: vary(rng, rgb(0.78, 0.63, 0.24), 0.1), other: rgb(0.5, 0.52, 0.22), mixed: 0.25, size: size(4.2, 2.5), dense: 2.0, droop: -0.45 },
+        (Kind::Willow, Biome::Autumn) => Look { leaf: vary(rng, rgb(0.55, 0.5, 0.21), 0.12), other: rgb(0.4, 0.44, 0.22), mixed: 0.25, size: size(8.6, 2.3), dense: 0.8, droop: -1.6 },
         (Kind::Willow, _) => Look { leaf: vary(rng, rgb(0.36, 0.43, 0.22), 0.12), other: rgb(0.52, 0.52, 0.26), mixed: 0.15, size: size(8.6, 2.3), dense: 0.8, droop: -1.6 },
         (Kind::Pine, _) => Look { leaf: vary(rng, rgb(0.18, 0.31, 0.22), 0.12), other: rgb(0.36, 0.3, 0.17), mixed: 0.04, size: size(6.6, 2.4), dense: 1.0, droop: -0.6 },
         (_, Biome::Winter) => Look { leaf: vary(rng, rgb(0.17, 0.25, 0.15), 0.12), other: rgb(0.34, 0.2, 0.12), mixed: 0.2, size: size(5.4, 2.8), dense: 0.7, droop: 0.1 },
@@ -485,8 +512,8 @@ fn look(rng: &mut Rng, kind: Kind, biome: Biome) -> Look {
     }
 }
 
-/// Builds one plant round its foot at (0, 0). `height` is only for trees.
-fn plant(rng: &mut Rng, kind: Kind, biome: Biome, height: f32) -> Grown {
+/// Builds one plant round its foot at (0, 0). `height` is only for trees, sedge and far reeds.
+pub(crate) fn plant(rng: &mut Rng, kind: Kind, biome: Biome, height: f32) -> Grown {
     let look = look(rng, kind, biome);
     let snowy = biome == Biome::Winter;
     let mut f = Foliage::default();
@@ -526,19 +553,24 @@ fn plant(rng: &mut Rng, kind: Kind, biome: Biome, height: f32) -> Grown {
         }
         Kind::Reeds | Kind::Grass | Kind::Fern => {
             let (w, tall) = match kind {
+                // Far ones across the water come with their own height.
+                Kind::Reeds if height > 0.0 => (9.0, height * (0.8 + 0.6 * rng.f32())),
                 Kind::Reeds => (10.0 + rng.f32() * 12.0, 45.0 + rng.f32() * 40.0),
                 Kind::Grass => (13.0 + rng.f32() * 14.0, 17.0 + rng.f32() * 17.0),
                 _ => (4.0, 17.0 + rng.f32() * 10.0),
+            };
+            let (fan, bow) = match kind {
+                Kind::Fern => (1.0, 0.5),
+                _ => (0.32, 0.16),
             };
             let blades = if kind == Kind::Fern { 7 + rng.usize(..4) } else { 11 + rng.usize(..9) };
             for k in 0..blades {
                 let u = if kind == Kind::Fern { k as f32 / (blades - 1) as f32 * 2.0 - 1.0 } else { sway(rng) };
                 let from = Vec2::new(u * w * 0.5, -1.0);
                 let long = tall * (0.55 + 0.5 * rng.f32());
-                let fan = if kind == Kind::Fern { 1.0 } else { 0.32 };
                 let dir = Vec2::from_angle(FRAC_PI_2 - u * fan + 0.12 * sway(rng));
                 // A blade bows over to the side it leans to.
-                let fall = Vec2::new(dir.x.signum() * (0.1 + dir.x.abs()), -0.55) * long * if kind == Kind::Fern { 0.5 } else { 0.16 };
+                let fall = Vec2::new(dir.x.signum() * (0.1 + dir.x.abs()), -0.55) * long * bow;
                 let at = |t: f32| from + dir * long * t + fall * t * t;
                 let c = look.hue(rng, 0.22);
                 let hold = 0.15 + 0.85 * rng.f32();
@@ -562,7 +594,7 @@ fn plant(rng: &mut Rng, kind: Kind, biome: Biome, height: f32) -> Grown {
                 if kind == Kind::Reeds && rng.f32() < 0.35 {
                     let brown = rgb(0.27, 0.15, 0.08);
                     let (a, b) = (at(0.78), at(0.97));
-                    let side = (b - a).normalize_or(Vec2::Y).perp() * 1.9;
+                    let side = (b - a).normalize_or(Vec2::Y).perp() * 1.9 * (tall / 55.0).min(1.0);
                     f.piece(LEAF, hold, 0.0, from, &[(a - side * 0.8, -side.extend(-0.6), brown), (b - side, -side.extend(-0.6), brown), (b + side, side.extend(0.6), tone(brown, 1.3)), (a + side * 0.8, side.extend(0.6), brown)]);
                 } else if kind == Kind::Grass && rng.f32() < 0.6 {
                     for i in 0..4 {
@@ -644,7 +676,10 @@ fn broadleaf(mut f: Foliage, rng: &mut Rng, kind: Kind, look: &Look, height: f32
         _ => vary(rng, rgb(0.23, 0.18, 0.13), 0.12),
     };
     let bark = Bark { color, birch: kind == Kind::Birch };
-    let slim = if kind == Kind::Birch { 0.62 } else { 1.0 };
+    let slim = match kind {
+        Kind::Birch => 0.62,
+        _ => 1.0,
+    };
     let lean = 0.13 * sway(rng) * height;
     let wave = (rng.f32() * TAU, 1.6 + 2.0 * rng.f32());
     let line = move |y: f32| {
@@ -652,16 +687,29 @@ fn broadleaf(mut f: Foliage, rng: &mut Rng, kind: Kind, look: &Look, height: f32
         Vec2::new(lean * t * t + wave.1 * ((t * 7.0 + wave.0).sin() - wave.0.sin()) * t.min(0.3) * 3.0, y)
     };
     let base = (4.2 + height * 0.016) * slim;
-    let fork = height * if kind == Kind::Birch { 0.62 } else { 0.42 };
+    let fork = height
+        * match kind {
+            Kind::Birch => 0.62,
+            _ => 0.42,
+        };
     let width = move |y: f32| base * (1.0 - 0.42 * y / fork) + 3.4 * slim * (1.0 - y / 11.0).max(0.0).powi(2);
-    let center = line(height * if kind == Kind::Willow { 0.7 } else { 0.68 });
+    let center = line(
+        height
+            * match kind {
+                Kind::Willow => 0.7,
+                _ => 0.68,
+            },
+    );
     let size = match kind {
         Kind::Birch => Vec2::new(height * (0.17 + 0.04 * rng.f32()), height * 0.31),
         Kind::Willow => Vec2::new(height * 0.33, height * 0.2),
         Kind::Bare => Vec2::new(height * (0.27 + 0.08 * rng.f32()), height * 0.28),
         _ => Vec2::new(height * (0.33 + 0.1 * rng.f32()), height * 0.28),
     };
-    let (apart, most) = if kind == Kind::Bare { (height * 0.085, 26) } else { (height * 0.1, 23) };
+    let (apart, most) = match kind {
+        Kind::Bare => (height * 0.085, 26),
+        _ => (height * 0.1, 23),
+    };
     let clumps = tips(rng, center, size, apart, most);
     trunk(&mut f, rng, line, width, fork, &bark);
     // The first knots go up the trunk, so low branches leave it before the fork.
@@ -756,14 +804,7 @@ fn grow(
     }
     let mut spawn = |rng: &mut Rng, kind: Kind, biome: Biome, base: Vec2, height: f32, tree: Option<u16>, depth: f32| {
         let grown = plant(rng, kind, biome, height);
-        let mut data = LeafData {
-            sun: daylight.sun().extend(daylight.night),
-            sky: daylight.sky().extend(weather.wind),
-            shape: Vec4::new(grown.tall, 0.0, 0.0, 0.0),
-            fire: Vec4::ZERO,
-            holes: [Vec4::ZERO; HOLES],
-            light: [Vec4::ZERO; 2],
-        };
+        let mut data = LeafData::new(&daylight, &weather, grown.tall);
         let plant = Plant { kind, base, center: grown.center, radius: grown.radius, clumps: grown.clumps, leaf: Vec3::new(grown.leaf.red, grown.leaf.green, grown.leaf.blue), lean: 0.0, lean_vel: 0.0, ruffle: 0.0, burnt: 0.0 };
         // What earlier shells did to it, for a player who joins late.
         for h in map.hits.iter().filter(|h| h.radius > 10.0 && plant.distance(h.pos) < plant.radius + 60.0) {
@@ -793,9 +834,13 @@ fn grow(
             }
         }
     }
+    let water = kickback_sim::water::initial_depth(map);
     let mut rng = Rng::with_seed(map.seed ^ 0xB054);
     for x in spots(map, &mut rng, (110.0, 330.0), 40.0) {
         let biome = pick(map, &mut rng, x);
+        if water[(x / map.ground_step) as usize] > 26.0 {
+            continue;
+        }
         let kind = match (biome, rng.f32()) {
             (Biome::Winter, r) if r < 0.4 => continue,
             (Biome::Steppe, r) if r < 0.75 => Kind::Grass,
@@ -833,7 +878,7 @@ struct Stump {
 }
 
 /// Tears a bare spot at `at`, from the foot. Close ones grow together, and the smallest gives way when all are used.
-fn tear(data: &mut LeafData, at: Vec2, r: f32) {
+pub(crate) fn tear(data: &mut LeafData, at: Vec2, r: f32) {
     let near = data.holes.iter().position(|h| h.z > 0.0 && h.truncate().truncate().distance(at) < (h.z + r) * 0.45);
     if let Some(h) = near.map(|i| &mut data.holes[i]) {
         h.z = (h.z * h.z + r * r).sqrt().min(90.0).max(h.z);
@@ -863,7 +908,7 @@ fn disturb(
 ) {
     let dt = time.delta_secs().min(0.05);
     let world = &sim.0;
-    let blasts: Vec<Vec2> = events.read().filter_map(|SimEvent(e)| if let Event::Explosion { pos, .. } | Event::StrikeLanded { pos } = *e { Some(pos) } else { None }).collect();
+    let blasts: Vec<Vec2> = events.read().filter_map(|SimEvent(e)| if let Event::Explosion { pos, .. } = *e { Some(pos) } else { None }).collect();
     let mut burning = plants.iter().filter(|p| p.1.burnt > 0.0).count();
     for (entity, mut p, material, timber) in &mut plants {
         let standing = timber.is_none_or(|t| t.age == 0.0);
@@ -948,7 +993,7 @@ fn disturb(
 }
 
 /// The fire eats through the crown from where it began, with flames where it is now.
-fn burn(time: Res<Time>, weather: Res<Weather>, mut fires: ResMut<TreeFires>, mut plants: Query<(&mut Plant, &Transform, &MeshMaterial2d<LeafMaterial>)>, mut materials: ResMut<Assets<LeafMaterial>>) {
+fn burn(time: Res<Time>, sim: Res<Sim>, weather: Res<Weather>, mut fires: ResMut<TreeFires>, mut plants: Query<(&mut Plant, &Transform, &MeshMaterial2d<LeafMaterial>)>, mut materials: ResMut<Assets<LeafMaterial>>) {
     fires.0.clear();
     let dt = time.delta_secs().min(0.05);
     for (mut p, tf, material) in plants.iter_mut().filter(|p| p.0.burnt > 0.0) {
@@ -964,6 +1009,7 @@ fn burn(time: Res<Time>, weather: Res<Weather>, mut fires: ResMut<TreeFires>, mu
         for (k, (at, deep)) in front.take(7).enumerate() {
             let power = ((deep + 8.0) / 18.0).min(1.0) * ((58.0 - deep) / 34.0).min(1.0);
             let at = tf.transform_point(at.extend(0.0)).truncate();
+            let at = at.with_y(at.y.max(sim.0.map.ground_height(at.x) + 6.0));
             let size = if p.kind.low() { Vec2::new(24.0, 40.0) } else { Vec2::new(34.0, 66.0) };
             fires.0.push(Fire { at: at - Vec2::Y * 10.0, size: size * (0.35 + 0.65 * power), seed: p.base.x * 0.01 + k as f32 * 3.7, light: if k == 0 { 420.0 * power } else { 0.0 }, smoke: if k == 0 { 480.0 } else { 0.0 }, barrel: None });
         }

@@ -176,7 +176,7 @@ fn fill(map: &Map) -> Vec<(Vec2, Vec2, Shape)> {
     let place = Place::of(map.seed);
     let town = matches!(place, Place::OldTown | Place::HighRise | Place::Village);
     let mut solids: Vec<(Vec2, Vec2)> = map.platforms.iter().map(|p| p.bounds()).collect();
-    solids.extend(map.bases.iter().chain(&map.tunnels).chain(&map.bridges).copied());
+    solids.extend(map.bases.iter().copied());
     let mut dig = Dig { map, rng: Rng::with_seed(map.seed ^ 0xD16), solids, out: Vec::new() };
 
     for i in 0..map.buildings.len() {

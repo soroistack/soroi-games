@@ -7,17 +7,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use kickback_sim::net::{self, ClientMsg, PlayerInfo, ServerMsg};
-use kickback_sim::{Input, PlayerId, TICK_HZ, World, artillery, combat, movement, rules, shop, squads};
+use kickback_sim::{Input, PlayerId, TICK_HZ, World, combat, horde, modes, movement, rules, shop, squads};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, timeout};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
 const MAX_MESSAGE_BYTES: usize = 4096;
 const OUT_QUEUE: usize = 64;
+/// Rooms of the farm, each with a night of its own.
+const FARMS: usize = 4;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRE_RELEASE: Duration = Duration::from_millis(100);
 const STATUS_EVERY: Duration = Duration::from_secs(30);
@@ -48,6 +51,10 @@ const LANDING: &[(&str, &str, &[u8])] = &[
     ("/geist-mono-400.woff2", "font/woff2", include_bytes!("landing/geist-mono-400.woff2")),
 ];
 const MAX_QUEUED_INPUTS: usize = 6;
+/// A room this far behind its clock starts a new one. Else it runs every tick it missed in one go and answers nobody.
+const MAX_BEHIND: Duration = Duration::from_millis(250);
+/// The most messages a room takes in per tick. The others wait for the next one.
+const MAX_MESSAGES: usize = 1024;
 /// More queued inputs than this means the client is ahead of the server clock.
 const CATCH_UP_QUEUE: usize = 2;
 const SNAPSHOT_INTERVAL: Duration = Duration::from_nanos(2_000_000_000 / TICK_HZ as u64);
@@ -88,16 +95,28 @@ async fn main() {
 /// The leaderboard made by the game loop: JSON for the landing page, tab-separated lines for the game's menu.
 type BoardJson = Arc<Mutex<(String, String)>>;
 
+struct Farm {
+    game: mpsc::Sender<ToGame>,
+    /// Connections that hold one of its places.
+    taken: usize,
+}
+type Farms = Arc<Mutex<Vec<Farm>>>;
+
 async fn serve(listener: TcpListener, seed: u64) {
-    let (game_tx, game_rx) = mpsc::channel(4096);
+    let room = |world, board| {
+        let (tx, rx) = mpsc::channel(4096);
+        tokio::spawn(game_loop(rx, world, board));
+        tx
+    };
     let board = BoardJson::default();
-    tokio::spawn(game_loop(game_rx, seed, board.clone()));
+    let battle = room(World::new(seed), Some(board.clone()));
+    let farms: Farms = Arc::new(Mutex::new((0..FARMS).map(|_| Farm { game: room(horde::host(0), None), taken: 0 }).collect()));
     let mut next_conn = 0;
     loop {
         match listener.accept().await {
             Ok((stream, addr)) => {
                 next_conn += 1;
-                tokio::spawn(connection(stream, addr, next_conn, game_tx.clone(), board.clone()));
+                tokio::spawn(connection(stream, addr, next_conn, battle.clone(), farms.clone(), board.clone()));
             }
             Err(e) => {
                 eprintln!("accept failed: {e}");
@@ -107,7 +126,7 @@ async fn serve(listener: TcpListener, seed: u64) {
     }
 }
 
-async fn connection(mut stream: TcpStream, addr: SocketAddr, conn: u64, game: mpsc::Sender<ToGame>, board: BoardJson) {
+async fn connection(mut stream: TcpStream, addr: SocketAddr, conn: u64, battle: mpsc::Sender<ToGame>, farms: Farms, board: BoardJson) {
     let _ = stream.set_nodelay(true);
     // The same port serves the landing page, so one domain carries both the page and the game.
     let Ok(Some(path)) = timeout(IDLE_TIMEOUT, websocket_path(&stream)).await else {
@@ -128,6 +147,32 @@ async fn connection(mut stream: TcpStream, addr: SocketAddr, conn: u64, game: mp
         .await;
         return;
     }
+    if !path.starts_with("/farm") {
+        return play(ws, addr, conn, battle).await;
+    }
+    let Some((room, game)) = take_place(&farms, horde::PLAYERS) else {
+        let reason = CloseFrame { code: CloseCode::Again, reason: "All farms are full, try again soon".into() };
+        let _ = timeout(IDLE_TIMEOUT, async {
+            let _ = ws.close(Some(reason)).await;
+            // An unread join would reset the connection, and the reason would not arrive.
+            while let Some(Ok(_)) = ws.next().await {}
+        })
+        .await;
+        return;
+    };
+    play(ws, addr, conn, game).await;
+    farms.lock().unwrap()[room].taken -= 1;
+}
+
+/// A place in the fullest room that still has one, so players meet.
+fn take_place(rooms: &Farms, places: usize) -> Option<(usize, mpsc::Sender<ToGame>)> {
+    let mut rooms = rooms.lock().unwrap();
+    let (i, farm) = rooms.iter_mut().enumerate().filter(|(_, f)| f.taken < places).max_by_key(|(_, f)| f.taken)?;
+    farm.taken += 1;
+    Some((i, farm.game.clone()))
+}
+
+async fn play(ws: WebSocketStream<TcpStream>, addr: SocketAddr, conn: u64, game: mpsc::Sender<ToGame>) {
     let (mut sink, mut stream) = ws.split();
     let (out, mut out_rx) = mpsc::channel(OUT_QUEUE);
     if game.send(ToGame::Open { conn, addr, out }).await.is_err() {
@@ -157,7 +202,8 @@ async fn connection(mut stream: TcpStream, addr: SocketAddr, conn: u64, game: mp
     // Ends when the game loop drops this client's sender, after the queued messages (a close frame too) are sent.
     let write = async {
         while let Some(msg) = out_rx.recv().await {
-            if sink.send(msg).await.is_err() {
+            // A client that reads nothing must not hold its connection for ever.
+            if !matches!(timeout(IDLE_TIMEOUT, sink.send(msg)).await, Ok(Ok(()))) {
                 return;
             }
         }
@@ -201,7 +247,14 @@ async fn serve_page(stream: &mut TcpStream, board: &BoardJson) {
         let _ = stream.write_all(head.as_bytes()).await;
         return;
     }
-    let web = path.strip_prefix("/play/").and_then(|name| web_file(name, &request));
+    // Off this thread: it runs the rooms too, and the file is large.
+    let web = match path.strip_prefix("/play/") {
+        Some(name) => {
+            let (name, request) = (name.to_string(), request.clone());
+            tokio::task::spawn_blocking(move || web_file(&name, &request)).await.ok().flatten()
+        }
+        None => None,
+    };
     let mut encoding = String::new();
     let (mut status, kind, mut body) = match (&web, LANDING.iter().find(|(p, ..)| *p == path)) {
         (Some((kind, raw, bytes)), _) => {
@@ -266,22 +319,38 @@ fn byte_range(request: &str, len: usize) -> Option<(usize, usize)> {
     (start <= end && end < len).then_some((start, end))
 }
 
-async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64, board_json: BoardJson) {
-    let mut world = World::new(seed);
-    let mut board = leaderboard::Leaderboard::load(leaderboard::data_dir().map(|d| d.join("leaderboard.tsv")));
+/// One room. The battle has the leaderboard, a co-op room has none.
+async fn game_loop(mut rx: mpsc::Receiver<ToGame>, mut world: World, board_json: Option<BoardJson>) {
+    let coop = world.horde.is_some();
+    let mut board = board_json.map(|json| (leaderboard::Leaderboard::load(leaderboard::data_dir().map(|d| d.join("leaderboard.tsv"))), json));
     let mut saved_at = Instant::now();
+    let mut saving: Option<tokio::task::JoinHandle<()>> = None;
     let mut clients: HashMap<u64, Client> = HashMap::new();
     let mut last_list: Vec<PlayerInfo> = Vec::new();
-    let start = tokio::time::Instant::now();
+    let mut start = tokio::time::Instant::now();
     let mut ticks: u64 = 0;
     let epoch = Instant::now();
     let (mut status_at, mut busy_sum, mut busy_max, mut busy_ticks) = (Instant::now(), 0u128, 0u128, 0u128);
     loop {
+        let mut first = None;
+        if coop && clients.is_empty() {
+            let Some(msg) = rx.recv().await else { return };
+            first = Some(msg);
+            // Without a new start the loop would run all the ticks it slept through.
+            (start, ticks) = (tokio::time::Instant::now(), 0);
+            status_at = Instant::now();
+        }
         ticks += 1;
-        sleep_until(start + Duration::from_nanos(ticks * 1_000_000_000 / TICK_HZ as u64)).await;
+        let due = |ticks: u64| Duration::from_nanos(ticks * 1_000_000_000 / TICK_HZ as u64);
+        if start.elapsed() > due(ticks) + MAX_BEHIND {
+            println!("{} room was {} ms behind", if coop { "farm" } else { "battle" }, (start.elapsed() - due(ticks)).as_millis());
+            (start, ticks) = (tokio::time::Instant::now(), 1);
+        }
+        sleep_until(start + due(ticks)).await;
         let now = Instant::now();
 
-        while let Ok(msg) = rx.try_recv() {
+        for _ in 0..MAX_MESSAGES {
+            let Some(msg) = first.take().or_else(|| rx.try_recv().ok()) else { break };
             match msg {
                 ToGame::Open { conn, addr, out } => {
                     let client = Client {
@@ -299,7 +368,7 @@ async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64, board_json: BoardJ
                 }
                 ToGame::Msg { conn, msg } => {
                     if let Some(client) = clients.get_mut(&conn)
-                        && !handle_msg(&mut world, client, msg, seed, now) {
+                        && !handle_msg(&mut world, client, msg, now) {
                             drop_client(&mut world, &mut clients, conn);
                         }
                 }
@@ -356,7 +425,7 @@ async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64, board_json: BoardJ
         let list: Vec<PlayerInfo> = world
             .soldiers
             .iter()
-            .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, score: s.score, is_bot: s.is_bot, rank: s.rank })
+            .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, score: s.score, is_bot: s.is_bot, rank: s.rank, look: s.look })
             .collect();
         let list_changed = list != last_list;
         let list_msg = net::encode_server(&ServerMsg::PlayerList(list.clone()));
@@ -371,7 +440,9 @@ async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64, board_json: BoardJ
             }
             if tick.is_multiple_of(2) {
                 let from = if client.hits_sent.0 == world.map.seed { client.hits_sent.1 } else { 0 };
-                let snap = net::make_snapshot(&world, id, client.last_input_tick.unwrap_or(0), from);
+                let mut snap = net::make_snapshot(&world, id, client.last_input_tick.unwrap_or(0), from);
+                // A client flies its own bullets from the moment of the click.
+                snap.bullets.retain(|b| world.bullets.iter().any(|w| w.id == b.id && w.owner != id));
                 let sent = snap.hits.len();
                 if client.out.try_send(Message::binary(net::encode_server(&ServerMsg::Snapshot(snap)))).is_ok() {
                     client.hits_sent = (world.map.seed, from + sent);
@@ -393,19 +464,23 @@ async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64, board_json: BoardJ
         busy_sum += busy;
         busy_max = busy_max.max(busy);
         busy_ticks += 1;
-        if ticks % TICK_HZ as u64 == 0 {
+        if let Some((board, json)) = &mut board
+            && ticks.is_multiple_of(TICK_HZ as u64)
+        {
             let day = leaderboard::day_of(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
             board.observe(&world, day);
-            *board_json.lock().unwrap() = (board.json(day), board.lines(day));
-            if board.dirty && saved_at.elapsed() >= BOARD_SAVE_EVERY {
-                board.save();
+            *json.lock().unwrap() = (board.json(day), board.lines(day));
+            if board.dirty && saved_at.elapsed() >= BOARD_SAVE_EVERY && saving.as_ref().is_none_or(|s| s.is_finished()) {
+                // A slow disk must not stop the battle.
+                saving = board.file().map(|(path, text)| tokio::task::spawn_blocking(move || leaderboard::write(&path, &text)));
                 saved_at = Instant::now();
             }
         }
         if status_at.elapsed() >= STATUS_EVERY {
             let bots = world.soldiers.iter().filter(|s| s.is_bot).count();
             println!(
-                "status: {} players, {bots} bots, {} spectators, {} connections, tick avg {} us, max {busy_max} us",
+                "status {}: {} players, {bots} bots, {} spectators, {} connections, tick avg {} us, max {busy_max} us",
+                if coop { "farm" } else { "battle" },
                 world.soldiers.len() - bots,
                 world.spectators.len(),
                 clients.len(),
@@ -417,13 +492,14 @@ async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64, board_json: BoardJ
 }
 
 /// Returns false when the client must be dropped.
-fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64, now: Instant) -> bool {
+fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, now: Instant) -> bool {
     match (msg, client.player) {
         (ClientMsg::Ping { t }, _) => {
             let _ = client.out.try_send(Message::binary(net::encode_server(&ServerMsg::Pong { t })));
         }
-        (ClientMsg::Join { name, protocol }, None) => return join(world, client, &name, protocol, false, seed, now),
-        (ClientMsg::Spectate { name, protocol }, None) => return join(world, client, &name, protocol, true, seed, now),
+        (ClientMsg::Join { name, protocol }, None) => return join(world, client, &name, protocol, false, now),
+        (ClientMsg::Spectate { .. }, None) if world.scripted() => return false,
+        (ClientMsg::Spectate { name, protocol }, None) => return join(world, client, &name, protocol, true, now),
         (ClientMsg::Inputs { first_tick, inputs }, Some(_)) => {
             let newest = client.queued_inputs.back().map(|(tick, _)| *tick).or(client.last_input_tick);
             for (tick, input) in (first_tick..).zip(inputs) {
@@ -436,21 +512,18 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
                 client.queued_inputs.pop_front();
             }
         }
-        (ClientMsg::Buy { item }, Some(id)) => {
-            if let Some(item) = shop::catalog().get(item as usize) {
-                let _ = shop::buy(world, id, item.cosmetic);
-            }
-        }
         (ClientMsg::BuyWeapon { weapon }, Some(id)) => {
             let _ = shop::buy_weapon(world, id, weapon);
         }
         (ClientMsg::Fit { weapon, mods }, Some(id)) => {
             let _ = shop::fit(world, id, weapon, mods);
         }
-        (ClientMsg::Strike { x }, Some(id)) => {
-            artillery::call(world, id, x);
-        }
+        (ClientMsg::Farm(act), Some(id)) if world.horde.is_some() => horde::act(world, id, act),
         (ClientMsg::Order(order), Some(id)) => squads::give_order(world, id, order),
+        (ClientMsg::Call { kind, at }, Some(id)) => kickback_sim::calls::make(world, id, kind, at),
+        (ClientMsg::Vote(choice), Some(id)) => {
+            modes::vote::cast(world, id, choice);
+        }
         (ClientMsg::Banner(edit), Some(id)) => {
             rules::edit_banner(world, id, edit);
         }
@@ -459,9 +532,9 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
                 s.rank = rank.min(MAX_RANK);
             }
         }
-        (ClientMsg::Equip { slot, style }, Some(id)) => {
-            if let Some(&slot) = shop::Slot::ALL.get(slot as usize) {
-                let _ = shop::equip(world, id, shop::Cosmetic { slot, style });
+        (ClientMsg::Look(look), Some(id)) => {
+            if let Some(s) = world.soldier_mut(id) {
+                s.look = look.known();
             }
         }
         _ => {}
@@ -470,7 +543,7 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
 }
 
 /// Adds a soldier, or a spectator, for a new client. Returns false when the client must be dropped.
-fn join(world: &mut World, client: &mut Client, name: &str, protocol: u16, spectate: bool, seed: u64, now: Instant) -> bool {
+fn join(world: &mut World, client: &mut Client, name: &str, protocol: u16, spectate: bool, now: Instant) -> bool {
     // A client of another version would read the world wrong and show an empty map.
     if protocol != net::PROTOCOL {
         let reason = CloseFrame { code: CloseCode::Policy, reason: "This Kickback is out of date. Download the new version.".into() };
@@ -484,12 +557,18 @@ fn join(world: &mut World, client: &mut Client, name: &str, protocol: u16, spect
     }
     let name: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(net::MAX_NAME_CHARS).collect();
     let name = if name.is_empty() { "Player".to_string() } else { name };
+    if world.horde.is_some() && world.soldiers.iter().all(|s| s.is_bot) {
+        *world = horde::host((world.map.seed as u8).wrapping_add(1));
+    }
     let id = if spectate { world.add_spectator(&name) } else { world.add_player(&name, false) };
+    if world.horde.is_some() {
+        horde::join(world, id);
+    }
     println!("join: {id} {name:?} spectate={spectate} from {}", client.addr);
     client.player = Some(id);
     client.last_input_at = now;
     client.needs_list = true;
-    let welcome = ServerMsg::Welcome { your_id: id, seed, tick: world.tick as u32 };
+    let welcome = ServerMsg::Welcome { your_id: id, seed: world.map.seed, tick: world.tick as u32 };
     client.out.try_send(Message::binary(net::encode_server(&welcome))).is_ok()
 }
 
@@ -504,7 +583,7 @@ fn drop_client(world: &mut World, clients: &mut HashMap<u64, Client>, conn: u64)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+    use tokio_tungstenite::{MaybeTlsStream, connect_async};
 
     #[test]
     fn byte_ranges_follow_the_header() {
@@ -532,8 +611,8 @@ mod tests {
         }
     }
 
-    async fn join(addr: SocketAddr, name: &str) -> (Ws, PlayerId) {
-        let (mut ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+    async fn join(addr: SocketAddr, path: &str, name: &str) -> (Ws, PlayerId) {
+        let (mut ws, _) = connect_async(format!("ws://{addr}{path}")).await.unwrap();
         send(&mut ws, ClientMsg::Join { name: name.into(), protocol: net::PROTOCOL }).await;
         let ServerMsg::Welcome { your_id, .. } = recv(&mut ws).await else { panic!("first message must be Welcome") };
         (ws, your_id)
@@ -561,8 +640,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(serve(listener, 7));
 
-        let (mut a, a_id) = join(addr, "  Ann  ").await;
-        let (mut b, b_id) = join(addr, "").await;
+        let (mut a, a_id) = join(addr, "/ws", "  Ann  ").await;
+        let (mut b, b_id) = join(addr, "/ws", "").await;
         assert_ne!(a_id, b_id);
 
         let input = Input { move_x: 1, fire: true, aim: kickback_sim::Vec2::new(100.0, 0.0), ..Input::default() };
@@ -577,8 +656,8 @@ mod tests {
                     let ids: Vec<_> = snap.soldiers.iter().map(|s| s.id).collect();
                     a_sees_both = ids.contains(&a_id) && ids.contains(&b_id) && snap.last_input_tick_for_you == 3;
                     if a_sees_both {
-                        assert!(snap.soldiers.iter().find(|s| s.id == a_id).unwrap().spree.is_some());
-                        assert!(snap.soldiers.iter().find(|s| s.id == b_id).unwrap().spree.is_none());
+                        assert!(snap.soldiers.iter().find(|s| s.id == a_id).unwrap().own);
+                        assert!(!snap.soldiers.iter().find(|s| s.id == b_id).unwrap().own);
                     }
                 }
                 ServerMsg::PlayerList(list) if list.iter().any(|p| p.id == b_id) => {
@@ -598,13 +677,39 @@ mod tests {
         }
     }
 
+    async fn snapshot_with(ws: &mut Ws, ids: &[PlayerId]) -> net::Snapshot {
+        loop {
+            if let ServerMsg::Snapshot(snap) = recv(ws).await
+                && ids.iter().all(|id| snap.soldiers.iter().any(|s| s.id == *id))
+            {
+                return snap;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_farm_is_a_room_of_its_own() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, 7));
+
+        let (mut a, a_id) = join(addr, "/farm", "Ann").await;
+        let (mut b, b_id) = join(addr, "/farm", "Bo").await;
+        let (mut c, c_id) = join(addr, "/ws", "Cat").await;
+        let (x, y) = (snapshot_with(&mut a, &[a_id, b_id]).await, snapshot_with(&mut b, &[a_id, b_id]).await);
+        assert!(a_id != b_id && horde::here(x.map_seed) && x.map_seed == y.map_seed);
+        assert_eq!(x.horde.unwrap().wave, y.horde.unwrap().wave);
+        let battle = snapshot_with(&mut c, &[c_id]).await;
+        assert!(battle.horde.is_none() && !horde::here(battle.map_seed));
+    }
+
     #[tokio::test]
     async fn malformed_packet_drops_the_client() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(serve(listener, 7));
 
-        let (mut ws, _) = join(addr, "Bad").await;
+        let (mut ws, _) = join(addr, "/ws", "Bad").await;
         ws.send(Message::binary(vec![99, 1, 2])).await.unwrap();
         let closed = timeout(Duration::from_secs(5), async {
             while let Some(Ok(msg)) = ws.next().await {

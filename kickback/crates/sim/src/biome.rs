@@ -30,6 +30,11 @@ pub fn bands(map: &Map) -> [Biome; 3] {
     [all[0], all[1], all[2]]
 }
 
+/// Where the middle and the centre band start on this map, and the width its bands are mirrored in.
+pub fn span(map: &Map) -> [f32; 3] {
+    [MIDDLE_FROM, CENTRE_FROM, map.width]
+}
+
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let k = ((x - a) / (b - a)).clamp(0.0, 1.0);
     k * k * (3.0 - 2.0 * k)
@@ -37,9 +42,10 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 
 /// How much of each band is at `x`. The shares add up to 1.
 pub fn band_weights(map: &Map, x: f32) -> [f32; 3] {
-    let d = x.min(map.width - x);
-    let middle = smoothstep(MIDDLE_FROM - BLEND * 0.5, MIDDLE_FROM + BLEND * 0.5, d);
-    let centre = smoothstep(CENTRE_FROM - BLEND * 0.5, CENTRE_FROM + BLEND * 0.5, d);
+    let [from, centre_from, width] = span(map);
+    let d = x.min(width - x);
+    let middle = smoothstep(from - BLEND * 0.5, from + BLEND * 0.5, d);
+    let centre = smoothstep(centre_from - BLEND * 0.5, centre_from + BLEND * 0.5, d);
     [(1.0 - middle) * (1.0 - centre), middle * (1.0 - centre), centre]
 }
 

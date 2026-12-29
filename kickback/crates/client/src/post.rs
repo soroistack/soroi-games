@@ -14,7 +14,7 @@ use kickback_sim::Event;
 use kickback_sim::place::Place;
 use kickback_sim::grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS};
 
-use crate::{LocalPlayer, Sim, SimEvent, Suppression, camera::MainCamera, graphics::Graphics, lighting::Heat, weather::Daylight};
+use crate::{LocalPlayer, Sim, SimEvent, Suppression, camera::MainCamera, graphics::Graphics, lighting::Heat, replay::Theater, weather::Daylight};
 
 const DAMAGE_DECAY: f32 = 2.2;
 const DEATH_RATE: f32 = 6.0;
@@ -31,6 +31,8 @@ const HEAT_SECONDS: f32 = 3.0;
 const HEAT_RADIUS: f32 = 190.0;
 /// Fires and hot barrels on screen that shimmer. Must match post.wesl.
 const HAZE: usize = 6;
+/// Points of the water line across the screen. Must match post.wesl.
+const LINE: usize = 64;
 
 /// Gameplay inputs for the screen pass.
 #[derive(Resource, Default)]
@@ -44,10 +46,9 @@ pub struct PostFx {
     pub low_health: f32,
     /// 0 outside smoke, 1 deep inside a cloud.
     pub smoke: f32,
-    /// 1 at an artillery strike, fading: the screen burns out white.
-    pub whiteout: f32,
     /// 1 at a spawn, fading: the picture opens from black.
     pub arrive: f32,
+    film: f32,
     /// Recent blasts: world position and age.
     heat: Vec<(Vec2, f32, f32)>,
 }
@@ -61,7 +62,6 @@ struct PostSettings {
     low_health: f32,
     hit_dir: Vec2,
     smoke: f32,
-    whiteout: f32,
     /// 1 on Ultra: god rays, lens streaks, heat haze, lens dirt and sharpening.
     cinematic: f32,
     /// The sun on screen, uv with y down.
@@ -76,6 +76,8 @@ struct PostSettings {
     night: f32,
     dawn: f32,
     arrive: f32,
+    /// How strongly a replay film is graded, see `Look::drama`.
+    film: f32,
     /// The film stock of the battlefield: shadow tint and contrast, highlight tint and saturation. See `mood`.
     shadows: Vec4,
     highlights: Vec4,
@@ -83,6 +85,8 @@ struct PostSettings {
     heat: [Vec4; 4],
     /// Fires and hot barrels: uv, radius in uv height, strength.
     haze: [Vec4; HAZE],
+    /// Two points each of the water line and of its far shore across the screen: uv heights.
+    line: [Vec4; LINE / 2],
 }
 
 impl FullscreenMaterial for PostSettings {
@@ -118,10 +122,11 @@ fn update_fx(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     time: Res<Time>,
+    theater: Res<Theater>,
 ) {
     let dt = time.delta_secs();
+    fx.film = theater.now.as_ref().map_or(0.0, |f| f.look.drama);
     fx.damage = (fx.damage - DAMAGE_DECAY * dt).max(0.0);
-    fx.whiteout = (fx.whiteout - dt / 1.6).max(0.0);
     fx.arrive = (fx.arrive - dt / ARRIVE_SECONDS).max(0.0);
     for h in &mut fx.heat {
         h.1 += dt;
@@ -131,11 +136,6 @@ fn update_fx(
         match event {
             Event::Spawned { id, .. } if *id == me.0 => (fx.arrive, fx.dead, fx.damage) = (1.0, 0.0, 0.0),
             Event::Explosion { pos, .. } => fx.heat.push((*pos, 0.0, HEAT_RADIUS)),
-            Event::StrikeLanded { pos } => {
-                fx.heat.push((*pos, 0.0, HEAT_RADIUS * 4.0));
-                let near = sim.0.soldier(me.0).filter(|s| s.alive).map_or(0.7, |s| (1.0 - s.pos.distance(*pos) / 1400.0).clamp(0.2, 1.0));
-                fx.whiteout = fx.whiteout.max(near);
-            }
             _ => {}
         }
         if let Event::Hit { victim, damage, dir, .. } = event
@@ -145,7 +145,7 @@ fn update_fx(
             fx.hit_dir = -dir.normalize_or_zero();
         }
     }
-    let dead = sim.0.soldier(me.0).is_some_and(|s| !s.alive);
+    let dead = sim.0.round_over_in <= 0.0 && sim.0.soldier(me.0).is_some_and(|s| !s.alive);
     fx.low_health = sim.0.soldier(me.0).filter(|s| s.alive).map_or(0.0, |s| (1.0 - s.health / (kickback_sim::MAX_HEALTH * 0.35)).clamp(0.0, 1.0));
     let inside = sim.0.soldier(me.0).filter(|s| s.alive).map_or(0.0, |s| {
         let eye = s.head_center();
@@ -158,6 +158,11 @@ fn update_fx(
         })
     });
     fx.smoke = fx.smoke.lerp(inside, (SMOKE_RATE * dt).min(1.0));
+    if theater.now.is_some() {
+        // A film shows everybody from outside.
+        (fx.dead, fx.low_health, fx.damage, fx.smoke, fx.arrive) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        return;
+    }
     fx.dead = fx.dead.lerp(if dead { 1.0 } else { 0.0 }, (DEATH_RATE * dt).min(1.0));
 }
 
@@ -174,18 +179,14 @@ fn mood(place: Place) -> (Vec4, Vec4) {
         Place::Hill => (vec4(0.012, 0.004, -0.012, 0.3), vec4(0.03, 0.016, -0.03, 1.16)),
         // Teal streets, amber windows.
         Place::OldTown => (vec4(-0.02, 0.008, 0.02, 0.34), vec4(0.034, 0.01, -0.03, 1.18)),
-        // Cold, drained mud.
-        Place::Trenches => (vec4(-0.004, 0.01, -0.004, 0.36), vec4(0.008, 0.012, -0.014, 0.94)),
-        // Steel and concrete.
+        // Blue concrete, sodium lamps.
         Place::HighRise => (vec4(-0.02, -0.002, 0.026, 0.36), vec4(0.0, 0.006, 0.012, 1.02)),
+        // Cold, drained mud.
+        Place::Trenches => (vec4(-0.002, 0.006, -0.002, 0.28), vec4(0.014, 0.012, -0.012, 1.04)),
         // Lavender shade, candle light.
         Place::Village => (vec4(0.004, -0.003, 0.014, 0.3), vec4(0.034, 0.014, -0.022, 1.12)),
-        // Green river water.
-        Place::Bridges => (vec4(-0.018, 0.014, 0.01, 0.32), vec4(0.014, 0.018, -0.008, 1.1)),
-        // Coal smoke: brown shade under a rust sky.
-        Place::Yard => (vec4(0.006, 0.0, -0.004, 0.36), vec4(0.036, 0.008, -0.034, 1.08)),
-        // Thin mountain air: blue shade, clean pale light.
-        Place::Dam => (vec4(-0.022, 0.004, 0.028, 0.3), vec4(0.006, 0.012, 0.004, 1.06)),
+        // Straw and rust under a blue night.
+        Place::Farm => (vec4(-0.016, 0.0, 0.022, 0.32), vec4(0.036, 0.014, -0.03, 1.14)),
     }
 }
 
@@ -194,6 +195,7 @@ fn sync(
     sim: Res<Sim>,
     hot: Res<Heat>,
     sup: Res<Suppression>,
+    water: Res<crate::surface::WaterLine>,
     time: Res<Time>,
     graphics: Res<Graphics>,
     daylight: Res<Daylight>,
@@ -219,11 +221,18 @@ fn sync(
             *slot = Vec4::new(uv.x, uv.y, radius / size.y, power);
         }
     }
+    let line = std::array::from_fn(|i| {
+        let at = |k: usize| {
+            let l = water.at(cam.x + size.x * (k as f32 / (LINE - 1) as f32 - 0.5));
+            [l.x, l.y].map(|y| 0.5 - (y - cam.y) / size.y)
+        };
+        let ([a, b], [c, d]) = (at(i * 2), at(i * 2 + 1));
+        Vec4::new(a, b, c, d)
+    });
     let (shadows, highlights) = mood(Place::of(sim.0.map.seed));
     for mut s in &mut settings {
-        (s.shadows, s.highlights, s.haze) = (shadows, highlights, haze);
+        (s.shadows, s.highlights, s.haze, s.line) = (shadows, highlights, haze, line);
         s.cinematic = (*graphics == Graphics::Ultra) as u8 as f32;
-        s.whiteout = fx.whiteout;
         s.sun = to_uv(sun);
         s.aspect = size.x / size.y;
         s.heat = heat;
@@ -239,5 +248,6 @@ fn sync(
         s.night = daylight.night;
         s.dawn = daylight.dawn;
         s.arrive = fx.arrive;
+        s.film = fx.film;
     }
 }

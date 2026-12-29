@@ -12,11 +12,14 @@ const ROOKIE_RANKS: std::ops::RangeInclusive<u16> = 1..=3;
 /// What one bot remembers between ticks.
 #[derive(Clone, Debug, Default)]
 pub struct Brain {
+    /// Its part in the plan of the whole team. See `wits`.
+    pub(crate) mood: crate::wits::Mood,
+    pub(crate) trade: crate::roles::Trade,
     /// What its squad wants from it. See `squads`.
     pub(crate) job: Job,
     /// Seconds at the place of the job.
     pub(crate) in_place: f32,
-    target: Option<PlayerId>,
+    pub(crate) target: Option<PlayerId>,
     /// An enemy in view that has not caught the eye yet, and how much it has, 0..1.
     noticing: Option<PlayerId>,
     notice: f32,
@@ -24,11 +27,11 @@ pub struct Brain {
     seen_for: f32,
     reaction: f32,
     /// Radians off the target. Shrinks while the bot keeps the same target.
-    aim_error: f32,
+    pub(crate) aim_error: f32,
     /// How much of the recoil the bot pulls down, 0..1.
     recoil_control: f32,
     burst: f32,
-    pause: f32,
+    pub(crate) pause: f32,
     crouch: bool,
     strafe: i8,
     strafe_for: f32,
@@ -39,9 +42,9 @@ pub struct Brain {
     gaze: f32,
     gaze_for: f32,
     progress_x: f32,
-    stuck_for: f32,
+    pub(crate) stuck_for: f32,
     /// Seconds left walking away from a spot the bot could not get past.
-    detour_for: f32,
+    pub(crate) detour_for: f32,
     detour_dir: i8,
     /// How often it had to back off lately.
     balked: f32,
@@ -56,6 +59,7 @@ pub struct Brain {
     prone_for: f32,
     /// Seconds since something over this bot began to give way.
     alarm: f32,
+    pub(crate) sapper: crate::sappers::Sapper,
 }
 
 /// A grenade on its way out of the hand.
@@ -83,10 +87,14 @@ impl Brain {
 pub fn think(world: &mut World) {
     let World { soldiers, bot_brains, .. } = world;
     bot_brains.retain(|id, _| soldiers.iter().any(|s| s.id == *id));
+    crate::wits::update(world);
     squads::update(world);
+    let own_plans = !world.scripted();
+    crate::sappers::plan(world);
     // Who is down, and where: helpers walk up to them as they are dragged.
     let down: Vec<(PlayerId, Vec2)> = world.soldiers.iter().filter(|s| !s.alive).map(|s| (s.id, s.pos)).collect();
-    let World { soldiers, map, smokes, strikes, rng, bounds, tick, bot_brains, emplacements, grenades, train, .. } = world;
+    let senses = crate::weather::Senses::of(world);
+    let World { soldiers, map, smokes, rng, bounds, tick, bot_brains, emplacements, grenades, .. } = world;
     for i in 0..soldiers.len() {
         if !soldiers[i].is_bot {
             continue;
@@ -97,22 +105,27 @@ pub fn think(world: &mut World) {
             continue;
         }
         if (*tick + soldiers[i].id as u64 * 5).is_multiple_of(SCAN_TICKS) {
-            scan(soldiers, map, smokes, rng, i, brain);
+            scan(soldiers, map, smokes, &senses, rng, i, brain);
         }
         let at = soldiers[i].pos;
-        // Out of a house that creaks, away from a chimney that leans, from where a stray shell comes down and from
-        // a grenade at the feet.
-        let shell = || strikes.iter().find(|s| s.caller.is_none() && s.pos.distance(at) < crate::artillery::STRAY_RADIUS + 60.0).map(|s| s.pos.x);
+        // Out of a house that creaks, away from a chimney that leans and from a grenade at the feet.
         let frag = || grenades.iter().find(|g| g.kind == GrenadeKind::Frag && g.weapon.is_none() && g.team != soldiers[i].team && g.fuse < 1.7 && g.pos.distance(at) < 170.0).map(|g| g.pos.x);
-        let flee = map.flee(at).or_else(|| shell().or_else(frag).map(|x| if at.x < x { -1.0 } else { 1.0 }));
-        let post = brain.job.man.map(|m| emplacements[m as usize].pos(map));
+        let flee = map.flee(at).or_else(|| frag().map(|x| if at.x < x { -1.0 } else { 1.0 }));
+        let post = brain.job.man.and_then(|m| emplacements.get(m as usize)).map(|e| e.pos(map));
         let mut input = think_one(soldiers, map, rng, *bounds, i, brain, flee, &down, post);
-        let track = (at.y - crate::train::RAIL).abs() < 8.0 && soldiers[i].grounded && map.on_track(at.x);
-        if track && train.is_some_and(|t| t.threatens(map, at.x)) {
-            input = Input { aim: input.aim, crouch: true, jump: !soldiers[i].prev_input.jump, ..Input::default() };
+        soldiers[i].cue = if flee.is_none() { crate::roles::act(soldiers, map, i, brain, &mut input) } else { 0.0 };
+        if own_plans {
+            let calm = flee.is_none();
+            crate::wits::human(&soldiers[i], map, *tick, brain, &mut input, calm);
         }
         soldiers[i].input = input;
     }
+    crate::sappers::work(world);
+}
+
+/// A player who is new to the game, or who asked for an easy battle.
+pub(crate) fn rookie(s: &Soldier, easy: bool) -> bool {
+    !s.is_bot && (easy || ROOKIE_RANKS.contains(&s.rank))
 }
 
 fn torso(s: &Soldier) -> Vec2 {
@@ -121,15 +134,16 @@ fn torso(s: &Soldier) -> Vec2 {
 
 /// Finds an enemy the way a person does: in front and in the open at once, far off, crouched or from the corner of
 /// the eye only after a while, behind the back only by ear. A flashed bot sees nobody, and nobody sees through smoke.
-fn scan(soldiers: &[Soldier], map: &Map, smokes: &[crate::Smoke], rng: &mut fastrand::Rng, i: usize, b: &mut Brain) {
+fn scan(soldiers: &[Soldier], map: &Map, smokes: &[crate::Smoke], senses: &crate::weather::Senses, rng: &mut fastrand::Rng, i: usize, b: &mut Brain) {
     let me = &soldiers[i];
     let eye = me.shoulder();
+    let ears = senses.hearing(map, eye.x);
     let sees = |p: Vec2| me.flashed < 0.5 && map.line_of_sight(eye, p) && !grenades::smoke_blocks(smokes, eye, p);
     let mut enemies: Vec<(f32, &Soldier)> = soldiers
         .iter()
         .filter(|s| s.alive && s.team != me.team)
         .map(|s| (s.pos.distance(me.pos), s))
-        .filter(|(d, s)| *d < SIGHT_RANGE && ((s.pos.x - me.pos.x) * me.facing > 0.0 || *d < 170.0 || (s.input.fire && *d < if quiet(s) { HEARD_QUIET } else { HEARD }) || b.target == Some(s.id)))
+        .filter(|(d, s)| *d < SIGHT_RANGE * senses.sight(map, eye, s.pos) && ((s.pos.x - me.pos.x) * me.facing > 0.0 || *d < 170.0 || (s.input.fire && *d < ears * if quiet(s) { HEARD_QUIET } else { HEARD }) || b.target == Some(s.id)))
         .collect();
     enemies.sort_by(|a, b| a.0.total_cmp(&b.0));
     let seen = enemies.iter().find_map(|&(d, e)| {
@@ -153,17 +167,23 @@ fn scan(soldiers: &[Soldier], map: &Map, smokes: &[crate::Smoke], rng: &mut fast
         let small = if e.prone || head_only { 0.5 } else if e.crouching { 0.75 } else { 1.0 };
         let called = if b.job.watch.is_some_and(|w| (w.x - e.pos.x).abs() < 260.0) { 2.0 } else { 1.0 };
         let loud = if e.input.fire && !quiet(e) { 2.5 } else { 1.0 };
-        b.notice += SCAN_TICKS as f32 * DT * still * small * called * loud / (0.06 + 0.75 * (d / SIGHT_RANGE).powi(2));
+        b.notice += SCAN_TICKS as f32 * DT * still * small * called * loud / (0.06 + 0.75 * (d / (SIGHT_RANGE * senses.sight(map, eye, e.pos))).powi(2));
         if b.notice < 1.0 {
             return;
         }
         b.target = Some(e.id);
         b.seen_for = 0.0;
-        // New players get a slower, looser bot, so their first fights can be won.
-        let rookie = !e.is_bot && ROOKIE_RANKS.contains(&e.rank);
-        let (slow, loose) = if rookie { (0.3, 2.0) } else { (0.0, 1.0) };
-        b.reaction = 0.22 + rng.f32() * 0.2 + slow;
-        b.aim_error = (0.04 + rng.f32() * 0.1) * loose * if rng.bool() { 1.0 } else { -1.0 };
+        // New players get a slower, looser bot, so their first fights can be won. Their mates get a little of that.
+        let (slow, loose) = if rookie(e, senses.easy) {
+            (0.3, 2.0)
+        } else if soldiers.iter().any(|s| s.team == e.team && rookie(s, senses.easy)) {
+            (0.1, 1.4)
+        } else {
+            (0.0, 1.0)
+        };
+        let own = crate::wits::temper(me.id, map.seed);
+        b.reaction = (0.22 + rng.f32() * 0.2) * own.slow + slow;
+        b.aim_error = (0.04 + rng.f32() * 0.1) * loose * own.loose * if rng.bool() { 1.0 } else { -1.0 };
         b.recoil_control = 0.4 + rng.f32() * 0.4;
         b.aim_head = rng.f32() < 0.25;
     }
@@ -216,7 +236,7 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
     match flee {
         Some(dir) => {
             b.alarm += DT;
-            if b.alarm > 0.25 + (me.id % 4) as f32 * 0.2 {
+            if b.alarm > 0.25 + (me.place() % 4) as f32 * 0.2 {
                 (input.move_x, input.sprint, input.crouch, input.prone, input.fire) = (dir as i8, true, false, false, false);
                 input.aim = me.shoulder() + Vec2::new(dir * 200.0, 0.0);
             }
@@ -235,7 +255,8 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
         let hits = |h: f32, far: f32| map.raycast(me.pos + Vec2::Y * h, me.pos + Vec2::new(input.move_x as f32 * far, h)).is_some();
         // A low roof ahead, like the mouth of a dugout: duck. If that was no way in, over it, from a step farther back.
         let roof = hits(34.0, 30.0) && !hits(14.0, 40.0) && !hits(24.0, 40.0);
-        let over = b.balked > 0.4 && me.grounded && [14.0, 34.0, 43.0].iter().any(|&h| hits(h, 60.0));
+        let upstairs = map.backdrops.iter().any(|(lo, hi)| me.pos.x > lo.x && me.pos.x < hi.x && me.pos.y > lo.y + 60.0);
+        let over = b.balked > 0.4 && me.grounded && !upstairs && [14.0, 34.0, 43.0].iter().any(|&h| hits(h, 60.0));
         // Knee and chest: a crate on a slope can hang over the knee.
         let blocked = hits(14.0, 30.0) || (hits(34.0, 30.0) && !roof);
         if me.grounded && !blocked && !over && (roof || hits(43.0, 34.0) || (me.crouching && map.raycast(me.pos + Vec2::Y * 20.0, me.pos + Vec2::Y * 50.0).is_some())) {
@@ -337,7 +358,9 @@ fn carry_out(me: &Soldier, map: &Map, rng: &mut fastrand::Rng, b: &mut Brain, ta
     let threat = target.is_some() || b.job.suppress.is_some();
     if b.job.low {
         b.peek_for -= DT;
-        if b.peek_for <= 0.0 {
+        if let Some(up) = b.job.volley {
+            b.up = up;
+        } else if b.peek_for <= 0.0 {
             b.up = !b.up && me.pinned < 1.0;
             b.peek_for = match (b.up, threat) {
                 (true, true) => 1.3 + rng.f32() * 1.6,
@@ -395,16 +418,15 @@ fn help_up(me: &Soldier, map: &Map, b: &mut Brain, target: Option<&Soldier>, bod
     input.crouch = input.move_x == 0;
 }
 
-/// At a FOB gun: fires at who it sees, sprays where the enemy was seen last, and lobs shells on what is far off.
+/// At a fixed gun: fires at who it sees, sprays where the enemy was seen last.
 fn man_the_gun(me: &Soldier, target: Option<&Soldier>, rng: &mut fastrand::Rng, b: &mut Brain, input: &mut Input, flee: bool) {
     let close = target.is_some_and(|t| t.pos.distance(me.pos) < 170.0);
     if b.job.man.is_none() || b.job.help.is_some() || close || flee {
         input.use_key = !me.prev_input.use_key;
         return;
     }
-    let mortar = me.held().kind == WeaponKind::Mortar;
     let point = b.job.suppress.or(b.job.watch);
-    if let (Some(t), false) = (target, mortar) {
+    if let Some(t) = target {
         fight(me, t, rng, b, input);
         input.crouch = false;
     } else if let Some(p) = point {
@@ -414,9 +436,8 @@ fn man_the_gun(me: &Soldier, target: Option<&Soldier>, rng: &mut fastrand::Rng, 
             b.strafe_for = 0.8 + rng.f32() * 1.2;
             b.gaze = rng.f32() - 0.5;
         }
-        let spread = if mortar { Vec2::new(b.gaze * 420.0, 0.0) } else { Vec2::new(0.0, b.gaze * 60.0) };
-        input.aim = p + spread;
-        input.fire = if mortar { b.job.watch.is_some() && b.in_place > 1.0 } else { b.job.suppress.is_some() && b.gaze > -0.2 };
+        input.aim = p + Vec2::new(0.0, b.gaze * 60.0);
+        input.fire = b.job.suppress.is_some() && b.gaze > 0.1;
     }
     b.in_place += DT;
     input.move_x = 0;
@@ -428,7 +449,7 @@ fn toss(me: &Soldier, map: &Map, b: &mut Brain, input: &mut Input) {
         && b.throw.is_none()
         && me.grounded
         && !me.on_stairs
-        && grenades::path(map, me.shoulder(), grenades::launch(map, me.shoulder(), at)).iter().any(|p| (p.x - at.x).abs() < 45.0 && (p.y - at.y).abs() < 70.0)
+        && grenades::path(map, me.shoulder(), grenades::launch(map, me.shoulder(), at), 0.0).iter().any(|p| (p.x - at.x).abs() < 45.0 && (p.y - at.y).abs() < 70.0)
     {
         b.throw = Some(Throw { kind, to: at, at: 0.0 });
     }
@@ -445,7 +466,7 @@ fn toss(me: &Soldier, map: &Map, b: &mut Brain, input: &mut Input) {
     t.at += DT;
 }
 
-fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, input: &mut Input) {
+pub(crate) fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, input: &mut Input) {
     let stats = me.held().kind.stats();
     let shoulder = me.shoulder();
     let mut point = if b.aim_head { t.head_center() } else { torso(t) };
@@ -488,11 +509,11 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
 
     let keep = match me.held().kind {
         WeaponKind::Sniper => 900.0,
-        WeaponKind::Dmr | WeaponKind::Rocket | WeaponKind::Mortar => 700.0,
+        WeaponKind::Dmr | WeaponKind::Rocket => 700.0,
         WeaponKind::Rifle | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Lmg | WeaponKind::Minigun | WeaponKind::GrenadeLauncher => 550.0,
         WeaponKind::Smg | WeaponKind::Vector | WeaponKind::Revolver => 350.0,
         WeaponKind::Pistol | WeaponKind::MachinePistol => 300.0,
-        WeaponKind::Shotgun | WeaponKind::SawnOff => 160.0,
+        WeaponKind::Shotgun | WeaponKind::SawnOff | WeaponKind::Tools => 160.0,
     };
     b.strafe_for -= DT;
     if b.strafe_for <= 0.0 {
@@ -636,7 +657,7 @@ fn lob(map: &Map, from: Vec2, head: Vec2, speed: f32) -> Option<Vec2> {
 }
 
 /// One tick of the way to a place, over stairs and ladders when it is on another floor.
-fn travel(me: &Soldier, map: &Map, b: &Brain, goal: Vec2, input: &mut Input) {
+pub(crate) fn travel(me: &Soldier, map: &Map, b: &Brain, goal: Vec2, input: &mut Input) {
     let dx = goal.x - me.pos.x;
     input.move_x = if dx.abs() > 12.0 { dx.signum() as i8 } else { 0 };
     if b.target.is_none() && b.job.watch.is_none_or(|w| (w.x - me.pos.x) * dx > 0.0 || dx.abs() > 200.0 && b.job.run) && dx.abs() > 40.0 {
@@ -667,7 +688,8 @@ fn travel(me: &Soldier, map: &Map, b: &Brain, goal: Vec2, input: &mut Input) {
         let ladder = || map.ladders.iter().filter(|l| (l.foot.y - me.pos.y).abs() < 40.0 && l.top > me.pos.y + 90.0 && (l.foot.x - goal.x).abs() < 420.0).map(|l| l.foot).min_by(near);
         if let Some(foot) = stairs.or_else(ladder) {
             let to = foot.x - me.pos.x;
-            input.move_x = if to.abs() < 10.0 { 0 } else { to.signum() as i8 };
+            // The stairs start at the wall, where no body fits: from as near as he gets.
+            input.move_x = if to.abs() < 20.0 { 0 } else { to.signum() as i8 };
             // A fresh press steps onto them.
             input.jump = input.move_x == 0 && !me.prev_input.jump;
         }
@@ -679,7 +701,7 @@ fn travel(me: &Soldier, map: &Map, b: &Brain, goal: Vec2, input: &mut Input) {
         input.jump = true;
     } else if goal.y < me.pos.y - 60.0
         && let Some((lo, hi)) = map.backdrops.iter().find(|(lo, hi)| me.pos.x > lo.x && me.pos.x < hi.x && me.pos.y > lo.y + 60.0)
-        && (b.balked > 0.4 || (goal.x > lo.x - 40.0 && goal.x < hi.x + 40.0))
+        && (b.balked > 0.4 || map.buildings.iter().any(|h| h.backdrop.0 == *lo) || (goal.x > lo.x - 40.0 && goal.x < hi.x + 40.0))
         && let Some(st) = map.stairs.iter().filter(|st| (st.top.y - me.pos.y).abs() < 30.0 && st.foot.y < me.pos.y - 60.0 && st.top.x > lo.x && st.top.x < hi.x).min_by(|a, c| (a.top.x - me.pos.x).abs().total_cmp(&(c.top.x - me.pos.x).abs()))
     {
         // Down through the house.
@@ -706,7 +728,7 @@ mod tests {
 
     #[test]
     fn bot_aims_at_visible_enemy_and_fires() {
-        let mut world = World::new(7);
+        let mut world = World::new(5);
         let bot = world.add_player("bot", true);
         let enemy = world.add_player("enemy", false);
         let mut x = 600.0;
@@ -762,4 +784,43 @@ mod tests {
         assert!(world.soldier(bot).unwrap().pos.x > start + 200.0);
     }
 
+    /// Seconds a bot needs from one place to the other.
+    fn walk(world: &mut World, id: PlayerId, to: Vec2, most: f32) -> Option<f32> {
+        let mut b = Brain { job: Job { to, run: true, ..Job::default() }, ..Brain::default() };
+        let i = world.soldiers.iter().position(|s| s.id == id).unwrap();
+        for tick in 0..(most / DT) as u32 {
+            let me = &world.soldiers[i];
+            if (me.pos - to).abs().cmplt(Vec2::new(20.0, 45.0)).all() && !me.on_stairs && me.grounded {
+                return Some(tick as f32 * DT);
+            }
+            let input = think_one(&world.soldiers, &world.map, &mut world.rng, world.bounds, i, &mut b, None, &[], None);
+            world.soldiers[i].input = input;
+            crate::movement::step(world);
+            world.tick += 1;
+        }
+        None
+    }
+
+    #[test]
+    fn a_bot_finds_the_way_to_every_floor_of_a_house_and_back_to_the_trench() {
+        let mut lost = Vec::new();
+        for seed in 1001..1005 {
+            let mut world = World::new(seed);
+            let bot = world.add_player("bot", true);
+            for h in world.map.buildings.clone() {
+                let middle = world.map.width * 0.5;
+                let line = world.map.fobs.iter().copied().min_by(|a, b| (a.x - h.backdrop.0.x).abs().total_cmp(&(b.x - h.backdrop.0.x).abs())).unwrap();
+                for &y in &h.levels[1..h.storeys as usize] {
+                    let window = Vec2::new(if h.backdrop.0.x < middle { h.backdrop.1.x - 26.0 } else { h.backdrop.0.x + 26.0 }, y);
+                    place(&mut world, bot, line.x);
+                    let up = walk(&mut world, bot, window, 40.0);
+                    let down = up.and_then(|_| walk(&mut world, bot, line, 40.0));
+                    if down.is_none() {
+                        lost.push((seed, window));
+                    }
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{lost:?}");
+    }
 }

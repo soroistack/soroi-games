@@ -5,15 +5,17 @@ use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
-use kickback_sim::map::{Building, Map, Material, Part, Platform, Wreck, WreckKind};
+use bevy::tasks::{IoTaskPool, Task, block_on};
+use kickback_sim::map::{Building, Map, Material, Part, Platform, Wreck, WRECK, cover_seed};
 
 use kickback_sim::collapse::Stage;
+use std::sync::Arc;
 
 use crate::{
     Sim,
     camera::MainCamera,
     lighting::{PropMaterial, SceneLights, WritesDepth},
-    weather::{Biomes, Daylight},
+    weather::{Biomes, Daylight, SHADED},
     z,
 };
 
@@ -58,15 +60,15 @@ impl Plugin for TerrainPlugin {
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 struct TerrainMaterial {
-    /// How wet the outside surfaces are in each biome, 0..1. Then x: seconds, for running water.
+    /// Seconds, for running water.
     #[uniform(0)]
-    wet: [Vec4; 2],
+    clock: Vec4,
     /// Feet of the soldiers nearest the camera: x, y, x speed. Grass bends away from them.
     #[uniform(1)]
     feet: [Vec4; FEET],
     /// See `Biomes`.
     #[uniform(2)]
-    biome: [Vec4; 6],
+    biome: [Vec4; SHADED],
     /// The brightest lights near the camera, two per light: (x, y, radius, 0) and the colour. Last the colour of the sun.
     #[uniform(3)]
     lights: [Vec4; RELIEF_LIGHTS * 2 + 1],
@@ -101,7 +103,7 @@ fn rebuild_terrain(
     sim: Res<Sim>,
     mut built: Local<Option<(u64, u32)>>,
     mut live: Local<Option<[Handle<Mesh>; 5]>>,
-    (mut stale, mut turn): (Local<usize>, Local<usize>),
+    (mut stale, mut jobs): (Local<bool>, Local<Vec<(usize, Task<Mesh>)>>),
     old: Query<Entity, With<Terrain>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
@@ -110,19 +112,27 @@ fn rebuild_terrain(
     let map = &sim.0.map;
     let key = (map.seed, map.revision);
     // A hit changes the ground, the crates and the walls of fallen houses. Writing into the meshes in place avoids
-    // a frame without terrain. So the meshes stay in the main world too. One mesh a frame, or a big blast would stutter.
+    // a frame without terrain. So the meshes stay in the main world too. Other threads build them, or a falling house
+    // would stutter. Not the pool of the music: a new song keeps that one busy for seconds.
     if let (Some((seed, revision)), Some(live)) = (*built, live.as_ref())
         && seed == map.seed
     {
         if revision != map.revision {
             *built = Some(key);
-            *stale = live.len();
+            *stale = true;
         }
-        if *stale > 0 {
-            *stale -= 1;
-            *turn = (*turn + 1) % live.len();
-            if let Some(mut mesh) = meshes.get_mut(&live[*turn]) {
-                *mesh = MESHES[*turn](map);
+        if *stale && jobs.is_empty() {
+            *stale = false;
+            let map = Arc::new(map.clone());
+            jobs.extend(MESHES.into_iter().enumerate().map(|(k, build)| {
+                let map = map.clone();
+                (k, IoTaskPool::get().spawn(async move { build(&map) }))
+            }));
+        }
+        if let Some(done) = jobs.iter().position(|j| j.1.is_finished()) {
+            let (k, job) = jobs.swap_remove(done);
+            if let Some(mut mesh) = meshes.get_mut(&live[k]) {
+                *mesh = block_on(job);
             }
         }
         return;
@@ -131,11 +141,12 @@ fn rebuild_terrain(
     for e in &old {
         commands.entity(e).despawn();
     }
-    let material = materials.add(TerrainMaterial { wet: [Vec4::ZERO; 2], feet: [Vec4::ZERO; FEET], biome: [Vec4::ZERO; 6], lights: [Vec4::ZERO; RELIEF_LIGHTS * 2 + 1] });
+    let material = materials.add(TerrainMaterial { clock: Vec4::ZERO, feet: [Vec4::ZERO; FEET], biome: [Vec4::ZERO; SHADED], lights: [Vec4::ZERO; RELIEF_LIGHTS * 2 + 1] });
     let prop = props.add(PropMaterial { base: ColorMaterial::default(), extension: WritesDepth {} });
     let [ground, front, crates, back, stairs] = MESHES.map(|build| meshes.add(build(map)));
     *live = Some([ground.clone(), front.clone(), crates.clone(), back.clone(), stairs.clone()]);
-    *stale = 0;
+    *stale = false;
+    jobs.clear();
     commands.spawn((
         Terrain,
         Mesh2d(stairs),
@@ -174,26 +185,10 @@ fn rebuild_terrain(
 #[derive(Resource, Default)]
 pub struct Wet(pub f32);
 
-/// Surfaces get wet over some seconds of rain and dry slower after it, in each biome on its own. The first frame
-/// starts at the current rain.
-fn soak(
-    time: Res<Time>,
-    sim: Res<Sim>,
-    biomes: Res<Biomes>,
-    camera: Single<&Transform, With<MainCamera>>,
-    mut soaked: Local<Option<Vec4>>,
-    mut wet: ResMut<Wet>,
-    mut materials: ResMut<Assets<TerrainMaterial>>,
-) {
-    let rain = biomes[4] * Vec4::new(1.0, 0.0, 0.0, 1.0);
-    let soaked = soaked.get_or_insert(rain);
-    for k in 0..4 {
-        let rate = if rain[k] > soaked[k] { 0.12 } else { 0.03 };
-        soaked[k] += (rain[k] - soaked[k]) * (rate * time.delta_secs()).min(1.0);
-    }
-    wet.0 = Vec4::from_array(kickback_sim::biome::weights(&sim.0.map, camera.translation.x)).dot(*soaked);
+fn soak(time: Res<Time>, biomes: Res<Biomes>, camera: Single<&Transform, With<MainCamera>>, mut wet: ResMut<Wet>, mut materials: ResMut<Assets<TerrainMaterial>>) {
+    wet.0 = biomes.ground(camera.translation.x).wet;
     for (_, m) in materials.iter_mut() {
-        m.wet = [*soaked, Vec4::new(time.elapsed_secs_wrapped(), 0.0, 0.0, 0.0)];
+        m.clock = Vec4::new(time.elapsed_secs_wrapped(), 0.0, 0.0, 0.0);
         m.biome = biomes.0;
     }
 }
@@ -363,13 +358,9 @@ fn front_mesh(map: &Map) -> Mesh {
     mesh
 }
 
-fn cover_seed(min: Vec2) -> u32 {
-    (min.x.to_bits() ^ min.y.to_bits().rotate_left(7)).wrapping_mul(2654435761)
-}
-
 /// Two of three covers are walls of sandbags, the others are crates.
 pub(crate) fn sandbags((min, _): (Vec2, Vec2)) -> bool {
-    (cover_seed(min) >> 8) % 3 > 0
+    kickback_sim::map::bags(min)
 }
 
 /// Rows of sandbags, the upper ones shorter. What a blast left of them has a torn bag on top.
@@ -420,8 +411,9 @@ fn crate_mesh(map: &Map) -> Mesh {
         }
         // Snow settles on what stands still in the winter land.
         let snow = kickback_sim::biome::weights(map, (min.x + max.x) * 0.5)[kickback_sim::biome::Biome::Winter as usize];
-        if snow > 0.4 {
-            let inset = if sandbags((min, max)) { 9.0 } else { 0.0 };
+        // Where winter gives way the caps get narrower.
+        if snow > 0.2 {
+            let inset = if sandbags((min, max)) { 9.0 } else { 0.0 } + 0.4 * (1.0 - snow) * (max.x - min.x);
             paint_snow(min.x + inset, max.x - inset, max.y, seed, &mut quad);
         }
     }
@@ -532,11 +524,11 @@ pub(crate) fn stroke(a: Vec2, b: Vec2, w: f32) -> [Vec2; 4] {
     [a - side, b - side, b + side, a + side]
 }
 
-/// A burnt-out vehicle, rusty with soot over the openings.
+/// A burnt-out car, rusty with soot over the openings.
 fn paint_wreck(w: &Wreck, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4])) {
     let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
     let mut rng = fastrand::Rng::with_seed(w.foot.x.to_bits() as u64);
-    let long = w.kind.size().x;
+    let long = WRECK.x;
     let at = |x: f32, y: f32| w.foot + Vec2::new(if w.facing > 0.0 { x } else { long - x }, y);
     // Four corners as pairs from the lower to the upper edge, each edge with its own colour.
     let mut plate = |low: [(f32, f32); 2], high: [(f32, f32); 2], a: Vec4, b: Vec4| {
@@ -551,70 +543,35 @@ fn paint_wreck(w: &Wreck, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4])) {
         }
     };
     plate([(-8.0, -3.0), (long + 8.0, -3.0)], [(-2.0, 5.0), (long + 2.0, 5.0)], Vec4::new(0.0, 0.0, 0.0, 0.5), Vec4::ZERO);
-    match w.kind {
-        WreckKind::Car => {
-            let (low, high, edge) = (srgb(0.1, 0.075, 0.065), srgb(0.21, 0.155, 0.13), srgb(0.38, 0.28, 0.22));
-            // Body from the tail to the nose, charred round the cabin and rusty at both ends. Then the cabin with
-            // its empty windows.
-            let rust = srgb(0.36, 0.2, 0.125);
-            let top = |x: f32| if x < 28.0 { 25.0 + (x - 2.0) / 13.0 } else { 27.0 - (x - 80.0).max(0.0) / 6.0 };
-            for k in 0..18 {
-                let (a, b) = (2.0 + k as f32 * 6.0, 8.0 + k as f32 * 6.0);
-                let far = (((a - 50.0).abs() - 16.0) / 40.0 + rng.f32() * 0.5 - 0.25).clamp(0.0, 1.0);
-                plate([(a, 6.0), (b, 6.0)], [(a, top(a)), (b, top(b))], low, high.lerp(rust, far));
-                plate([(a, top(a) - 1.3), (b, top(b) - 1.3)], [(a, top(a)), (b, top(b))], edge, edge);
-            }
-            plate([(14.0, 27.0), (80.0, 27.0)], [(28.0, 40.0), (66.0, 40.0)], low, high);
-            plate([(19.0, 27.5), (44.0, 27.5)], [(30.0, 37.5), (44.0, 37.5)], black, black);
-            plate([(48.0, 27.5), (75.0, 27.5)], [(48.0, 37.5), (65.0, 37.5)], black, black);
-            plate([(28.0, 39.0), (66.0, 39.0)], [(28.0, 40.5), (66.0, 40.5)], edge, edge);
-            for x in [46.0, 74.0, 22.0] {
-                plate([(x, 8.0), (x + 1.0, 8.0)], [(x, 27.0), (x + 1.0, 27.0)], black, black);
-            }
-            // The hood hangs open.
-            plate([(80.0, 27.0), (83.0, 27.0)], [(98.0, 41.0), (101.0, 40.0)], low, edge);
-            // The tyres burnt away, so it sits on its rims.
-            for x in [22.0, 90.0] {
-                disc(&mut plate, x, 9.0, 11.5, black);
-                disc(&mut plate, x, 4.0, 6.5, rim);
-                disc(&mut plate, x, 4.0, 4.6, rubber);
-                disc(&mut plate, x, 4.0, 1.8, rim);
-            }
-        }
-        WreckKind::Tank => {
-            let (low, high, edge) = (srgb(0.13, 0.12, 0.09), srgb(0.29, 0.26, 0.18), srgb(0.45, 0.4, 0.29));
-            // Track, sprockets and road wheels.
-            plate([(16.0, -2.0), (144.0, -2.0)], [(1.0, 12.0), (159.0, 12.0)], rubber, rubber);
-            plate([(1.0, 12.0), (159.0, 12.0)], [(12.0, 24.0), (150.0, 24.0)], rubber, black);
-            for (k, x) in [14.0, 38.0, 61.0, 84.0, 107.0, 130.0, 147.0].into_iter().enumerate() {
-                let (y, r) = if k == 0 || k == 6 { (13.0, 8.0) } else { (9.0, 10.0) };
-                disc(&mut plate, x, y, r, rim);
-                disc(&mut plate, x, y, r * 0.55, rubber);
-                disc(&mut plate, x, y, r * 0.25, rim);
-            }
-            for k in 0..26 {
-                let x = 8.0 + k as f32 * 5.6;
-                plate([(x, -3.0), (x + 3.0, -3.0)], [(x, -1.0), (x + 3.0, -1.0)], black, black);
-            }
-            // Hull with a sloped nose, side skirt and a torn fender.
-            plate([(4.0, 22.0), (156.0, 22.0)], [(8.0, 40.0), (138.0, 40.0)], low, high);
-            plate([(2.0, 20.0), (120.0, 20.0)], [(2.0, 25.0), (124.0, 25.0)], low, edge);
-            plate([(8.0, 38.6), (138.0, 38.6)], [(8.0, 40.0), (138.0, 40.0)], edge, edge);
-            for x in [34.0, 70.0, 104.0] {
-                plate([(x, 26.0), (x + 1.2, 26.0)], [(x, 39.0), (x + 1.2, 39.0)], black, black);
-            }
-            // The gun hangs down, the hatch stands open.
-            plate([(98.0, 45.0), (176.0, 39.0)], [(98.0, 52.0), (176.0, 43.5)], low, high);
-            plate([(166.0, 38.0), (182.0, 36.8)], [(166.0, 46.0), (182.0, 44.8)], low, high);
-            plate([(40.0, 40.0), (108.0, 40.0)], [(48.0, 62.0), (96.0, 64.0)], low, high);
-            plate([(94.0, 42.0), (106.0, 42.0)], [(92.0, 58.0), (101.0, 56.0)], low, edge);
-            plate([(48.0, 61.0), (96.0, 62.6)], [(48.0, 62.4), (96.0, 64.0)], edge, edge);
-            plate([(58.0, 62.0), (61.0, 62.0)], [(48.0, 78.0), (51.0, 79.0)], low, edge);
-            plate([(60.0, 60.0), (80.0, 60.5)], [(62.0, 64.0), (78.0, 64.5)], black, black);
-        }
+    let (low, high, edge) = (srgb(0.1, 0.075, 0.065), srgb(0.21, 0.155, 0.13), srgb(0.38, 0.28, 0.22));
+    // Body from the tail to the nose, charred round the cabin and rusty at both ends. Then the cabin with
+    // its empty windows.
+    let rust = srgb(0.36, 0.2, 0.125);
+    let top = |x: f32| if x < 28.0 { 25.0 + (x - 2.0) / 13.0 } else { 27.0 - (x - 80.0).max(0.0) / 6.0 };
+    for k in 0..18 {
+        let (a, b) = (2.0 + k as f32 * 6.0, 8.0 + k as f32 * 6.0);
+        let far = (((a - 50.0).abs() - 16.0) / 40.0 + rng.f32() * 0.5 - 0.25).clamp(0.0, 1.0);
+        plate([(a, 6.0), (b, 6.0)], [(a, top(a)), (b, top(b))], low, high.lerp(rust, far));
+        plate([(a, top(a) - 1.3), (b, top(b) - 1.3)], [(a, top(a)), (b, top(b))], edge, edge);
+    }
+    plate([(14.0, 27.0), (80.0, 27.0)], [(28.0, 40.0), (66.0, 40.0)], low, high);
+    plate([(19.0, 27.5), (44.0, 27.5)], [(30.0, 37.5), (44.0, 37.5)], black, black);
+    plate([(48.0, 27.5), (75.0, 27.5)], [(48.0, 37.5), (65.0, 37.5)], black, black);
+    plate([(28.0, 39.0), (66.0, 39.0)], [(28.0, 40.5), (66.0, 40.5)], edge, edge);
+    for x in [46.0, 74.0, 22.0] {
+        plate([(x, 8.0), (x + 1.0, 8.0)], [(x, 27.0), (x + 1.0, 27.0)], black, black);
+    }
+    // The hood hangs open.
+    plate([(80.0, 27.0), (83.0, 27.0)], [(98.0, 41.0), (101.0, 40.0)], low, edge);
+    // The tyres burnt away, so it sits on its rims.
+    for x in [22.0, 90.0] {
+        disc(&mut plate, x, 9.0, 11.5, black);
+        disc(&mut plate, x, 4.0, 6.5, rim);
+        disc(&mut plate, x, 4.0, 4.6, rubber);
+        disc(&mut plate, x, 4.0, 1.8, rim);
     }
     // Rust and soot streaks.
-    let top = if w.kind == WreckKind::Tank { 38.0 } else { 25.0 };
+    let top = 25.0;
     for _ in 0..14 {
         let (x, len, wide) = (8.0 + rng.f32() * (long - 26.0), 5.0 + rng.f32() * 12.0, 1.5 + rng.f32() * 5.0);
         let c = if rng.bool() { srgb(0.4, 0.17, 0.07).with_w(0.45) } else { black.with_w(0.6) };
@@ -646,40 +603,7 @@ fn paint_wire(min: Vec2, max: Vec2, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4]))
     }
 }
 
-/// Piers, girders and the railing of the broken bridges.
-fn paint_bridge((min, max): (Vec2, Vec2), quad: &mut impl FnMut([Vec2; 4], Vec4)) {
-    let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
-    let (pier, lit, steel, rail) = (srgb(0.15, 0.145, 0.14), srgb(0.22, 0.21, 0.2), srgb(0.1, 0.085, 0.08), srgb(0.15, 0.13, 0.125));
-    let mid = (min.x + max.x) * 0.5;
-    for (end, side) in [(min.x, -1.0), (max.x, 1.0)] {
-        let edge = mid + side * 190.0;
-        let (a, b) = (end.min(edge), end.max(edge));
-        for x in [edge + side * 26.0, edge + side * 180.0] {
-            let block = |w: f32, y0: f32, y1: f32| [Vec2::new(x - w, y0), Vec2::new(x + w, y0), Vec2::new(x + w, y1), Vec2::new(x - w, y1)];
-            quad(block(17.0, min.y - 140.0, min.y), pier);
-            quad(block(3.0, min.y - 140.0, min.y), lit);
-            quad(block(25.0, min.y - 12.0, min.y), lit);
-        }
-        // A steel truss over the deck.
-        let panels = ((b - a) / 62.0).round().max(1.0);
-        let p = |k: f32, up: f32| Vec2::new(a + (b - a) * k / panels, max.y + up);
-        quad(stroke(p(0.0, 92.0), p(panels, 92.0), 6.0), steel);
-        for k in 0..panels as i32 {
-            let k = k as f32;
-            quad(stroke(p(k, 0.0), p(k, 92.0), 4.0), steel);
-            let (lo, hi) = if k as i32 % 2 == 0 { (0.0, 92.0) } else { (92.0, 0.0) };
-            quad(stroke(p(k, lo), p(k + 1.0, hi), 3.0), steel);
-        }
-        quad(stroke(p(panels, 0.0), p(panels, 92.0), 4.0), steel);
-        quad(stroke(p(0.0, 30.0), p(panels, 30.0), 2.4), rail);
-        // Bent bars where it broke off.
-        for (dy, len) in [(92.0, 34.0), (30.0, 22.0), (-8.0, 26.0)] {
-            quad(stroke(Vec2::new(edge, max.y + dy), Vec2::new(edge - side * len, max.y + dy - len * 0.7), 2.6), steel);
-        }
-    }
-}
-
-/// Bridge trusses, soot round the holes in the inner walls, then steel stairs on the back wall: a stringer, open treads, and a
+/// Soot round the holes in the inner walls, then steel stairs on the back wall: a stringer, open treads, and a
 /// handrail on posts. Drawn behind the soldiers and the floors, like the wall they stand against.
 fn stair_mesh(map: &Map) -> Mesh {
     let mut pos: Vec<[f32; 3]> = Vec::new();
@@ -691,9 +615,6 @@ fn stair_mesh(map: &Map) -> Mesh {
             col.push(c.to_array());
         }
     };
-    for &bridge in &map.bridges {
-        paint_bridge(bridge, &mut quad);
-    }
     let (stringer, tread, edge, rail) = (srgb(0.1, 0.1, 0.11), srgb(0.19, 0.19, 0.2), srgb(0.38, 0.38, 0.39), srgb(0.13, 0.13, 0.14));
     let band = |a: Vec2, b: Vec2, lo: f32, hi: f32| [a + Vec2::Y * lo, b + Vec2::Y * lo, b + Vec2::Y * hi, a + Vec2::Y * hi];
     let rect = |min: Vec2, max: Vec2| [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
@@ -894,7 +815,7 @@ fn terrain_mesh(map: &Map) -> Mesh {
         }
     };
     let blasts: Vec<_> = map.hits.iter().filter(|h| h.radius > 10.0).collect();
-    let dug = |p: Vec2| if blasts.iter().any(|h| p.distance(h.pos) < h.radius + 2.0) { DUG } else { -1.0 };
+    let dug = |p: Vec2| if map.cut_depth(p.x).abs() > 1.5 || blasts.iter().any(|h| p.distance(h.pos) < h.radius + 2.0) { DUG } else { -1.0 };
     for w in columns.windows(2) {
         let ((x0, h0), (x1, h1)) = (w[0], w[1]);
         let roofed = covered((x0 + x1) * 0.5);
@@ -909,7 +830,7 @@ fn terrain_mesh(map: &Map) -> Mesh {
 
     // Wrecks are the only steel that never breaks. They have their own paint, and so do fallen trees. Rooms that sag are drawn with the loose pieces.
     let sagging = |p: &Platform| matches!(p.part, Part::Room(i) if map.structure.rooms[i as usize].stage != Stage::Standing);
-    let painted = |p: &Platform| matches!(p.part, Part::Wreck(_) | Part::Tree(_) | Part::Works);
+    let painted = |p: &Platform| matches!(p.part, Part::Wreck(_) | Part::Tree(_));
     let whole = |a: Vec2, b: Vec2| shared.contains(&key(a, b));
     for (p, &(lo, hi)) in map.platforms.iter().zip(&boxes).filter(|(p, _)| !painted(p) && !sagging(p)) {
         let over = |t: f32| Vec2::new(lo.x + (hi.x - lo.x) * t, hi.y + 2.0);

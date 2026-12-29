@@ -11,7 +11,7 @@ import bevy_sprite_render::mesh2d::vertex_output::VertexOutput;
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let p = in.world_position.xy;
     var inside = 0.0;
-    for (var i = 0u; i < u32(info.y); i++) {
+    for (var i = 0u; i < min(u32(info.y), 16u); i++) {
         let r = rooms[i];
         let d = max(max(r.x - p.x, p.x - r.z), max(r.y - p.y, p.y - r.w));
         inside = max(inside, 1.0 - smoothstep(-2.0, 10.0, d));

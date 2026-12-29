@@ -2,14 +2,15 @@
 
 use std::collections::HashMap;
 
-use bevy::{prelude::*, text::LetterSpacing};
+use bevy::prelude::*;
 use kickback_sim::{Event, HitZone, PlayerId, STAND_HEIGHT, Team, World, rules};
 
-use crate::{Sim, SimEvent};
+use crate::{
+    Sim,
+    replay::Fact,
+    ui::{self, Icon},
+};
 
-const INK: Color = Color::srgb(0.93, 0.92, 0.88);
-const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
-const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.72);
 /// A soldier is about 1.8 m tall.
 const UNITS_PER_METRE: f32 = STAND_HEIGHT / 1.8;
 
@@ -17,7 +18,7 @@ pub struct HighlightsPlugin;
 
 impl Plugin for HighlightsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Highlights>().add_systems(Update, tally);
+        app.init_resource::<Highlights>().add_systems(Update, tally.run_if(not(crate::replay::filming)));
     }
 }
 
@@ -42,13 +43,14 @@ pub struct Highlights {
 /// One card: who was best at what.
 #[derive(Clone)]
 pub struct Highlight {
-    title: &'static str,
+    pub id: PlayerId,
+    pub icon: Icon,
     name: String,
     value: String,
     color: Color,
 }
 
-fn tally(mut events: MessageReader<SimEvent>, sim: Res<Sim>, mut h: ResMut<Highlights>, mut was_over: Local<(bool, bool)>) {
+fn tally(mut events: MessageReader<Fact>, sim: Res<Sim>, mut h: ResMut<Highlights>, mut was_over: Local<(bool, bool)>) {
     let w = &sim.0;
     // The break after a round ends with a new round: its count starts over, and after a match the match's too.
     let over = w.round_over_in > 0.0;
@@ -59,7 +61,7 @@ fn tally(mut events: MessageReader<SimEvent>, sim: Res<Sim>, mut h: ResMut<Highl
         }
     }
     *was_over = (over, over && rules::match_decided(w));
-    for SimEvent(event) in events.read() {
+    for Fact(event) in events.read() {
         let mut add = |id: PlayerId, f: &dyn Fn(&mut Deeds)| {
             f(h.round.entry(id).or_default());
             f(h.game.entry(id).or_default());
@@ -69,7 +71,6 @@ fn tally(mut events: MessageReader<SimEvent>, sim: Res<Sim>, mut h: ResMut<Highl
             Event::Killed { victim, killer, weapon, zone, pos, .. } => {
                 add(victim, &|d| d.streak = 0);
                 let Some(by) = killer.filter(|&k| k != victim) else { continue };
-                // Artillery kills have no weapon, and the spectator who called it stands nowhere.
                 let far = w.soldier(by).filter(|_| weapon.is_some()).map_or(0.0, |s| s.pos.distance(pos));
                 add(by, &|d| {
                     d.kills += 1;
@@ -96,51 +97,41 @@ fn plural(n: f32, one: &str) -> String {
 
 /// The best player at each thing in this round, or in the whole match. Players who left are skipped.
 pub fn best(world: &World, h: &Highlights, game: bool, color: impl Fn(Team) -> Color) -> Vec<Highlight> {
-    type Pick = (&'static str, fn(&Deeds) -> f32, fn(f32) -> String);
+    type Pick = (Icon, fn(&Deeds) -> f32, fn(f32) -> String);
     let picks: [Pick; 7] = [
-        ("MOST KILLS", |d| d.kills as f32, |v| plural(v, "KILL")),
-        ("SHARPSHOOTER", |d| d.headshots as f32, |v| plural(v, "HEADSHOT")),
-        ("HEAVY HITTER", |d| d.damage, |v| format!("{v:.0} DAMAGE")),
-        ("LONGEST KILL", |d| d.longest / UNITS_PER_METRE, |v| format!("{v:.0} M")),
-        ("ON A ROLL", |d| if d.best_streak >= 3 { d.best_streak as f32 } else { 0.0 }, |v| format!("{v:.0} IN A ROW")),
-        ("FOB TAKER", |d| d.captures as f32, |v| plural(v, "CAPTURE")),
-        ("SUPPRESSOR", |d| d.pinned as f32, |v| format!("{v:.0} PINNED")),
+        (Icon::Skull, |d| d.kills as f32, |v| plural(v, "KILL")),
+        (Icon::Aim, |d| d.headshots as f32, |v| plural(v, "HEADSHOT")),
+        (Icon::Bullet, |d| d.damage, |v| format!("{v:.0} DAMAGE")),
+        (Icon::Eye, |d| d.longest / UNITS_PER_METRE, |v| format!("{v:.0} M SHOT")),
+        (Icon::Spree, |d| if d.best_streak >= 3 { d.best_streak as f32 } else { 0.0 }, |v| format!("{v:.0} IN A ROW")),
+        (Icon::Flag, |d| d.captures as f32, |v| plural(v, "CAPTURE")),
+        (Icon::Danger, |d| d.pinned as f32, |v| format!("{v:.0} PINNED")),
     ];
     let deeds = if game { &h.game } else { &h.round };
     picks
         .iter()
-        .filter_map(|&(title, value, show)| {
+        .filter_map(|&(icon, value, show)| {
             let (s, v) = world
                 .soldiers
                 .iter()
                 .filter_map(|s| deeds.get(&s.id).map(|d| (s, value(d))))
                 .filter(|&(_, v)| v >= 1.0)
                 .max_by(|a, b| a.1.total_cmp(&b.1))?;
-            Some(Highlight { title, name: s.name.clone(), value: show(v), color: color(s.team) })
+            Some(Highlight { id: s.id, icon, name: s.name.clone(), value: show(v), color: color(s.team) })
         })
         .collect()
 }
 
+/// Medal plates: the picture in the team's colour, who it was and how much.
 pub fn cards(p: &mut ChildSpawnerCommands, list: &[Highlight]) {
-    p.spawn(Node { flex_wrap: FlexWrap::Wrap, justify_content: JustifyContent::Center, column_gap: px(10), row_gap: px(10), max_width: px(1120), ..default() }).with_children(|p| {
+    p.spawn(Node { flex_wrap: FlexWrap::Wrap, justify_content: JustifyContent::Center, column_gap: px(10), row_gap: px(10), max_width: px(1160), ..default() }).with_children(|p| {
         for h in list {
-            p.spawn((
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    align_items: AlignItems::Center,
-                    min_width: px(150),
-                    padding: UiRect::new(px(16), px(16), px(8), px(10)),
-                    border: UiRect::top(px(2)),
-                    row_gap: px(2),
-                    ..default()
-                },
-                BackgroundColor(PANEL),
-                BorderColor::all(h.color),
-            ))
-            .with_children(|p| {
-                p.spawn((Text::new(h.title), crate::ui_font(10.0), TextColor(h.color), LetterSpacing::Px(2.4)));
-                p.spawn((Text::new(h.name.clone()), crate::ui_font(18.0), TextColor(INK)));
-                p.spawn((Text::new(h.value.clone()), crate::ui_font(11.0), TextColor(DIM), LetterSpacing::Px(1.8)));
+            p.spawn((Node { align_items: AlignItems::Center, column_gap: px(12), padding: UiRect::new(px(8), px(20), px(8), px(8)), ..default() }, ui::plate(ui::PANEL))).with_children(|p| {
+                p.spawn(ui::badge(h.icon, 44.0, h.color));
+                p.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(1), ..default() }).with_children(|p| {
+                    p.spawn((ui::text(h.name.clone(), 18.0, ui::INK), TextLayout::no_wrap()));
+                    p.spawn((ui::caps(h.value.clone(), 11.0, ui::DIM), TextLayout::no_wrap()));
+                });
             });
         }
     });

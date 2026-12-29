@@ -6,6 +6,9 @@ use crate::{DT, Event, Vec2, WeaponState, World};
 const GRAVITY: f32 = 900.0;
 pub const PICKUP_REACH: f32 = 36.0;
 pub const MAX_DROPS: usize = 12;
+/// So many lie on this much ground, or they pile up where many fall.
+const CROWD: usize = 2;
+const CROWD_REACH: f32 = 80.0;
 
 #[derive(Clone, Debug)]
 pub struct DroppedGun {
@@ -15,8 +18,10 @@ pub struct DroppedGun {
 }
 
 pub fn drop(world: &mut World, pos: Vec2, vel: Vec2, weapon: WeaponState) {
-    if world.drops.len() >= MAX_DROPS {
-        world.drops.remove(0);
+    let mut near = world.drops.iter().enumerate().filter(|(_, d)| d.pos.distance(pos) < CROWD_REACH).map(|(k, _)| k);
+    let oldest = near.next().filter(|_| near.count() + 1 >= CROWD);
+    if let Some(k) = oldest.or((world.drops.len() >= MAX_DROPS).then_some(0)) {
+        world.drops.remove(k);
     }
     world.drops.push(DroppedGun { pos, vel, weapon: WeaponState { reload_left: 0.0, cooldown: 0.0, spin: 0.0, ..weapon } });
 }
@@ -43,7 +48,7 @@ pub fn step(world: &mut World) {
     for i in 0..world.soldiers.len() {
         let s = &world.soldiers[i];
         // At a fallen teammate E revives, so their gun stays for them.
-        if !s.alive || s.mount.is_some() || crate::rules::patient_of(world, s).is_some() {
+        if !s.alive || s.mount.is_some() || s.climb.is_some() || crate::rules::patient_of(world, s).is_some() {
             continue;
         }
         let at = s.pos + Vec2::Y * 10.0;

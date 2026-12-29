@@ -12,19 +12,17 @@ use crate::{
     fx::{FLAG_COLORS as INKS, flag_mark},
     net_client::{NetStatus, ToServer},
 };
+use crate::ui::{DIM, INK, PANEL};
 
-const INK: Color = Color::srgb(0.93, 0.92, 0.88);
-const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
 const RUST: Color = Color::srgb(0.62, 0.16, 0.1);
 const SLATE: Color = Color::srgb(0.16, 0.26, 0.55);
-const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.8);
 /// Team colours for the panel edge, brighter than the flag cloth.
 const RUST_EDGE: Color = Color::srgb(0.84, 0.38, 0.27);
 const SLATE_EDGE: Color = Color::srgb(0.5, 0.62, 0.84);
 /// The preview flag in cells, the same grid the cloth uses.
 const COLS: usize = 33;
 const ROWS: usize = 20;
-const CELL: f32 = 8.0;
+const CELL: f32 = 6.5;
 
 pub struct PaintPlugin;
 
@@ -65,11 +63,11 @@ fn setup(mut commands: Commands) {
     commands
         .spawn((
             Panel,
-            // A card on the right, clear of the round banner in the middle and the HUD at the bottom.
+            // A card on the right, clear of the round banner in the middle and the round summary under it.
             Node {
                 position_type: PositionType::Absolute,
                 right: px(36),
-                top: px(170),
+                top: px(40),
                 padding: UiRect::new(px(22), px(22), px(16), px(22)),
                 border: UiRect::top(px(2)),
                 flex_direction: FlexDirection::Column,
@@ -117,7 +115,7 @@ fn pick(
     mut dots: Query<(&Dot, &mut BackgroundColor), Without<Cell>>,
 ) {
     let world = &sim.0;
-    let team = world.soldier(me.0).map(|s| s.team).filter(|_| rules::making(world, me.0));
+    let team = world.soldier(me.0).map(|s| s.team).filter(|_| rules::making(world, me.0) && !rules::match_decided(world));
     let (mut node, mut edge) = panel.into_inner();
     node.display = if team.is_some() { Display::Flex } else { Display::None };
     let Some(team) = team else {

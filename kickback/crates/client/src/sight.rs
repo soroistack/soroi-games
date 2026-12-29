@@ -68,7 +68,7 @@ impl Plugin for SightPlugin {
     }
 }
 
-/// Enemies you cannot see right now. Empty while you are dead: then everything shows.
+/// Enemies you cannot see right now. The dead see what the teammate they watch sees.
 #[derive(Resource, Default)]
 pub struct Seen(HashSet<PlayerId>);
 
@@ -96,7 +96,7 @@ fn spawn_fog(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mater
 /// The boxes under a roof nearest to `x`, as min and max, and how many there are.
 pub fn rooms_near(map: &Map, x: f32) -> ([Vec4; ROOMS], usize) {
     let house = |b: &(Vec2, Vec2)| map.buildings.iter().find(|h| h.backdrop.0 == b.0);
-    let mut rooms: Vec<(Vec2, Vec2)> = map.backdrops.iter().filter(|b| house(b).is_none()).chain(&map.bases).chain(&map.tunnels).copied().collect();
+    let mut rooms: Vec<(Vec2, Vec2)> = map.backdrops.iter().filter(|b| house(b).is_none()).chain(&map.bases).copied().collect();
     for b in &map.buildings {
         // What is left of a broken house: one box for the storeys that still stand in each column of rooms.
         let bays = b.bays as usize;
@@ -137,6 +137,7 @@ fn update_sight(
     fixed: Res<Time<Fixed>>,
     #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
     weather: Res<Weather>,
+    (theater, spectated): (Res<crate::replay::Theater>, Res<crate::spectate::Eye>),
     mut seen: ResMut<Seen>,
     fog: Single<(&Mesh2d, &MeshMaterial2d<FogMaterial>, &mut Visibility), With<Fog>>,
     mut materials: ResMut<Assets<FogMaterial>>,
@@ -148,8 +149,11 @@ fn update_sight(
     let in_menu = menu.0;
     #[cfg(not(feature = "menu"))]
     let in_menu = false;
+    // A directed camera sees the whole stage.
+    let directed = theater.now.is_some() || world.staged();
     // From where the soldier is drawn this frame, so the shadows do not lag a tick behind.
-    let eye = world.soldier(me.0).filter(|s| s.alive && !in_menu).map(|s| {
+    let viewer = world.soldier(me.0).filter(|s| s.alive).or_else(|| spectated.watched.and_then(|id| world.soldier(id)).filter(|_| world.spectator(me.0).is_none()));
+    let eye = viewer.filter(|_| !in_menu && !directed).map(|s| {
         // A crouched soldier sees as if it stood: out over a window sill, while its head stays hidden from enemies outside.
         let eye = if s.crouching && !s.prone { s.pos + Vec2::Y * (STAND_HEIGHT - HEAD_RADIUS) } else { s.head_center() };
         eye - s.pos + lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction())
