@@ -36,7 +36,8 @@ impl Plugin for AudioPlugin {
 
 const RATE: u32 = 44100;
 const SR: f32 = RATE as f32;
-const MAX_VOICES: usize = 40;
+/// A browser mixes the sound on the same thread as the game.
+const MAX_VOICES: usize = if cfg!(target_arch = "wasm32") { 16 } else { 40 };
 /// After this long only the echo of a voice is left, so a new sound may take its place.
 const FAINT_AFTER: f32 = 0.5;
 /// Seconds until the ears are clear again after a blast right next to them.

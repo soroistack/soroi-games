@@ -118,6 +118,8 @@ pub(super) fn beds(
     for (layer, mut level, mut sink) in &mut beds {
         level.0 += (goal(*layer) - level.0) * (dt * 1.6).min(1.0);
         sink.set_volume(Volume::Linear(level.0));
+        // A silent loop costs as much to mix as a loud one.
+        if level.0 < 0.001 { sink.pause() } else { sink.play() }
         // Walls keep out the high notes of what is outside, not of what falls on them.
         let inside = matches!(*layer, Layer::Roof | Layer::Tension);
         let bright = if *layer == Layer::Crowd { clear } else { 20000.0 };

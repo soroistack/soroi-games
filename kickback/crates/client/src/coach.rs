@@ -141,12 +141,12 @@ fn write(text: &str) {
 
 #[cfg(target_arch = "wasm32")]
 fn read() -> Option<String> {
-    crate::progress::storage()?.get_item("kickback-lessons").ok()?
+    crate::career::store::storage()?.get_item("kickback-lessons").ok()?
 }
 
 #[cfg(target_arch = "wasm32")]
 fn write(text: &str) {
-    if let Some(storage) = crate::progress::storage() {
+    if let Some(storage) = crate::career::store::storage() {
         let _ = storage.set_item("kickback-lessons", text);
     }
 }

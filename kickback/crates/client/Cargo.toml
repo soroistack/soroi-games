@@ -28,6 +28,8 @@ terrain = ["lighting"]
 kickback-sim = { path = "../sim" }
 glam.workspace = true
 fastrand.workspace = true
+# Bevy's own image crate. The map pictures and clips are JPEG.
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui", "audio", "wav", "vorbis", "tonemapping_luts", "zstd_rust"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -39,8 +41,6 @@ web-sys = { version = "0.3.107", features = ["BinaryType", "CloseEvent", "Locati
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
-# Bevy's own image crate. Clips need its JPEG encoder.
-image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync", "macros", "time"] }
 # rustls with ring only: tokio-tungstenite's TLS needs one crypto backend, and ring builds on every desktop target.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

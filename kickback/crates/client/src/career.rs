@@ -597,11 +597,11 @@ mod store {
 }
 
 #[cfg(target_arch = "wasm32")]
-mod store {
+pub mod store {
     pub const END: &str = "end";
     const KEY: &str = "kickback-profile";
 
-    fn storage() -> Option<web_sys::Storage> {
+    pub fn storage() -> Option<web_sys::Storage> {
         web_sys::window()?.local_storage().ok()?
     }
 

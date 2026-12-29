@@ -1593,10 +1593,10 @@ impl Reader<'_> {
     fn cause(&mut self) -> Res<Cause> {
         match self.u8()? {
             0 => Ok(Cause::Grenade),
-            2 => Ok(Cause::Bleeding),
-            4 => Ok(Cause::Butt),
-            5 => Ok(Cause::Knife),
-            6 => Ok(Cause::Crushed),
+            1 => Ok(Cause::Bleeding),
+            2 => Ok(Cause::Butt),
+            3 => Ok(Cause::Knife),
+            4 => Ok(Cause::Crushed),
             _ => Err(DecodeError),
         }
     }
@@ -1733,6 +1733,11 @@ mod tests {
         assert!(matches!(back[12], Event::Suppressed { by: 4, victim: 70001 }));
         assert!(matches!(back[11], Event::RoundOver { winner: Team::Blue }));
         assert!(matches!(back[4], Event::Killed { killer: Some(300), weapon: None, zone: Some(HitZone::Head), cause: Some(Cause::Grenade), .. }));
+        for sent in [Cause::Grenade, Cause::Bleeding, Cause::Butt, Cause::Knife, Cause::Crushed] {
+            let killed = Event::Killed { victim: 1, killer: None, weapon: None, zone: None, cause: Some(sent), pos: Vec2::ONE, vel: Vec2::ZERO };
+            let ServerMsg::Events { events, .. } = server_round_trip(&ServerMsg::Events { tick: 1, events: vec![killed] }) else { panic!() };
+            assert!(matches!(events[0], Event::Killed { cause: Some(came), .. } if came == sent));
+        }
 
         let players = vec![
             PlayerInfo { id: 1, name: "Ann".into(), team: Team::Blue, kills: 12, deaths: 3, score: 20, is_bot: false, rank: 14, look: Look::default() },
