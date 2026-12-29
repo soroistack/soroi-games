@@ -1,0 +1,111 @@
+name: Release Tenths
+
+# A tag like tenths-v0.1.0 builds the game for Linux, Windows and macOS and puts the archives on its GitHub release.
+# games.soroi.dev links to the files of a tag, so the file names must not change.
+# "Latest" stays with Kickback, whose links go to releases/latest.
+on:
+  push:
+    tags: ["tenths-v*"]
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    working-directory: tenths
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # Debian 12 keeps glibc old enough for most desktop Linux systems.
+    container: debian:bookworm
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config \
+            libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        # The game folder is not there before the checkout.
+        working-directory: /
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tenths
+      - run: cargo build --release --locked -p tenths
+      - run: |
+          mkdir -p dist/tenths
+          cp target/release/tenths dist/tenths/
+          tar -C dist -czf dist/tenths-linux-x86_64.tar.gz tenths
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: tenths/dist/tenths-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tenths
+      - run: cargo build --release --locked -p tenths
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/release/tenths.exe -DestinationPath dist/tenths-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: tenths/dist/tenths-windows-x86_64.zip
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tenths
+      - run: |
+          cargo build --release --locked -p tenths --target aarch64-apple-darwin
+          cargo build --release --locked -p tenths --target x86_64-apple-darwin
+      # One app for Apple silicon and Intel Macs. Ad-hoc signed, so macOS asks once instead of calling it damaged.
+      - run: |
+          app=dist/Tenths.app/Contents
+          mkdir -p "$app/MacOS"
+          lipo -create -output "$app/MacOS/tenths" \
+            target/aarch64-apple-darwin/release/tenths target/x86_64-apple-darwin/release/tenths
+          cat > "$app/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Tenths</string>
+            <key>CFBundleIdentifier</key><string>dev.soroi.tenths</string>
+            <key>CFBundleExecutable</key><string>tenths</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${GITHUB_REF_NAME#tenths-v}</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          codesign --force --deep -s - dist/Tenths.app
+          ditto -c -k --keepParent dist/Tenths.app dist/tenths-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: tenths/dist/tenths-macos.zip
+
+  release:
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          make_latest: false
