@@ -1,17 +1,24 @@
-//! The clock, the splits, the speed and the result of a run.
+//! What you need while you drive, and nothing else: the clock and the gap on the left, the speed on the right, and a word
+//! in the middle at the moment it matters.
 
 use bevy::prelude::*;
 use tenths_sim::Event;
+use tenths_sim::challenge::Twist;
 
-use crate::car_view::ghost_run;
-use crate::game::{Drive, Happened, Moved, Screen, Seat, TrackChanged};
-use crate::library::{Entry, Library, Medal, clock, delta};
-use crate::motor::{LIMIT, Motor};
+use crate::controls::Page;
+use crate::game::{Drive, GhostOf, Happened, Moved, Screen, Seat, Seen, TrackChanged, lap_of};
+use crate::ghosts::{Ghost, Standing, gap_ink, gap_words, target};
+use crate::library::{Library, clock};
+use crate::parts::{Holds, cap, goal, wheel};
+use crate::pause::{Pause, stopped};
+use crate::style;
 
 pub const INK: Color = Color::srgb(0.98, 0.97, 0.94);
 pub const DIM: Color = Color::srgba(0.98, 0.97, 0.94, 0.72);
 pub const FASTER: Color = Color::srgb(0.45, 0.95, 0.80);
 pub const SLOWER: Color = Color::srgb(1.0, 0.56, 0.44);
+/// Purple like in motor racing.
+pub const BEST_LAP: Color = Color::srgb(0.82, 0.62, 1.0);
 
 #[derive(Resource, Clone)]
 pub struct Fonts {
@@ -41,14 +48,14 @@ fn write(font: &Handle<Font>, text: String, size: f32, color: Color) -> Words {
         Text(text),
         TextFont {
             font: font.clone().into(),
-            font_size: FontSize::Px(size),
+            font_size: FontSize::Px(style::size(size)),
             ..default()
         },
         TextColor(color),
         TextLayout::no_wrap(),
         TextShadow {
             offset: Vec2::new(0.0, 1.5),
-            color: Color::srgba(0.0, 0.05, 0.1, 0.45),
+            color: Color::srgba(0.0, 0.05, 0.1, 0.62),
         },
     )
 }
@@ -79,13 +86,7 @@ impl Plugin for HudPlugin {
         app.init_resource::<Fonts>()
             .add_systems(OnEnter(Screen::Race), spawn)
             .add_systems(OnExit(Screen::Race), despawn)
-            .add_systems(
-                Update,
-                (
-                    scale,
-                    (tick, revs, call_out, splits, ghost_line, result).run_if(in_state(Screen::Race)),
-                ),
-            )
+            .add_systems(Update, (scale, pop, (tick, gaps, call_out, flash, laps, step_aside).run_if(in_state(Screen::Race))))
             .add_systems(PreUpdate, renew.after(Moved).run_if(in_state(Screen::Race)));
     }
 }
@@ -102,10 +103,14 @@ impl FromWorld for Fonts {
     }
 }
 
-/// Text keeps its share of the window on any screen.
+pub fn scale_of(size: Vec2) -> f32 {
+    (size.y / 900.0).min(size.x / 1400.0).clamp(0.5, 2.5)
+}
+
+/// Text keeps its share of the window on any screen, also in a narrow one.
 fn scale(window: Option<Single<&Window>>, mut scale: ResMut<UiScale>) {
     if let Some(window) = window {
-        let want = (window.height() / 900.0).clamp(0.6, 2.5);
+        let want = scale_of(window.size());
         if (scale.0 - want).abs() > 0.001 {
             scale.0 = want;
         }
@@ -115,25 +120,35 @@ fn scale(window: Option<Single<&Window>>, mut scale: ResMut<UiScale>) {
 #[derive(Component)]
 struct Hud;
 
+/// Only there until the race starts.
+#[derive(Component)]
+struct Before;
+
 #[derive(Component)]
 struct ClockText;
 
 #[derive(Component)]
 struct SpeedText;
 
+/// How far you are ahead of the first ghost or behind it, and its name.
 #[derive(Component)]
-struct GearText;
+enum GapText {
+    Gap,
+    Name,
+}
 
+/// The words in the middle.
 #[derive(Component)]
-struct RevBar;
-
-#[derive(Component)]
-struct SplitText {
+struct FlashText {
     left: f32,
 }
 
+/// Only there on a circuit.
 #[derive(Component)]
-struct GhostText;
+enum LapText {
+    Count,
+    Call,
+}
 
 #[derive(Component)]
 struct StartHint;
@@ -141,8 +156,21 @@ struct StartHint;
 #[derive(Component)]
 struct CallOut;
 
+/// Jumps in after this many seconds, a bit too big at first.
 #[derive(Component)]
-struct ResultPanel;
+#[require(UiTransform)]
+pub struct Pop(pub f32);
+
+fn pop(time: Res<Time>, mut pops: Query<(&mut Pop, &mut UiTransform)>) {
+    for (mut pop, mut transform) in &mut pops {
+        if pop.0 < -1.0 {
+            continue;
+        }
+        pop.0 -= time.delta_secs();
+        let t = (-pop.0 / 0.28).clamp(0.0, 1.0);
+        transform.scale = Vec2::splat(if pop.0 > 0.0 { 0.0 } else { 1.0 + 0.45 * (1.0 - t).powi(3) });
+    }
+}
 
 fn despawn(mut commands: Commands, hud: Query<Entity, With<Hud>>) {
     for e in &hud {
@@ -154,9 +182,10 @@ fn despawn(mut commands: Commands, hud: Query<Entity, With<Hud>>) {
 fn renew(
     mut changed: MessageReader<TrackChanged>,
     mut commands: Commands,
+    screen: Res<State<Screen>>,
     hud: Query<Entity, With<Hud>>,
 ) {
-    if changed.read().last().is_some() && !hud.is_empty() {
+    if changed.read().last().is_some() && (!hud.is_empty() || *screen.get() == Screen::Race) {
         for e in &hud {
             commands.entity(e).despawn();
         }
@@ -164,7 +193,19 @@ fn renew(
     }
 }
 
-fn spawn(mut commands: Commands, fonts: Res<Fonts>, library: Res<Library>) {
+/// A soft shade that comes out of a corner, for words that stand there over snow, sand or bright clouds.
+pub fn corner_shade(corner: UiPosition, dark: f32) -> BackgroundGradient {
+    let stops = [(1.0, 0), (0.92, 55), (0.0, 100)].map(|(share, at)| ColorStop::percent(night(dark * share), at));
+    BackgroundGradient::from(RadialGradient::new(corner, RadialGradientShape::Ellipse(percent(100), percent(100)), stops.into()))
+}
+
+/// A soft dark spot behind words in the middle, so they can be read against snow and sun.
+fn spot(dark: f32) -> BackgroundGradient {
+    let stops = [(dark, 0), (dark * 0.7, 45), (0.0, 100)].map(|(dark, at)| ColorStop::percent(night(dark), at));
+    BackgroundGradient::from(RadialGradient::new(UiPosition::CENTER, RadialGradientShape::Ellipse(percent(50), percent(50)), stops.into()))
+}
+
+fn spawn(mut commands: Commands, fonts: Res<Fonts>, library: Res<Library>, pads: Query<&Gamepad>) {
     let Some(entry) = library.current() else {
         return;
     };
@@ -176,313 +217,240 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, library: Res<Library>) {
         bottom,
         flex_direction: FlexDirection::Column,
         align_items: align,
-        row_gap: px(4),
         ..default()
     };
-    commands
-        .spawn((
-            Hud,
-            corner(px(32), auto(), px(26), auto(), AlignItems::Start),
-        ))
-        .with_children(|p| {
-            p.spawn(fonts.strong(&entry.track.name, 26.0, INK));
-            p.spawn((GhostText, fonts.label("", 17.0, DIM)));
+    let row = |gap: i32| Node { align_items: AlignItems::Baseline, column_gap: px(gap), ..default() };
+    // The numbers stand on a shade in each lower corner. The road between them stays as bright as it is.
+    for (left, right, wide, at) in [(px(0), auto(), 640, UiPosition::BOTTOM_LEFT), (auto(), px(0), 560, UiPosition::BOTTOM_RIGHT)] {
+        commands.spawn((Hud, GlobalZIndex(-3), Node { width: px(wide), height: px(330), ..corner(left, right, auto(), px(0), AlignItems::Start) }, corner_shade(at, 0.88)));
+    }
+    commands.spawn((Hud, Before, GlobalZIndex(-3), Node { width: px(760), height: px(260), ..corner(px(0), auto(), px(0), auto(), AlignItems::Start) }, corner_shade(UiPosition::TOP_LEFT, 0.80)));
+    let best = entry.best.as_ref().map(|b| b.run.time);
+    commands.spawn((Hud, Before, corner(px(56), auto(), px(36), auto(), AlignItems::Start))).with_children(|p| {
+        p.spawn(fonts.strong(crate::weather::name(&entry.track), 48.0, INK));
+        p.spawn(fonts.strong(goal(entry, best), 28.0, INK));
+    });
+    commands.spawn((Hud, corner(px(56), auto(), auto(), px(30), AlignItems::Start))).with_children(|p| {
+        p.spawn(row(12)).with_children(|p| {
+            p.spawn((GapText::Gap, fonts.number("", 48.0, INK)));
+            p.spawn((GapText::Name, fonts.strong("", 22.0, INK)));
         });
-    commands
-        .spawn((Hud, corner(auto(), px(36), auto(), px(28), AlignItems::End)))
-        .with_children(|p| {
-            p.spawn(Node {
-                align_items: AlignItems::Baseline,
-                column_gap: px(8),
-                ..default()
-            })
-            .with_children(|p| {
-                p.spawn((GearText, fonts.number("1", 26.0, DIM)));
-                p.spawn(Node { width: px(10), ..default() });
-                p.spawn((SpeedText, fonts.number("0", 52.0, INK)));
-                p.spawn(fonts.label("km/h", 18.0, DIM));
-            });
-            p.spawn((
-                Node { width: px(210), height: px(6), border_radius: BorderRadius::MAX, overflow: Overflow::clip(), ..default() },
-                BackgroundColor(night(0.45)),
-            ))
-            .with_child((
-                RevBar,
-                Node { width: percent(0), height: percent(100), border_radius: BorderRadius::MAX, ..default() },
-                BackgroundColor(INK),
-            ));
+        p.spawn(row(22)).with_children(|p| {
+            p.spawn((ClockText, fonts.number("0.000", 64.0, INK)));
+            if entry.track.laps > 0 {
+                p.spawn((LapText::Count, fonts.strong("", 28.0, INK)));
+            }
         });
-    commands
-        .spawn((
-            Hud,
-            corner(px(0), px(0), auto(), px(26), AlignItems::Center),
-        ))
-        .with_children(|p| {
-            p.spawn((ClockText, fonts.number("0.000", 58.0, INK)));
+    });
+    commands.spawn((Hud, corner(auto(), px(56), auto(), px(18), AlignItems::End))).with_children(|p| {
+        p.spawn(row(10)).with_children(|p| {
+            p.spawn((SpeedText, fonts.number("0", 110.0, INK)));
+            p.spawn(fonts.strong("km/h", 22.0, INK));
         });
-    commands
-        .spawn((
-            Hud,
-            corner(px(0), px(0), percent(17), auto(), AlignItems::Center),
-        ))
-        .with_children(|p| {
-            p.spawn((SplitText { left: 0.0 }, fonts.number("", 34.0, INK)));
-        });
+    });
+    commands.spawn((Hud, corner(px(0), px(0), percent(13), auto(), AlignItems::Center))).with_children(|p| {
+        p.spawn((
+            FlashText { left: 0.0 },
+            Pop(0.0),
+            Visibility::Hidden,
+            Node { padding: UiRect::axes(px(120), px(28)), ..default() },
+            spot(0.62),
+            fonts.number("", SPLIT, INK),
+        ));
+        if entry.track.laps > 0 {
+            p.spawn((LapText::Call, fonts.strong("", 48.0, INK)));
+        }
+    });
+    let holds = Holds::of(&pads);
     commands
         .spawn((
             Hud,
             StartHint,
             Visibility::Hidden,
-            corner(px(0), px(0), auto(), px(130), AlignItems::Center),
+            corner(px(0), px(0), auto(), px(32), AlignItems::Center),
         ))
-        .with_children(|p| {
-            p.spawn(keys(
-                &fonts,
-                &[
-                    ("W", "gas"),
-                    ("A D", "steer"),
-                    ("S", "brake, tap it in a corner to slide"),
-                ],
-            ));
-            p.spawn(keys(
-                &fonts,
-                &[
-                    ("R", "restart"),
-                    ("Enter", "last checkpoint"),
-                    ("G", "ghost"),
-                    ("M", "sound"),
-                    ("Esc", "tracks"),
-                ],
-            ));
-        });
+        .with_children(|p| wheel(p, &fonts, holds));
     commands
         .spawn((
             Hud,
             corner(px(0), px(0), percent(16), auto(), AlignItems::Center),
         ))
-        .with_child((CallOut, fonts.strong("", 170.0, INK)));
-    commands.spawn((
-        Hud,
-        ResultPanel,
-        Visibility::Hidden,
-        Node {
-            padding: UiRect::vertical(px(56)),
-            ..corner(px(0), px(0), percent(6), auto(), AlignItems::Center)
-        },
-        BackgroundGradient::from(LinearGradient::to_bottom(vec![
-            ColorStop::percent(night(0.0), 0),
-            ColorStop::percent(night(0.62), 30),
-            ColorStop::percent(night(0.62), 70),
-            ColorStop::percent(night(0.0), 100),
-        ])),
-    ));
+        .with_child((CallOut, Visibility::Hidden, Node { padding: UiRect::axes(px(150), px(20)), ..default() }, spot(0.62), fonts.strong("", 150.0, INK)));
 }
 
-/// "R restart   Esc tracks"
-pub fn keys(fonts: &Fonts, list: &'static [(&'static str, &'static str)]) -> impl Bundle + use<> {
-    let fonts = fonts.clone();
-    (
-        Node {
-            column_gap: px(22),
-            ..default()
-        },
-        Children::spawn(SpawnWith(move |p: &mut ChildSpawner| {
-            for (key, does) in list {
-                p.spawn(Node {
-                    column_gap: px(7),
-                    align_items: AlignItems::Baseline,
-                    ..default()
-                })
-                .with_children(|p| {
-                    p.spawn(fonts.number(*key, 17.0, INK));
-                    p.spawn(fonts.label(*does, 17.0, DIM));
-                });
-            }
-        })),
-    )
+/// Nothing lies over the show before the first start, over the pause or over the result.
+fn step_aside(
+    drive: Option<Res<Drive>>,
+    seat: Single<&Seat>,
+    (pause, page): (Option<Res<Pause>>, Option<Res<Page>>),
+    mut hud: Query<(&mut Visibility, Has<Before>), (With<Hud>, Without<StartHint>)>,
+) {
+    let Some(drive) = drive else { return };
+    let away = drive.show > 0.0 || drive.outcome.is_some() || stopped(pause, page);
+    for (mut visible, before) in &mut hud {
+        visible.set_if_neq(if away || before && seat.race.started { Visibility::Hidden } else { Visibility::Inherited });
+    }
+}
+
+/// "R again   Esc all lessons"
+pub fn keys(p: &mut ChildSpawnerCommands, fonts: &Fonts, list: &[(&str, &str)]) {
+    p.spawn(Node { column_gap: px(24), ..default() }).with_children(|p| {
+        for (key, does) in list {
+            p.spawn(Node { column_gap: px(8), align_items: AlignItems::Center, ..default() }).with_children(|p| {
+                cap(p, fonts, key);
+                p.spawn(fonts.label(*does, 18.0, INK));
+            });
+        }
+    });
 }
 
 fn tick(
-    seat: Single<(&Seat, &crate::game::Seen)>,
+    seat: Single<(&Seat, &Seen)>,
+    drive: Option<Res<Drive>>,
     mut texts: ParamSet<(
         Single<&mut Text, With<ClockText>>,
         Single<&mut Text, With<SpeedText>>,
     )>,
 ) {
     let (seat, seen) = *seat;
-    let time = match seat.race.finished {
-        // The result shows it big.
-        Some(_) => String::new(),
-        None => clock(seat.race.time()),
-    };
-    texts.p0().set_if_neq(Text(time));
+    texts.p0().set_if_neq(Text(clock(seat.race.time().saturating_sub(drive.map_or(0, |d| d.drill.since())))));
     texts
         .p1()
         .set_if_neq(Text(format!("{:.0}", seen.speed * 3.6)));
 }
 
-/// Three, two, one, go. The first time on a track the keys are there to read.
+/// The gap to the first ghost, ten times a second: numbers that change in every frame cannot be read.
+fn gaps(time: Res<Time>, standing: Res<Standing>, seat: Single<&Seat>, mut texts: Query<(&GapText, &mut Text, &mut TextColor)>, mut due: Local<f32>) {
+    *due -= time.delta_secs();
+    let rival = standing.target.as_ref().filter(|_| seat.race.started && seat.race.finished.is_none());
+    let gap = rival.map(|r| r.1);
+    if *due > 0.0 && gap.is_some() {
+        return;
+    }
+    *due = 0.1;
+    for (what, mut text, mut color) in &mut texts {
+        let (words, ink) = match (what, rival, gap) {
+            (GapText::Gap, _, Some(gap)) => (gap_words(gap), gap_ink(gap)),
+            (GapText::Name, Some(rival), Some(_)) => (rival.0.clone(), INK),
+            _ => (String::new(), INK),
+        };
+        text.set_if_neq(Text(words));
+        color.set_if_neq(TextColor(ink));
+    }
+}
+
+/// Three, two, one, go. Until you have a time on this track, the keys are there to read.
 fn call_out(
     drive: Option<Res<Drive>>,
+    library: Res<Library>,
+    (pause, page): (Option<Res<Pause>>, Option<Res<Page>>),
     seat: Single<&Seat>,
-    call: Single<(&mut Text, &mut TextColor), With<CallOut>>,
-    mut hint: Single<&mut Visibility, With<StartHint>>,
+    call: Single<(&mut Text, &mut TextColor, &mut Visibility), With<CallOut>>,
+    mut hint: Single<&mut Visibility, (With<StartHint>, Without<CallOut>)>,
 ) {
     let Some(drive) = drive else { return };
-    let (mut text, mut color) = call.into_inner();
+    let (mut text, mut color, mut visible) = call.into_inner();
     let counting = drive.counting();
-    let go = !drive.auto && counting.is_none() && seat.race.time() < 700;
+    let go = drive.go() && seat.race.time() < 700;
     text.set_if_neq(Text(counting.map_or(if go { "Go".into() } else { String::new() }, |n| n.to_string())));
     color.set_if_neq(TextColor(if go { FASTER } else { INK }));
-    hint.set_if_neq(if drive.arriving() > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
+    visible.set_if_neq(if text.0.is_empty() { Visibility::Hidden } else { Visibility::Inherited });
+    let new = library.entries[drive.index].as_ref().is_some_and(|e| e.best.is_none());
+    let read = new && drive.show == 0.0 && !drive.auto && !seat.race.started && !stopped(pause, page);
+    hint.set_if_neq(if read { Visibility::Inherited } else { Visibility::Hidden });
 }
 
-fn revs(motor: Single<&Motor>, mut gear: Single<&mut Text, With<GearText>>, bar: Single<(&mut Node, &mut BackgroundColor), With<RevBar>>) {
-    gear.set_if_neq(Text(motor.gear.to_string()));
-    let (mut node, mut color) = bar.into_inner();
-    let share = (motor.rpm / LIMIT).min(1.0);
-    node.width = percent(share * 100.0);
-    color.set_if_neq(BackgroundColor(if share > 0.93 { SLOWER } else { INK }));
+/// Seconds that a lap time stays.
+const LAP_SHOWN: f32 = 2.8;
+
+fn laps(drive: Option<Res<Drive>>, library: Res<Library>, seat: Single<&Seat>, mut texts: Query<(&LapText, &mut Text)>) {
+    let Some(entry) = drive.and_then(|d| library.entries[d.index].as_ref()) else { return };
+    let now = lap_of(&seat.race, &entry.track).filter(|_| seat.race.finished.is_none());
+    for (what, mut text) in &mut texts {
+        let words = match (what, now) {
+            (LapText::Count, Some((lap, _))) => format!("Lap {lap} of {}", entry.track.laps),
+            (LapText::Call, Some((lap, time))) if lap > 1 && lap == entry.track.laps && (time as f32) < LAP_SHOWN * 1000.0 => "Last lap".into(),
+            _ => String::new(),
+        };
+        text.set_if_neq(Text(words));
+    }
 }
 
-fn splits(
+/// Pixels of a split time. It has to be read in a blink.
+const SPLIT: f32 = 84.0;
+/// Pixels of a message.
+const WORDS: f32 = 36.0;
+
+/// "-0.5", and "-0.04" when it is that close.
+fn short(gap: i64) -> String {
+    if gap.abs() < 5 {
+        return "0.00".into();
+    }
+    let digits = if gap.abs() < 95 { 2 } else { 1 };
+    format!("{:+.digits$}", gap as f32 / 1000.0)
+}
+
+/// The gap at a checkpoint, a lap time, or what to do now.
+fn flash(
     time: Res<Time>,
     drive: Option<Res<Drive>>,
     seat: Single<&Seat>,
     library: Res<Library>,
+    pads: Query<&Gamepad>,
     mut happened: MessageReader<Happened>,
-    split: Single<(&mut SplitText, &mut Text, &mut TextColor)>,
-    mut lost: Local<f32>,
+    flash: Single<(&mut FlashText, &mut Text, &mut TextFont, &mut TextColor, &mut Pop, &mut Visibility)>,
+    (mut lost, mut ghosts): (Local<f32>, Local<Option<GhostOf>>),
 ) {
     let Some(drive) = drive else { return };
-    let (mut split, mut text, mut color) = split.into_inner();
-    let mut show = |words: String, ink: Color| {
-        split.left = 2.2;
+    let (mut flash, mut text, mut font, mut color, mut pop, mut visible) = flash.into_inner();
+    let mut show = |words: String, size: f32, ink: Color, seconds: f32| {
+        flash.left = seconds;
+        pop.0 = 0.0;
         text.0 = words;
+        font.font_size = FontSize::Px(size);
         color.0 = ink;
     };
     for Happened(_, event) in happened.read() {
         match *event {
-            Event::Checkpoint(i, at) => match ghost_run(&drive, &library) {
-                Some((ghost, _)) => {
-                    let gap = at as i64 - ghost.splits[i] as i64;
-                    show(
-                        format!("{}   {}", clock(at), delta(gap)),
-                        if gap <= 0 { FASTER } else { SLOWER },
-                    );
+            Event::Checkpoint(i, at) => match measure(&drive, &library).and_then(|g| Some((*g.trace.splits.get(i)?, drive.drill.late_at_gate(&g.trace.splits)))) {
+                Some((split, late)) => {
+                    let gap = at as i64 - split as i64 - late;
+                    show(short(gap), SPLIT, if gap <= 0 { FASTER } else { SLOWER }, 2.0);
                 }
-                None => show(clock(at), INK),
+                None => show(format!("{:.1}", at.saturating_sub(drive.drill.since()) as f32 / 1000.0), SPLIT, INK, 2.0),
             },
-            Event::Missed => show("Missed a checkpoint, Enter takes you back".into(), SLOWER),
+            // It takes the place of the split on the same line.
+            Event::Lap(..) => {
+                let Some(lap) = drive.laps.last() else { continue };
+                let gap = lap.before.map_or(String::new(), |b| format!("  {}", short(lap.time as i64 - b as i64)));
+                show(clock(lap.time) + &gap, SPLIT, if lap.is_best() { BEST_LAP } else { SLOWER }, LAP_SHOWN);
+            }
+            Event::Missed if !seat.race.out => show(format!("Missed a checkpoint, {} takes you back", Holds::of(&pads).name("Enter", "B")), WORDS, SLOWER, 2.4),
             _ => {}
         }
     }
+    if ghosts.replace(drive.ghost).is_some_and(|was| was != drive.ghost) {
+        show(format!("Ghosts: {}", drive.ghost.name()), WORDS, INK, 1.6);
+    }
     let car = &seat.race.car;
     *lost = if car.soft() > 0.0 || car.grounded() == 0 && *lost > 0.0 { *lost + time.delta_secs() } else { 0.0 };
-    if *lost > 2.0 && split.left <= 0.0 {
-        split.left = 0.1;
-        text.set_if_neq(Text("Enter takes you back to the road".into()));
+    // With one life there is no way back.
+    let back_there = library.entries[drive.index].as_ref().is_some_and(|e| e.track.twist != Some(Twist::OneLife));
+    if *lost > 2.0 && flash.left <= 0.0 && back_there && !seat.race.out {
+        flash.left = 0.1;
+        font.font_size = FontSize::Px(WORDS);
+        text.set_if_neq(Text(format!("{} takes you back to the road", Holds::of(&pads).name("Enter", "B"))));
         color.set_if_neq(TextColor(INK));
     }
-    split.left -= time.delta_secs();
-    if (split.left < 0.0 || !seat.race.started || seat.race.finished.is_some())
-        && !text.0.is_empty()
-    {
+    flash.left -= time.delta_secs();
+    if flash.left < 0.0 && !text.0.is_empty() {
         text.0.clear();
     }
+    visible.set_if_neq(if text.0.is_empty() { Visibility::Hidden } else { Visibility::Inherited });
 }
 
-fn ghost_line(
-    drive: Option<Res<Drive>>,
-    library: Res<Library>,
-    mut text: Single<&mut Text, With<GhostText>>,
-) {
-    let Some(drive) = drive else { return };
-    let words = match ghost_run(&drive, &library) {
-        Some((ghost, true)) => format!("Ghost: your best, {}", clock(ghost.run.time)),
-        Some((ghost, false)) => format!("Ghost: auto driver, {}", clock(ghost.run.time)),
-        None => "No ghost".into(),
-    };
-    text.set_if_neq(Text(words));
-}
-
-fn result(
-    mut commands: Commands,
-    fonts: Res<Fonts>,
-    drive: Option<Res<Drive>>,
-    library: Res<Library>,
-    panel: Single<(Entity, &mut Visibility), With<ResultPanel>>,
-) {
-    let Some(drive) = drive else { return };
-    let (panel, mut visible) = panel.into_inner();
-    let want = if drive.outcome.is_some() {
-        Visibility::Inherited
-    } else {
-        Visibility::Hidden
-    };
-    if *visible == want {
-        return;
-    }
-    *visible = want;
-    commands.entity(panel).despawn_children();
-    let (Some(outcome), Some(entry)) = (drive.outcome, library.entries[drive.index].as_ref())
-    else {
-        return;
-    };
-    commands.entity(panel).with_children(|p| {
-        p.spawn(fonts.number(clock(outcome.time), 104.0, INK));
-        let (words, ink) = match outcome.delta {
-            None => ("Your first time here".to_string(), INK),
-            Some(gap) if gap < 0 => (format!("{} New best!", delta(gap)), FASTER),
-            Some(gap) => (format!("{} to your best", delta(gap)), SLOWER),
-        };
-        p.spawn(fonts.strong(words, 28.0, ink));
-        p.spawn(Node {
-            height: px(14),
-            ..default()
-        });
-        p.spawn(medals(&fonts, entry, outcome.medal));
-        p.spawn(Node {
-            height: px(14),
-            ..default()
-        });
-        p.spawn(keys(
-            &fonts,
-            &[("R", "again"), ("N", "next track"), ("Esc", "tracks")],
-        ));
-    });
-}
-
-/// The four medal times. Those you have are lit.
-pub fn medals(fonts: &Fonts, entry: &Entry, have: Option<Medal>) -> impl Bundle + use<> {
-    let fonts = fonts.clone();
-    let times = Medal::ALL.map(|m| (m, entry.medal_time(m)));
-    (
-        Node {
-            column_gap: px(26),
-            ..default()
-        },
-        Children::spawn(SpawnWith(move |p: &mut ChildSpawner| {
-            for (medal, time) in times {
-                let lit = have.is_some_and(|h| h as u8 >= medal as u8);
-                p.spawn(Node {
-                    column_gap: px(8),
-                    align_items: AlignItems::Center,
-                    ..default()
-                })
-                .with_children(|p| {
-                    p.spawn(dot(
-                        if lit {
-                            medal.color()
-                        } else {
-                            medal.color().with_alpha(0.22)
-                        },
-                        18.0,
-                    ));
-                    p.spawn(fonts.label(format!("{medal:?}"), 18.0, if lit { INK } else { DIM }));
-                    p.spawn(fonts.number(clock(time), 18.0, if lit { INK } else { DIM }));
-                });
-            }
-        })),
-    )
+/// The ghost your splits are measured against.
+pub fn measure(drive: &Drive, library: &Library) -> Option<Ghost> {
+    let entry = library.entries[drive.index].as_ref()?;
+    target(drive, entry)
 }

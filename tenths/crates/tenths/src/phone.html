@@ -1,88 +1,178 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#0b1a22">
 <title>Tenths</title>
 <style>
   @font-face { font-family: Geist; src: url(/font); font-weight: 600; }
   * { box-sizing: border-box; margin: 0; -webkit-tap-highlight-color: transparent; }
   :root { --mine: #e2553d; --ink: #faf7f0; --dim: #a9b8bf; --deep: #0b1a22; --raised: #17303c; }
-  html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
+  html, body { height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; }
   body {
     background: var(--deep); color: var(--ink); font: 600 17px/1.35 Geist, system-ui, sans-serif;
-    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-text-size-adjust: 100%;
   }
-  body > * { position: fixed; inset: 0; padding: max(16px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); }
+  form, main { position: fixed; inset: 0; background: var(--deep); }
   [hidden] { display: none !important; }
   h1 { font-size: clamp(34px, 11vmin, 56px); line-height: 1.05; letter-spacing: -.02em; }
   p { color: var(--dim); }
+  #awake { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 
-  #form, #wait { display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 14px; text-align: center; }
-  #form input, .go, .other { width: min(320px, 100%); height: 56px; border-radius: 12px; font: inherit; font-size: 19px; border: 0; }
-  #form input { background: var(--raised); color: var(--ink); text-align: center; -webkit-user-select: text; user-select: text; touch-action: manipulation; }
+  #form, #wait {
+    display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 14px; text-align: center;
+    padding: max(16px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  }
+  #form input, .go, .other { width: min(320px, 100%); height: 56px; border-radius: 12px; font: inherit; font-size: 19px; border: 0; transition: background-color .15s, color .15s; }
+  #form input { background: var(--raised); color: var(--ink); text-align: center; -webkit-user-select: text; user-select: text; }
   #form input::placeholder { color: var(--dim); }
   #form input:focus-visible, button:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
-  .go { background: var(--mine); color: #fff; }
-  .go:active { filter: brightness(1.15); }
-  .other { background: none; color: var(--dim); }
+  .go { background: var(--mine); color: var(--deep); }
+  .go:active { background: color-mix(in srgb, var(--mine) 80%, #fff); }
+  .other { background: var(--raised); color: var(--ink); }
+  .other:active { background: #3a6478; }
   #wait h1 { color: var(--mine); }
+  #buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: min(460px, 100%); }
+  #buttons button { width: 100%; font-size: 17px; }
+  #main { grid-column: 1 / -1; font-size: 19px; }
+  #game b { color: var(--ink); font-weight: 600; }
+  #delay { font-size: 14px; font-variant-numeric: tabular-nums; }
 
   #drive { padding: 0; }
-  #stick { position: absolute; left: 0; top: 0; bottom: 0; width: 46%; }
-  #base { position: absolute; width: 148px; height: 148px; margin: -74px; border-radius: 50%; background: var(--raised); }
+  #stick { position: absolute; left: 0; top: 0; bottom: 0; width: 48%; overflow: hidden; }
+  #base { position: absolute; width: calc(2 * var(--reach) + 80px); height: 84px; margin: -42px calc(-1 * var(--reach) - 40px); border-radius: 42px; background: var(--raised); }
   #base::before, #base::after { content: ""; position: absolute; top: 50%; border: 9px solid transparent; transform: translateY(-50%); }
-  #base::before { left: 2px; border-right-color: var(--dim); }
-  #base::after { right: 2px; border-left-color: var(--dim); }
+  #base::before { left: 6px; border-right-color: var(--dim); }
+  #base::after { right: 6px; border-left-color: var(--dim); }
   #knob { position: absolute; z-index: 1; left: 50%; top: 50%; width: 76px; height: 76px; margin: -38px; border-radius: 50%; background: var(--mine); }
-  #pedals { position: absolute; right: 0; top: 0; bottom: 0; width: 54%; }
-  .pedal {
-    position: absolute; display: grid; place-items: center; border-radius: 20px; font-size: 21px;
-    bottom: max(22px, env(safe-area-inset-bottom)); background: var(--raised);
+  .pedal { position: absolute; display: grid; place-items: center; border-radius: 20px; font-size: 21px; }
+  .pedal { top: calc(max(8px, env(safe-area-inset-top)) + 56px); bottom: max(12px, env(safe-area-inset-bottom)); }
+  #brake { left: 50%; width: 18%; background: var(--raised); }
+  #gas { left: calc(68% + 8px); right: max(12px, env(safe-area-inset-right)); background: color-mix(in srgb, var(--mine) 40%, var(--deep)); }
+  #gas.on { background: var(--mine); color: var(--deep); }
+  #brake.on, #back.on { background: #3a6478; }
+  #top { position: absolute; left: max(20px, env(safe-area-inset-left)); top: calc(max(8px, env(safe-area-inset-top)) + 8px); font-size: 24px; color: var(--mine); }
+  #role {
+    position: absolute; left: 50%; top: max(8px, env(safe-area-inset-top)); transform: translateX(-50%); height: 48px; padding: 0 22px; border-radius: 12px;
+    display: grid; place-items: center; font-size: 22px; white-space: nowrap; background: var(--raised); color: var(--ink); transition: background-color .15s, color .15s;
   }
-  #gas { right: max(22px, env(safe-area-inset-right)); width: 40%; height: min(62%, 260px); background: color-mix(in srgb, var(--mine) 45%, var(--deep)); }
-  #brake { right: calc(max(22px, env(safe-area-inset-right)) + 40% + 12px); width: 34%; height: min(42%, 180px); }
-  #gas.on { background: var(--mine); }
-  #brake.on { background: #3a6478; }
-  #top { position: absolute; left: 0; right: 0; top: max(12px, env(safe-area-inset-top)); display: flex; justify-content: center; align-items: baseline; gap: 12px; pointer-events: none; font-variant-numeric: tabular-nums; }
-  #top b { font-size: 24px; color: var(--mine); }
-  #top span { color: var(--dim); }
+  #role:empty { display: none; }
+  #drive[data-role=it] #role { background: #fccc38; color: var(--deep); }
+  #drive[data-role=bomb] #role { background: #f2453d; color: var(--deep); animation: beat .5s infinite alternate; }
+  #drive[data-role=danger] #role { background: #fa8533; color: var(--deep); }
+  #drive[data-role=turn] #role { background: var(--mine); color: var(--deep); }
+  #drive { transition: background-color .15s; }
+  #drive[data-role=it] { background: #3d3210; }
+  #drive[data-role=bomb] { background: #45150f; }
+  #drive[data-role=danger] { background: #3d230d; }
+  #drive[data-role=wait] :is(#stick, .pedal, #back), #drive[data-role=out] :is(#stick, .pedal, #back) { opacity: .25; }
+  @keyframes beat { to { transform: translateX(-50%) scale(1.07); } }
   #back {
-    position: absolute; right: max(16px, env(safe-area-inset-right)); top: max(10px, env(safe-area-inset-top)); height: 46px; padding: 0 16px;
+    position: absolute; right: max(12px, env(safe-area-inset-right)); top: max(8px, env(safe-area-inset-top)); height: 48px; padding: 0 18px;
     border: 0; border-radius: 12px; background: var(--raised); color: var(--ink); font: inherit; font-size: 15px;
   }
-  #back.on { background: #3a6478; }
+  #turn { display: none; }
   @media (orientation: portrait) {
-    #stick { top: 40%; width: 50%; }
-    #pedals { top: 40%; width: 50%; }
-    #gas { width: 48%; }
-    #brake { width: 36%; right: calc(max(22px, env(safe-area-inset-right)) + 48% + 8px); }
-    #back { top: calc(max(12px, env(safe-area-inset-top)) + 44px); }
-    #turn { display: block !important; }
+    #stick, .pedal { top: 34%; }
+    #brake { width: 20%; }
+    #gas { left: calc(70% + 6px); }
+    #role { top: calc(max(8px, env(safe-area-inset-top)) + 64px); }
+    #turn { display: block; position: absolute; left: 24px; right: 24px; top: 20%; text-align: center; }
   }
-  #turn { display: none; position: absolute; left: 24px; right: 24px; top: 27%; text-align: center; }
-  #lost { inset: auto 0 0 0 !important; padding: 12px !important; text-align: center; background: #7a2417; }
+  #shop {
+    display: grid; grid-template: "picture list" 1fr "done list" auto / minmax(0, 1fr) minmax(0, 1.1fr); gap: 12px 24px;
+    padding: max(16px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  }
+  #picture { grid-area: picture; align-self: center; width: 100%; }
+  #picture text { font: italic 600 40px Geist, sans-serif; text-anchor: middle; dominant-baseline: central; }
+  #done { grid-area: done; width: 100%; }
+  #list { grid-area: list; overflow-y: auto; touch-action: pan-y; overscroll-behavior: contain; scrollbar-width: none; }
+  #list h2 { font-size: 15px; color: var(--dim); font-weight: 600; margin: 16px 0 8px; }
+  #list h2:first-child { margin-top: 0; }
+  .choices { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .choices button { height: 44px; min-width: 44px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--raised); color: var(--ink); font: inherit; font-size: 15px; transition: background-color .15s, box-shadow .15s; }
+  .choices button.on { background: var(--mine); color: var(--deep); }
+  .choices .swatch { width: 44px; padding: 0; border-radius: 50%; background: var(--c); transform: scale(.7); transition: transform .15s; }
+  .choices .swatch.on { background: var(--c); transform: none; }
+  .choices output { min-width: 44px; text-align: center; font-size: 24px; font-variant-numeric: tabular-nums; }
+  @media (orientation: portrait) { #shop { grid-template: "picture" auto "list" 1fr "done" auto / minmax(0, 1fr); } }
+  #pad {
+    display: grid; grid-template: "head head" auto "arrows go" 1fr "extra extra" auto / 1fr 1fr; gap: 12px 24px;
+    padding: max(16px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  }
+  #pad button { border: 0; border-radius: 16px; background: var(--raised); color: var(--ink); font: inherit; font-size: 19px; transition: background-color .15s; }
+  #pad button:active { background: #3a6478; }
+  #head { grid-area: head; display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+  #head h1 { font-size: 28px; }
+  #arrows { grid-area: arrows; align-self: center; justify-self: center; width: min(100%, 300px, 56vh); aspect-ratio: 1; display: grid; grid-template: ". up ." 1fr "left . right" 1fr ". down ." 1fr / 1fr 1fr 1fr; gap: 6px; }
+  #arrows svg { width: 34%; min-width: 24px; fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+  #choose { grid-area: go; display: flex; flex-direction: column; gap: 12px; justify-content: center; }
+  #pad #enter { flex: 1; max-height: 180px; min-height: 72px; font-size: 24px; background: var(--mine); color: var(--deep); }
+  #pad #enter:active { background: color-mix(in srgb, var(--mine) 80%, #fff); }
+  #pad #escape { height: 64px; }
+  #extra { grid-area: extra; display: flex; flex-wrap: wrap; gap: 10px; }
+  #extra:empty { display: none; }
+  #extra button { flex: 1; min-width: 100px; height: 52px; font-size: 16px; }
+  #alone { display: none; position: absolute; left: 50%; top: max(8px, env(safe-area-inset-top)); transform: translateX(-50%); gap: 10px; }
+  #drive[data-alone] #alone { display: flex; }
+  #alone button { height: 48px; padding: 0 18px; border: 0; border-radius: 12px; background: var(--raised); color: var(--ink); font: inherit; font-size: 15px; white-space: nowrap; }
+  #alone button:active { background: #3a6478; }
+  @media (orientation: portrait) { #alone { top: calc(max(8px, env(safe-area-inset-top)) + 64px); } }
+  #lost { position: fixed; z-index: 2; left: 0; right: 0; top: 0; padding: max(12px, env(safe-area-inset-top)) 12px 12px; text-align: center; background: #7a2417; }
 </style>
+
+<video id="awake" playsinline disablepictureinpicture disableremoteplayback tabindex="-1" aria-hidden="true"></video>
 
 <form id="form">
   <h1>Tenths</h1>
-  <input id="name" maxlength="10" placeholder="Your name" aria-label="Your name" autocomplete="off" autocapitalize="words" enterkeyhint="go">
+  <input id="name" maxlength="10" placeholder="Your name" aria-label="Your name" autocomplete="off" autocorrect="off" spellcheck="false" autocapitalize="words" enterkeyhint="go">
   <button class="go">Join</button>
 </form>
 
 <main id="wait" hidden>
   <h1 id="big"></h1>
   <p id="small"></p>
-  <button class="go" id="main"></button>
-  <button class="other" id="other"></button>
+  <p id="game"></p>
+  <div id="buttons">
+    <button class="go" id="main"></button>
+    <button class="other" id="other"></button>
+    <button class="other" id="more" hidden></button>
+    <button class="other" id="home" hidden></button>
+    <button class="other" id="car" hidden>Your car</button>
+  </div>
+  <p id="delay"></p>
+</main>
+
+<main id="shop" hidden>
+  <svg id="picture" viewBox="0 0 460 132" role="img" aria-label="Your car"></svg>
+  <button class="go" id="done">Done</button>
+  <div id="list"></div>
+</main>
+
+<main id="pad" hidden>
+  <div id="head"><h1 id="where"></h1><p id="who"></p></div>
+  <div id="arrows">
+    <button data-press="0" style="grid-area: up" aria-label="Up"><svg viewBox="0 0 24 24"><path d="M5 15 12 8 19 15"/></svg></button>
+    <button data-press="2" style="grid-area: left" aria-label="Left"><svg viewBox="0 0 24 24"><path d="M15 5 8 12 15 19"/></svg></button>
+    <button data-press="3" style="grid-area: right" aria-label="Right"><svg viewBox="0 0 24 24"><path d="M9 5 16 12 9 19"/></svg></button>
+    <button data-press="1" style="grid-area: down" aria-label="Down"><svg viewBox="0 0 24 24"><path d="M5 9 12 16 19 9"/></svg></button>
+  </div>
+  <div id="choose">
+    <button data-press="4" id="enter"></button>
+    <button data-press="5" id="escape"></button>
+  </div>
+  <div id="extra"></div>
 </main>
 
 <main id="drive" hidden>
   <div id="stick"><div id="base"><div id="knob"></div></div></div>
-  <div id="pedals"><div class="pedal" id="brake">Brake</div><div class="pedal" id="gas">Gas</div></div>
-  <div id="top"><b id="place"></b><span id="note"></span></div>
+  <div class="pedal" id="brake">Brake</div>
+  <div class="pedal" id="gas">Gas</div>
+  <div id="top"></div>
+  <div id="role" role="status"></div>
   <p id="turn">Turn your phone sideways</p>
   <button id="back">Last checkpoint</button>
+  <div id="alone"><button data-press="6">Start over</button><button data-press="5">Leave</button></div>
 </main>
 
 <div id="lost" role="status" hidden>Connection lost, trying again</div>
@@ -90,23 +180,42 @@
 <script>
 const $ = id => document.getElementById(id);
 const kept = {
-  get(k) { try { return localStorage.getItem(k) } catch { return null } },
-  set(k, v) { try { localStorage.setItem(k, v) } catch {} },
+  get(k, box = 'localStorage') { try { return window[box].getItem(k) } catch { return null } },
+  set(k, v, box = 'localStorage') { try { window[box].setItem(k, v) } catch {} },
 };
 let token = kept.get('token');
 if (!token) {
   token = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
   kept.set('token', token);
 }
-let name = '', socket, mode = 'form';
-$('name').value = kept.get('name') || '';
+let name = kept.get('name') || '', mode = 'form', shown = 0;
+$('name').value = name;
 
 function screen(next) {
+  if (next !== mode) shown = performance.now();
   mode = next;
   $('form').hidden = next !== 'form';
   $('wait').hidden = next !== 'wait';
+  $('shop').hidden = next !== 'shop';
+  $('pad').hidden = next !== 'pad';
   $('drive').hidden = next !== 'drive';
-  if (next === 'drive') { place(); } else { letGo(); }
+  if (next === 'drive') { rest(); fingers.forEach(land) }
+  feel();
+}
+function wait(big, small, main = '', other = '', more = '', home = '') {
+  $('big').textContent = big;
+  $('small').textContent = small;
+  $('main').textContent = main;
+  $('main').hidden = !main;
+  $('other').textContent = other;
+  $('other').hidden = !other;
+  $('more').textContent = more;
+  $('more').hidden = !more;
+  $('home').textContent = home;
+  $('home').hidden = !home;
+  $('car').hidden = !shelf;
+  showDelay();
+  if (mode !== 'shop') screen('wait');
 }
 
 $('form').onsubmit = e => {
@@ -114,121 +223,363 @@ $('form').onsubmit = e => {
   name = $('name').value.trim();
   if (!name) { $('name').focus(); return }
   kept.set('name', name);
+  kept.set('in', '1', 'sessionStorage');
   $('name').blur();
-  // Android turns the phone sideways by itself in full screen. iPhones have neither.
-  document.documentElement.requestFullscreen?.().then(() => screen_lock()).catch(() => {});
   connect();
 };
-const screen_lock = () => window.screen.orientation?.lock?.('landscape').catch(() => {});
 
+// Browsers only do these from a tap. Android turns the phone sideways by itself in full screen, iPhones have neither.
+addEventListener('click', e => {
+  if (mode === 'form' && !(e.target.closest('.go') && $('name').value.trim())) return;
+  stayAwake();
+  if (document.fullscreenElement || !matchMedia('(pointer: coarse)').matches) return;
+  document.documentElement.requestFullscreen?.({ navigationUI: 'hide' })
+    .then(() => window.screen.orientation?.lock?.('landscape')).catch(() => {});
+});
+
+// Pages without https may not ask to keep the screen on, but it stays on while a film plays. This one is empty and
+// silent. It has a sound track and does not loop, because iPhones ignore it otherwise.
+const film = $('awake');
+fetch('/awake').then(r => r.blob()).then(b => { film.src = URL.createObjectURL(b) }).catch(() => {});
+film.ontimeupdate = () => { if (film.currentTime > film.duration - 3) film.currentTime = 0 };
+function stayAwake() {
+  if (!film.paused) return;
+  // The player's own music goes on.
+  if (navigator.audioSession) navigator.audioSession.type = 'ambient';
+  film.play().catch(() => {});
+}
+
+// The game answers everything the phone says, so silence means that the connection is gone. Browsers find that out
+// much later by themselves.
+const SILENCE = 1500;
+let socket, heard = 0, again;
 function connect() {
+  clearTimeout(again);
+  hangUp();
+  heard = performance.now();
   socket = new WebSocket(`ws://${location.host}/join`);
-  socket.onopen = () => {
-    $('lost').hidden = true;
-    socket.send(`hello\t${token}\t${name}`);
-    sent = '';
-  };
+  socket.onopen = () => { say(`hello\t${token}\t${name}`); sent = '' };
   socket.onmessage = e => {
+    heard = performance.now();
+    if (!$('lost').hidden) $('lost').hidden = true;
     const [what, ...rest] = e.data.split('\t');
+    if (what === 'ok') { measure(heard - rest[0] / 10); return }
     if (what === 'buzz') { navigator.vibrate?.(+rest[0]); return }
-    const [next, color, big, small, main, other] = rest;
-    document.documentElement.style.setProperty('--mine', color);
-    if (next === 'drive') {
-      $('place').textContent = big;
-      $('note').textContent = small;
-    } else {
-      $('big').textContent = big;
-      $('small').textContent = small;
-      $('main').textContent = main;
-      $('main').hidden = !main;
-      $('other').textContent = other;
-      $('other').hidden = !other;
+    if (what === 'game') {
+      const name = document.createElement('b');
+      name.textContent = rest[1];
+      $('game').replaceChildren(name, document.createElement('br'), rest[2]);
+      return;
     }
-    if (next !== mode) screen(next);
+    if (what === 'role') { $('drive').dataset.role = rest[0]; $('role').textContent = rest[1]; return }
+    if (what === 'shelf') { stock(rest); return }
+    if (what === 'moved') { hangUp(); shelf = null; screen('wait'); wait('Tenths', 'You drive in another tab now.', 'Drive here'); return }
+    if (what === 'pad') { lead(rest); return }
+    if (what === 'alone') {
+      document.documentElement.style.setProperty('--mine', '#e2553d');
+      $('drive').dataset.alone = '1';
+      $('drive').dataset.role = 'none';
+      $('role').textContent = '';
+      $('top').textContent = rest[0];
+      if (mode !== 'drive') screen('drive');
+      return;
+    }
+    delete $('drive').dataset.alone;
+    const [page, color, big, small, main, other, more, home] = rest;
+    document.documentElement.style.setProperty('--mine', color);
+    if (page === 'drive') {
+      $('top').textContent = big;
+      if (mode !== 'drive') screen('drive');
+    } else {
+      wait(big, small, main, other, more, home);
+    }
   };
-  socket.onclose = () => {
-    $('lost').hidden = false;
-    setTimeout(connect, 700);
-  };
+  socket.onclose = () => { $('lost').hidden = false; again = setTimeout(connect, 500) };
 }
-const say = words => { if (socket?.readyState === 1) socket.send(words) };
-$('main').onclick = () => say('tap\t0');
-$('other').onclick = () => say('tap\t1');
-
-// The joystick starts wherever the thumb lands. Only left and right count.
-const REACH = 58;
-let thumb = null, from = [0, 0], steer = 0;
-const feet = new Map();
-
-function place() {
-  const box = $('stick').getBoundingClientRect();
-  middle(box.width * 0.5, box.height - Math.min(150, box.height * 0.42));
+function hangUp() {
+  if (!socket) return;
+  socket.onopen = socket.onmessage = socket.onclose = null;
+  socket.close();
+  socket = null;
 }
-function middle(x, y) {
-  $('base').style.left = x + 'px';
-  $('base').style.top = y + 'px';
-  $('knob').style.transform = '';
-}
-$('stick').onpointerdown = e => {
-  if (thumb !== null) return;
-  thumb = e.pointerId;
-  $('stick').setPointerCapture(thumb);
-  const box = $('stick').getBoundingClientRect();
-  from = [e.clientX, e.clientY];
-  middle(e.clientX - box.left, e.clientY - box.top);
-};
-$('stick').onpointermove = e => {
-  if (e.pointerId !== thumb) return;
-  const [x, y] = [e.clientX - from[0], e.clientY - from[1]];
-  const k = Math.min(1, REACH / (Math.hypot(x, y) || 1));
-  $('knob').style.transform = `translate(${x * k}px, ${y * k}px)`;
-  const pull = Math.max(0, Math.min(1, (Math.abs(x) - 4) / (REACH - 4)));
-  steer = Math.round(Math.sign(x) * pull ** 1.25 * 127);
-  tell();
-};
-$('stick').onpointerup = $('stick').onpointercancel = e => {
-  if (e.pointerId !== thumb) return;
-  thumb = null;
-  steer = 0;
-  place();
-  tell();
-};
+// The page itself was away, or the network was: the old connection is not worth a try.
+function back() { if (socket && !document.hidden) { connect(); if (film.src) stayAwake() } }
+addEventListener('online', back);
+addEventListener('pageshow', e => { if (e.persisted) back() });
+document.addEventListener('visibilitychange', () => { if (document.hidden) letGo(); else back() });
 
-// A thumb can slide from one pedal to the other, and press both on the edge between them.
-const pedals = { gas: 1, brake: 2, back: 4 };
-function press(e) {
-  let held = 0;
-  for (const id in pedals) {
-    const r = $(id).getBoundingClientRect(), near = id === 'back' ? 0 : 16;
-    if (e.clientX > r.left - near && e.clientX < r.right + near && e.clientY > r.top - near && e.clientY < r.bottom + near) held |= pedals[id];
+// The arrows and buttons that lead the menus of the game. Each says its number.
+function lead([title, name, go, back, ...more]) {
+  document.documentElement.style.setProperty('--mine', '#e2553d');
+  $('where').textContent = title;
+  $('who').textContent = name;
+  $('enter').textContent = go;
+  $('enter').hidden = !go;
+  $('escape').textContent = back;
+  $('escape').hidden = !back;
+  $('extra').replaceChildren();
+  for (let i = 0; i + 1 < more.length; i += 2) {
+    const b = document.createElement('button');
+    b.textContent = more[i];
+    b.dataset.press = more[i + 1];
+    $('extra').append(b);
   }
-  feet.set(e.pointerId, held);
-  tell();
+  if (mode !== 'pad') screen('pad');
 }
-for (const el of [$('pedals'), $('back')]) {
-  el.onpointerdown = e => { el.setPointerCapture(e.pointerId); press(e) };
-  el.onpointermove = e => { if (feet.has(e.pointerId)) press(e) };
-  el.onpointerup = el.onpointercancel = e => { feet.delete(e.pointerId); tell() };
+addEventListener('click', e => {
+  const no = e.target.closest('[data-press]')?.dataset.press;
+  // A thumb that still held the gas at the finish must not press what comes up under it.
+  if (no === undefined || performance.now() - shown < (mode === 'pad' ? 300 : 0)) return;
+  say(`press\t${no}`);
+  navigator.vibrate?.(8);
+});
+
+// The car: which one, and how it looks. The game says what is open, the phone remembers what you chose.
+// A look is a line of numbers, in the order of the rows.
+const CARS = ['Swift', 'Needle', 'Badger', 'Heron', 'Wasp', 'Bison', 'Lynx', 'Kite'], SECOND = 1, FINISH = 2, PATTERN = 3, WHEELS = 4, RIM = 5, LAMPS = 6, PLATE = 7, NUMBER = 8;
+let shelf = null, own = JSON.parse(kept.get('own') || 'null');
+function stock([car, ...rest]) {
+  const looks = rest.slice(0, CARS.length).map(l => l.split(' ').map(Number));
+  const rows = rest.slice(CARS.length).map(r => {
+    const [name, ...open] = r.split('|');
+    return { name, open: open.map(o => { const [no, label, color] = o.split(','); return { no: +no, label, color } }) };
+  });
+  shelf = { car: +car, looks, rows };
+  if (own) {
+    shelf.car = own.car;
+    for (const i in own.looks) shelf.looks[i] = own.looks[i].map((v, r) => r === NUMBER || rows[r].open.some(o => o.no === v) ? v : looks[i][r]);
+    say(`look\t${shelf.car}\t${shelf.looks[shelf.car].join(' ')}`);
+  }
+  $('car').hidden = false;
+  if (mode === 'shop') lay();
 }
-function letGo() {
-  thumb = null;
-  steer = 0;
-  feet.clear();
-  tell();
+function choose(change) {
+  change();
+  own = { car: shelf.car, looks: { ...own?.looks, [shelf.car]: shelf.looks[shelf.car] } };
+  kept.set('own', JSON.stringify(own));
+  say(`look\t${shelf.car}\t${shelf.looks[shelf.car].join(' ')}`);
+  navigator.vibrate?.(8);
+  lay();
+}
+function lay() {
+  const look = shelf.looks[shelf.car], list = $('list'), at = list.scrollTop;
+  list.replaceChildren();
+  const row = (name, ...inside) => {
+    const h = document.createElement('h2'), box = document.createElement('div');
+    h.textContent = name;
+    box.className = 'choices';
+    box.append(...inside);
+    list.append(h, box);
+  };
+  const pick = (label, on, change, color) => {
+    const b = document.createElement('button');
+    if (color) { b.className = 'swatch'; b.style.setProperty('--c', color); b.ariaLabel = label } else b.textContent = label;
+    b.classList.toggle('on', on);
+    b.ariaPressed = on;
+    b.onclick = () => choose(change);
+    return b;
+  };
+  row('Car', ...CARS.map((name, i) => pick(name, i === shelf.car, () => shelf.car = i)));
+  for (const r of [FINISH, PATTERN, SECOND, WHEELS, RIM, NUMBER, PLATE, LAMPS]) {
+    const { name, open } = shelf.rows[r];
+    if (r === NUMBER) {
+      const n = document.createElement('output');
+      n.textContent = look[r];
+      const by = d => pick(d > 0 ? '+' + d : '−' + -d, false, () => look[r] = (look[r] + d + 100) % 100);
+      row(name, by(-10), by(-1), n, by(1), by(10));
+    } else row(name, ...open.map(o => pick(o.label, look[r] === o.no, () => look[r] = o.no, o.color)));
+  }
+  list.scrollTop = at;
+  draw(look);
+}
+
+// The car from the side, in simple shapes.
+const WING = '<path d="M20 60 28 34M50 56 52 34" stroke="#15181b" stroke-width="4"/><rect x="4" y="29" width="66" height="6" rx="3" fill="#15181b"/>';
+const BODIES = [
+  { body: 'M14 98 11 70Q14 58 40 56L92 50Q150 22 215 20 262 22 300 48 380 52 432 78 448 88 446 100L378 102A32 32 0 0 0 314 102L134 102A32 32 0 0 0 70 102L20 102Z', glass: 'M134 49Q172 30 214 28 248 30 280 50Z', over: '<rect x="4" y="33" width="58" height="5" rx="2" fill="#15181b"/><path d="M34 36 40 58" stroke="#15181b" stroke-width="4"/>', no: [222, 78], lamp: [414, 74] },
+  { body: 'M22 100 20 76 34 58 118 54 168 32 192 30 198 58 246 60 300 72 438 94 446 102 60 106Z', glass: '', open: true, over: '<rect x="4" y="32" width="46" height="34" rx="4" fill="#15181b"/><circle cx="216" cy="50" r="13" fill="var(--second)"/><path d="M212 47h17v6h-16z" fill="#15181b"/><path d="M396 104h58v6h-58z" fill="#15181b"/>', no: [262, 84], lamp: [430, 92], size: 26 },
+  { body: 'M16 102 13 62 34 28Q44 17 90 16L208 18Q236 20 264 50L400 57Q440 62 444 84L446 102 382 102A36 36 0 0 0 310 102L138 102A36 36 0 0 0 66 102Z', glass: 'M44 48 54 28 98 26 98 48ZM106 48 106 26 162 26 164 48ZM172 48 170 26 206 27Q226 30 246 50Z', over: WING.replaceAll('29', '6').replace('M20 60 28 34M50 56 52 34', 'M30 34 34 10M56 24 58 10'), no: [196, 76], lamp: [432, 72] },
+  { body: 'M14 84Q14 64 60 56 90 30 150 26 190 26 216 52 300 44 380 56 440 64 446 88 446 100 436 102L378 102A32 32 0 0 0 314 102L134 102A32 32 0 0 0 70 102L24 102Q14 96 14 84Z', glass: 'M88 52Q112 34 150 33 180 34 200 53Z', over: '', no: [228, 78], lamp: [422, 72] },
+  { body: 'M62 92Q58 62 100 60 140 62 146 84L160 62 190 54 204 40 218 58 262 62 300 66Q306 60 346 58 388 62 390 90L380 92Q372 70 346 70 316 72 306 102L144 104Q134 72 104 72 74 74 70 96Z', glass: 'M250 60Q270 44 284 64Z', open: true, over: '<path d="M186 62V36M206 62V36M140 66 186 40" stroke="#15181b" stroke-width="5"/><path d="M300 66 420 84 424 98 300 102z" fill="var(--mine)"/><circle cx="224" cy="46" r="13" fill="var(--second)"/><path d="M222 43h15v6h-14z" fill="#15181b"/><path d="M392 100h52v5h-52z" fill="#15181b"/>', no: [224, 84], lamp: [418, 78], size: 28 },
+  { body: 'M12 98 10 62Q10 52 26 48L80 48Q140 24 196 22 240 22 272 48L430 52Q444 54 446 66L446 102 378 102A32 32 0 0 0 314 102L134 102A32 32 0 0 0 70 102L18 102Z', glass: 'M150 47Q176 30 200 28 236 28 258 48Z', over: '<path d="M306 50V34L346 24H360V50z" fill="#15181b"/><path d="M8 48 4 34 44 48z" fill="var(--mine)"/><path d="M150 104H300" stroke="#b9bcbe" stroke-width="7"/>', no: [220, 78], lamp: [438, 72] },
+  { body: 'M22 102 18 56 60 50 130 30 170 14 214 13Q236 16 268 46L380 62Q426 74 430 100L380 102A34 34 0 0 0 312 102L136 102A34 34 0 0 0 68 102Z', glass: 'M166 46 176 22 210 20Q230 22 252 46Z', over: '<path d="M24 52 30 18H78L70 28H42L40 52z" fill="var(--mine)"/><path d="M150 18 182 4H200V16z" fill="#15181b"/><path d="M372 60 384 40H410L412 72z" fill="var(--mine)"/>', no: [212, 78], lamp: [408, 56] },
+  { body: 'M4 78 6 66 100 46Q160 24 206 24 242 26 268 52 330 52 390 62 446 76 450 98L442 102 378 102A32 32 0 0 0 314 102L70 102 40 92Z', glass: 'M144 48Q176 32 206 31 236 32 254 52Z', over: '<path d="M4 72 2 32 26 36 56 58z" fill="var(--mine)"/><path d="M0 36H40" stroke="#15181b" stroke-width="5"/><path d="M96 48 190 46" stroke="var(--second)" stroke-width="6"/>', no: [218, 78], lamp: [416, 78] },
+];
+const two = (w, h, inside) => `<pattern id="p" width="${w}" height="${h}" patternUnits="userSpaceOnUse">${inside}</pattern>`;
+const fill = '<rect width="460" height="132" fill="url(#p)"/>';
+const PATTERNS = [
+  () => '',
+  b => `<path d="${b.body}" fill="none" stroke="var(--second)" stroke-width="16"/><rect y="66" width="460" height="66" fill="var(--mine)"/>`,
+  () => '<path d="M0 76H460V132H0zM0 68H460V72H0z"/>',
+  () => '<path d="M250 0H320L210 132H140zM334 0H344L234 132H224z"/>',
+  () => [90, 150, 210, 270, 330, 390].map((x, i) => `<path opacity="${.25 + i * .15}" d="M${x} 0h26l34 62-34 70h-26l34-70z"/>`).join(''),
+  () => two(30, 30, '<circle cx="8" cy="8" r="6"/><circle cx="23" cy="23" r="6"/>') + fill,
+  () => '<path d="M0 60 60 40 90 80 40 132H0zM70 30 140 10 170 60 100 78zM180 66 260 50 240 110 150 120zM280 40 350 60 330 92 262 100zM370 60 460 50V100L380 90z"/>',
+  () => [0, 1, 2, 3, 4, 5, 6].map(i => `<path fill="none" stroke="var(--second)" stroke-width="3" d="M0 ${20 + i * 16}C90 ${i * 18} 150 ${60 + i * 12} 240 ${30 + i * 15}S380 ${10 + i * 20} 460 ${40 + i * 14}"/>`).join(''),
+  () => two(32, 32, '<path d="M0 0h16v16H0zM16 16h16v16H16z"/>') + '<path d="M0 0H190L150 132H0z" fill="url(#p)"/>',
+  () => two(24, 30, '<path d="M12 3 20 15 12 27 4 15z"/><path d="M0 0h4v4H0zM20 0h4v4h-4zM0 26h4v4H0zM20 26h4v4h-4z"/>') + '<path d="M0 60H460V100H0z" fill="url(#p)"/>',
+  () => '<path d="M0 96 170 58 160 78 330 48 316 68 460 44V62L296 92 308 72 140 106 152 86 0 118z"/>',
+];
+// How many spokes, how wide, how far they lean, and what is at their ends.
+const SPOKES = [[10, 3, 0, 5], [5, 5, 0, 12], [8, 7, 0, 0], [24, 1.2, 9, 0], [12, 3, 5, 0], [16, 3.5, 12, 0], [5, 0, 0, 0], [6, 4, 0, 9]];
+function wheel(x, r, look) {
+  const [n, wide, lean, fork] = SPOKES[look[WHEELS]], rim = shelf.rows[RIM].open.find(o => o.no === look[RIM])?.color, end = r * .68;
+  const turns = Array.from({ length: n }, (_, i) => `<g transform="rotate(${360 / n * i})">${wide
+    ? fork ? `<path d="M0 0V${-end * .5}M0 ${-end * .4} ${-fork / 2} ${-end}M0 ${-end * .4} ${fork / 2} ${-end}"/>` : `<path d="M0 0 ${lean} ${-end}"/>`
+    : `<circle cy="${-end * .66}" r="3" fill="#15181b" stroke="none"/>`}</g>`);
+  return `<g transform="translate(${x} 92)"><circle r="${r}" fill="#121416"/><circle r="${r * .72}" fill="${wide ? '#26292c' : rim}"/><g stroke="${rim}" stroke-width="${wide || 1}" fill="none">${turns.join('')}</g><circle r="${r * .72}" fill="none" stroke="${rim}" stroke-width="2.5"/><circle r="4" fill="${rim}"/></g>`;
+}
+function draw(look) {
+  const b = BODIES[shelf.car], light = shelf.rows[LAMPS].open.find(o => o.no === look[LAMPS])?.color;
+  $('picture').style.setProperty('--second', shelf.rows[SECOND].open.find(o => o.no === look[SECOND])?.color);
+  // How bright the light on top is, and how dark the lower part: gloss, metal, matte, pearl, candy, polished.
+  const [top, low] = [[.35, .25], [.45, .4], [.06, .12], [.5, .2], [.3, .5], [.75, .55]][look[FINISH]];
+  const size = b.size || 40, [x, y] = b.no, plate = look[PLATE];
+  const number = plate === 3 ? '' : (plate === 1 ? `<circle cx="${x}" cy="${y}" r="${size * .66}" fill="#f2ede1"/>` : plate === 2 ? `<path d="M${x - size * .62} ${y - size * .55}h${size * 1.4}l-6 ${size * 1.1}h-${size * 1.4}z" fill="#15181b"/>` : '')
+    + `<text x="${x}" y="${y}" style="font-size:${size}px" ${plate === 1 ? 'fill="#15181b"' : 'fill="#f2ede1"'} ${plate ? '' : 'stroke="#15181b" stroke-width="5" paint-order="stroke"'}>${look[NUMBER]}</text>`;
+  $('picture').innerHTML = `<defs><clipPath id="b"><path d="${b.body}"/></clipPath><linearGradient id="g" x2="0" y2="1"><stop stop-color="#fff" stop-opacity="${top}"/><stop offset=".42" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-opacity="0"/><stop offset="1" stop-opacity="${low}"/></linearGradient></defs>
+    <ellipse cx="230" cy="122" rx="222" ry="6" fill="#050d11"/>${b.open ? '' : '<path d="M60 70H390V108H60z" fill="#0a0c0d"/>'}
+    ${b.open ? b.over : ''}<g clip-path="url(#b)"><path d="${b.body}" fill="var(--mine)"/><g fill="var(--second)">${PATTERNS[look[PATTERN]](b)}</g><path d="${b.body}" fill="url(#g)"/></g>
+    <path d="${b.glass}" fill="#10181d"/>${b.open ? '' : b.over}<ellipse cx="${b.lamp[0]}" cy="${b.lamp[1]}" rx="9" ry="5" transform="rotate(24 ${b.lamp})" fill="${light}"/>${number}
+    ${wheel(102, 29, look)}${wheel(346, 29, look)}`;
+}
+$('car').onclick = () => { screen('shop'); lay() };
+$('done').onclick = () => screen('wait');
+
+let said = 0;
+function say(words) {
+  if (socket?.readyState !== 1) return false;
+  socket.send(words);
+  said = performance.now();
+  return true;
+}
+const clock = () => Math.round(performance.now() * 10);
+setInterval(() => {
+  if (!socket) return;
+  if (performance.now() - heard > SILENCE) { $('lost').hidden = false; connect() }
+  else if (mode === 'drive') tell(true);
+  else if (performance.now() - said > 400) say(`here\t${clock()}`);
+  // Not a whole number of game frames, or every message would wait equally long for the next one.
+}, 45);
+
+const delays = [];
+let raced = false;
+function measure(ms) {
+  // A radio that rests between two messages is slower, so once there was a race only driving counts.
+  if (mode === 'drive' && !raced) { raced = true; delays.length = 0 }
+  if (raced && mode !== 'drive') return;
+  delays.push(ms);
+  if (delays.length > 40) delays.shift();
+  if (mode === 'wait') showDelay();
+}
+function showDelay() {
+  if (delays.length) $('delay').textContent = `Touch to car ${Math.round([...delays].sort((a, b) => a - b)[delays.length >> 1])} ms`;
+}
+
+// A thumb that still held the gas at the finish must not press a button that comes up under it.
+for (const [id, no] of [['main', 0], ['other', 1], ['more', 2], ['home', 3]]) {
+  $(id).onclick = () => { if (!socket) connect(); else if (performance.now() - shown > 500) say(`tap\t${no}`) };
+}
+
+// The left half steers from wherever the thumb lands, and only left and right count. On the right a thumb can slide
+// from one pedal to the other, and press both on the edge between them.
+// Narrow phones held upright have less room, so there the wheel turns with a shorter way.
+const SLACK = 16, EDGE = 14;
+let reach = 58;
+const GAS = 1, BRAKE = 2, BACK = 4;
+const fingers = new Map();
+let steer = 0, held = 0;
+
+function land(f) {
+  const button = $('back').getBoundingClientRect();
+  if (f.x > button.left && f.y < button.bottom + 4) f.on = 'back';
+  else if (f.x > $('stick').getBoundingClientRect().right) f.on = 'pedals';
+  else if ([...fingers.values()].some(o => o !== f && o.on === 'stick')) f.on = '';
+  else { f.on = 'stick'; f.from = f.x; f.high = f.y }
+}
+function rest() {
+  const box = $('stick').getBoundingClientRect();
+  reach = Math.min(58, box.width * .25);
+  $('stick').style.setProperty('--reach', reach + 'px');
+  base(box.width / 2, box.top + box.height * .6);
+  for (const f of fingers.values()) f.on = '';
+}
+function base(x, y) {
+  const top = $('stick').getBoundingClientRect().top;
+  $('base').style.left = x + 'px';
+  $('base').style.top = y - top + 'px';
+}
+
+/** Turns all fingers into a wheel and pedals. */
+function feel() {
+  const before = [steer, held];
+  steer = held = 0;
+  let thumb;
+  if (mode === 'drive') {
+    const border = $('gas').getBoundingClientRect().left - 4;
+    for (const f of fingers.values()) {
+      if (f.on === 'stick') thumb = f;
+      if (f.on === 'back') held |= BACK;
+      if (f.on === 'pedals') held |= (f.x > border - EDGE ? GAS : 0) | (f.x < border + EDGE ? BRAKE : 0);
+    }
+  }
+  if (thumb) {
+    // The middle follows a thumb that goes too far, so turning back works at once.
+    thumb.from = Math.max(thumb.x - reach - SLACK, Math.min(thumb.x + reach + SLACK, thumb.from));
+    const x = thumb.x - thumb.from;
+    const pull = Math.max(0, Math.min(1, (Math.abs(x) - 4) / (reach - 4)));
+    steer = Math.round(Math.sign(x) * pull ** 1.25 * 127);
+    base(thumb.from, thumb.high);
+    $('knob').style.transform = `translateX(${Math.max(-reach, Math.min(reach, x))}px)`;
+  } else {
+    $('knob').style.transform = '';
+  }
+  for (const [id, bit] of [['gas', GAS], ['brake', BRAKE], ['back', BACK]]) $(id).classList.toggle('on', !!(held & bit));
+  // A tick for the thumb: a pedal goes down, or the wheel is all the way round.
+  if (held & ~before[1] || Math.abs(steer) === 127 && Math.abs(before[0]) !== 127) navigator.vibrate?.(12);
+  tell(false);
 }
 
 let sent = '';
-function tell() {
-  let held = 0;
-  for (const h of feet.values()) held |= h;
-  for (const id in pedals) $(id).classList.toggle('on', !!(held & pedals[id]));
+function tell(repeat) {
   const words = `wheel\t${steer}\t${held}`;
-  if (words !== sent && mode === 'drive') { say(words); sent = words }
+  if (mode !== 'drive' || !repeat && words === sent) return;
+  // On a slow network old positions must not queue up in front of new ones. The next repeat sends the newest.
+  if (socket?.bufferedAmount > 200) return;
+  if (say(`${words}\t${clock()}`)) sent = words;
 }
-addEventListener('resize', () => { if (mode === 'drive' && thumb === null) place() });
-addEventListener('blur', letGo);
-addEventListener('contextmenu', e => e.preventDefault());
-document.addEventListener('gesturestart', e => e.preventDefault());
-document.addEventListener('visibilitychange', () => { if (document.hidden) letGo() });
+function letGo() { fingers.clear(); feel() }
+
+addEventListener('pointerdown', e => {
+  if (e.target.closest('#alone')) return;
+  const f = { x: e.clientX, y: e.clientY, on: '' };
+  fingers.set(e.pointerId, f);
+  if (mode === 'drive') { land(f); feel() }
+});
+addEventListener('pointermove', e => {
+  const f = fingers.get(e.pointerId);
+  if (!f) return;
+  f.x = e.clientX;
+  f.y = e.clientY;
+  if (mode === 'drive') feel();
+});
+for (const up of ['pointerup', 'pointercancel']) addEventListener(up, e => { fingers.delete(e.pointerId); if (mode === 'drive') feel() });
+addEventListener('resize', () => {
+  if (mode !== 'drive' || [...fingers.values()].some(f => f.on === 'stick')) return;
+  rest();
+  fingers.forEach(land);
+  feel();
+});
+
+// iPhones zoom and swipe back from the edge unless a touch is refused. Others would only wait longer for each touch.
+if ('ongesturestart' in window) {
+  for (const type of ['touchstart', 'touchmove']) document.addEventListener(type, e => { if (mode === 'drive') e.preventDefault() }, { passive: false });
+}
+for (const type of ['contextmenu', 'gesturestart', 'dblclick', 'selectstart']) {
+  document.addEventListener(type, e => { if (mode !== 'form') e.preventDefault() });
+}
+
+// After a reload in the middle of a race the player is back in the car at once.
+if (name && kept.get('in', 'sessionStorage')) { wait(`Hi ${name}`, 'Joining'); connect() }
 </script>
 </html>

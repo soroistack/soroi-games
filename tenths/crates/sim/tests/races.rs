@@ -1,8 +1,10 @@
 use tenths_sim::bot::{self, Bot, Style};
 use tenths_sim::car::HZ;
 use tenths_sim::daily::{self, Date};
+use tenths_sim::ground::Land;
+use tenths_sim::make::Make;
 use tenths_sim::run::Run;
-use tenths_sim::track::Track;
+use tenths_sim::track::{Block, Plan, Track};
 use tenths_sim::{Event, Input, Race, tracks};
 
 fn all() -> impl Iterator<Item = Track> {
@@ -19,27 +21,25 @@ fn the_auto_driver_finishes_every_track() {
 }
 
 /// Keys only steer fully or not at all, and nobody taps faster than about twelve times a second. A clumsy driver may
-/// fall off now and then, but has to make it on one of a few tries.
+/// fall off or stand against a wall now and then and go back to the checkpoint three times, but has to make it on one
+/// of a few tries.
 #[test]
 fn keys_are_enough_for_every_track() {
     for track in all() {
         let tries = [(28.0, 0.0), (28.0, 0.3), (35.0, 0.0), (35.0, 0.3)];
-        assert!(
-            tries
-                .into_iter()
-                .any(|(nerve, cut)| finishes_on_keys(&track, nerve, cut)),
-            "{}",
-            track.name
-        );
+        let made: Vec<bool> = tries.into_iter().map(|(nerve, cut)| finishes_on_keys(&track, nerve, cut)).collect();
+        println!("{}: {made:?}", track.name);
+        assert!(made.contains(&true), "{}", track.name);
     }
 }
 
 fn finishes_on_keys(track: &Track, nerve: f64, cut: f64) -> bool {
     let mut bot = Bot::new(track, Style { nerve, cut, slide: 0.0 });
     let mut race = Race::new(track);
-    let mut steer = 0;
-    while race.finished.is_none() && race.ticks < 90 * HZ && !race.events.contains(&Event::Respawn)
-    {
+    let (mut steer, mut stands, mut back) = (0, 0, 0);
+    while race.finished.is_none() && race.ticks < 90 * HZ * track.laps.max(1) as u32 && back < 4 {
+        stands = if race.started && race.car.vel.length() < 4.0 { stands + 1 } else { 0 };
+        back += race.events.contains(&Event::Respawn) as u32;
         let i = bot.drive(&race);
         if race.ticks % 20 == 0 {
             steer = (i.steer as i32 / 40).signum() as i8 * 127;
@@ -48,6 +48,7 @@ fn finishes_on_keys(track: &Track, nerve: f64, cut: f64) -> bool {
             Input {
                 steer,
                 gas: i.gas || !race.started,
+                respawn: stands > 2 * HZ,
                 ..i
             },
             track,
@@ -59,15 +60,8 @@ fn finishes_on_keys(track: &Track, nerve: f64, cut: f64) -> bool {
 #[test]
 fn a_run_replays_exactly_after_saving() {
     for track in all() {
-        let (run, race) = bot::attempt(
-            &track,
-            Style {
-                nerve: 40.0,
-                cut: 0.6,
-                slide: 1.3,
-            },
-        )
-        .expect("finishes");
+        let run = bot::best(&track).expect("finishes");
+        let race = run.replay(&track).expect("same time");
         let loaded = Run::from_text(&run.to_text()).expect("reads back");
         assert_eq!(loaded, run);
         let again = loaded.replay(&track).expect("same time");
@@ -87,19 +81,21 @@ fn a_run_replays_exactly_after_saving() {
 /// new times here.
 #[test]
 fn the_rules_have_not_changed() {
+    // Every bit of every place counts: a last digit that rounds the other way can end in a wall seconds later.
+    let mut path = 0u64;
     let times: Vec<u32> = all()
+        .take(8)
         .map(|t| {
-            bot::attempt(
-                &t,
-                Style {
-                    nerve: 40.0,
-                    cut: 0.6,
-                    slide: 1.3,
-                },
-            )
-            .expect("finishes")
-            .0
-            .time
+            let style = Style { nerve: 32.0, cut: 0.6, slide: 1.3 };
+            let run = bot::attempt(&t, style).expect("finishes").0;
+            let mut race = Race::new(&t);
+            for input in &run.inputs {
+                race.step(*input, &t);
+                for v in race.car.pos.to_array() {
+                    path = (path.rotate_left(5) ^ v.to_bits()).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            run.time
         })
         .collect();
     let (_, today) = daily::build(Date {
@@ -108,8 +104,8 @@ fn the_rules_have_not_changed() {
         day: 22,
     });
     assert_eq!(
-        (times, today.time),
-        (vec![17_862, 27_249, 28_205, 26_967, 27_187, 32_894, 36_908, 31_098], 27_703)
+        (times, today.time, path),
+        (vec![49_689, 56_190, 52_505, 57_746, 54_988, 58_568, 62_133, 61_238], 45_904, 16937501189436431979)
     );
 }
 
@@ -174,6 +170,9 @@ fn off_the_road_the_car_drives_on_and_water_or_a_key_brings_it_back() {
     race.step(Input { respawn: true, ..blind }, &track);
     assert!(race.car.pos.distance(gate.pos) < 1.0);
 
+    while race.slow_left() > 0 {
+        race.step(Input::default(), &track);
+    }
     // Out at sea.
     let (lo, size) = track.ground.area();
     let sea = (0..10_000).map(|i| (lo.x + size.x * (i % 100) as f64 / 100.0, lo.y + size.y * (i / 100) as f64 / 100.0));
@@ -230,8 +229,105 @@ fn wild_driving_never_breaks_the_car() {
                 car.spin.length(),
                 track.name
             );
-            assert!(car.pos.y > -8.0, "sank on {}", track.name);
+            // A fast fall into the clouds goes a little under them before the rescue.
+            assert!(car.pos.y > -16.0, "sank on {}", track.name);
         }
         assert!(race.car.pos.distance(track.start.pos) < 5000.0);
+    }
+}
+
+/// Slides through this many degrees, lets go of everything but the gas, and says how much further the car turned.
+fn turned_after_letting_go(track: &Track, entry: f64, brake: f64, flick: f64) -> f64 {
+    let mut car = Race::new(track).car;
+    car.pos.z = -300.0;
+    car.vel = car.fwd() * entry;
+    let home = car.pos;
+    let (mut turned, mut last, mut free) = (0.0, car.vel, None);
+    for tick in 0..6 * HZ {
+        let at = tick as f64 / HZ as f64;
+        let steer = if free.is_some() { 0 } else if at < flick { -127 } else { 127 };
+        car.step(Input { steer, gas: true, brake: (flick..flick + brake).contains(&at), respawn: false }, track);
+        (car.pos.x, car.pos.z) = (home.x, home.z);
+        turned += last.cross(car.vel).y.atan2(last.dot(car.vel)).to_degrees();
+        last = car.vel;
+        if free.is_none() && -turned > 75.0 {
+            assert!(car.drift > 0.9, "it slides at {entry} m/s");
+            free = Some((tick, -turned));
+        }
+        if let Some((from, was)) = free
+            && tick > from + 2 * HZ
+        {
+            assert!(car.drift == 0.0 && car.vel.length() > entry * 0.9, "it grips and has kept its speed: {:.1} of {entry}", car.vel.length());
+            return -turned - was;
+        }
+    }
+    panic!("never got around");
+}
+
+#[test]
+fn a_slide_ends_with_the_steering() {
+    let track = Track::build(Plan { id: "plate", name: "Plate", seed: 0, land: Land::Coast, rails: false, high: 12.0, blocks: &[Block::Straight(1500.0)], laps: 0 });
+    for (entry, brake, flick) in [(30.0, 0.2, 0.0), (45.0, 0.2, 0.0), (45.0, 0.6, 0.0), (60.0, 0.4, 0.0), (45.0, 0.3, 0.35)] {
+        let more = turned_after_letting_go(&track, entry, brake, flick);
+        assert!(more.abs() < 15.0, "{entry} m/s, brake {brake} s, flick {flick} s: {more:.1} degrees further");
+    }
+}
+
+/// Letting go of a slide or steering against it ends it. It never swings over into one to the other side.
+#[test]
+fn a_slide_stays_on_its_side() {
+    let track = Track::build(Plan { id: "plate", name: "Plate", seed: 0, land: Land::Coast, rails: false, high: 12.0, blocks: &[Block::Straight(1500.0)], laps: 0 });
+    let start = Race::new(&track).car;
+    for make in Make::ALL {
+        for entry in [30.0, 45.0, 60.0] {
+            for (after, long) in [(0, 1.2), (-127, 1.2), (0, 0.5), (-127, 0.5)] {
+                let mut car = start.clone();
+                car.make = make;
+                car.pos.z = -300.0;
+                car.vel = car.fwd() * entry;
+                let home = car.pos;
+                // A gripping car leans on its tyres a little in every corner.
+                let mut grips = car.clone();
+                for _ in 0..HZ {
+                    grips.step(Input { steer: -127, gas: true, brake: false, respawn: false }, &track);
+                    (grips.pos.x, grips.pos.z) = (home.x, home.z);
+                }
+                let usual = if after == 0 { 0.0 } else { -grips.slip().to_degrees() };
+                let (mut past, mut deep, mut over) = (0.0f64, 0.0f64, None);
+                for tick in 0..5 * HZ {
+                    let at = tick as f64 / HZ as f64;
+                    let free = at >= long;
+                    car.step(Input { steer: if free { after } else { 127 }, gas: true, brake: at < 0.3, respawn: false }, &track);
+                    (car.pos.x, car.pos.z) = (home.x, home.z);
+                    let slip = car.slip().to_degrees();
+                    deep = deep.max(slip);
+                    if free && over.is_none() {
+                        past = past.max(-slip);
+                        if car.drift == 0.0 {
+                            over = Some(at - long);
+                        }
+                    }
+                    if let Some(o) = over {
+                        if at - long < o + 0.4 { past = past.max(-slip); }
+                        assert!(car.drift == 0.0, "{make:?} at {entry} m/s slides again after {after}");
+                    }
+                }
+                assert!(deep > 15.0 && over.is_some() && past < usual + 2.0, "{make:?} at {entry} m/s: {past:.1} degrees to the other side");
+            }
+            // The other way needs the brake again.
+            let mut car = start.clone();
+            car.make = make;
+            car.pos.z = -300.0;
+            car.vel = car.fwd() * entry;
+            let home = car.pos;
+            for steer in [127, -127] {
+                for tick in 0..HZ {
+                    let brake = (tick as f64) < 0.3 * HZ as f64;
+                    car.step(Input { steer, gas: true, brake, respawn: false }, &track);
+                    (car.pos.x, car.pos.z) = (home.x, home.z);
+                }
+                assert!(car.drift > 0.9 && car.slip().to_degrees() * steer as f64 > 10.0 * 127.0, "{make:?} at {entry} m/s slides to both sides");
+            }
+        }
     }
 }

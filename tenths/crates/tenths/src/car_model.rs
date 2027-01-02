@@ -1,34 +1,101 @@
 //! What all cars are made with: curved panels bent from a few cross-sections, like the clay model of a real one.
 
 mod badger;
+mod bison;
+pub mod bones;
+pub mod cockpit;
+pub mod driver;
 mod heron;
+pub mod kite;
+mod lynx;
 mod needle;
+pub mod skin;
 mod swift;
+mod trim;
+mod wasp;
+pub mod wheel;
+
+use std::ops::{Index, IndexMut};
 
 use bevy::prelude::*;
 use tenths_sim::car::{RIDE, WHEEL_R, WHEEL_Z};
 
-use crate::noise::smoothstep;
-use crate::garage::CARS;
-use crate::shape::{Shape, rgb};
+pub use cockpit::DRIVER;
+use skin::{Ink, Spot};
 
-/// The car's meshes, by what they are made of.
+use crate::garage::CARS;
+use crate::noise::smoothstep;
+use crate::shape::Shape;
+
+/// What a part is made of, as in `car.wesl`.
+#[derive(Clone, Copy)]
+pub enum Stuff {
+    Paint,
+    Carbon,
+    Trim,
+    Rubber,
+    Metal,
+    Chrome,
+    Cloth,
+    Head,
+    Tail,
+    Brake,
+    Disc,
+    Rim,
+    Helmet,
+    Screen,
+    Pipe,
+    Grille,
+    Glass,
+    Lens,
+    Veil,
+    /// Red plastic that does not shine by itself.
+    Red,
+}
+use Stuff::*;
+
+const STUFFS: usize = 20;
+
+/// A part of the car, a shape for each thing it is made of.
 #[derive(Default)]
-pub struct Model {
-    pub paint: Shape,
-    pub carbon: Shape,
-    pub glass: Shape,
-    pub head: Shape,
-    pub tail: Shape,
+pub struct Clay([Shape; STUFFS]);
+
+impl Index<Stuff> for Clay {
+    type Output = Shape;
+    fn index(&self, stuff: Stuff) -> &Shape {
+        &self.0[stuff as usize]
+    }
 }
 
-/// Wheel meshes with the outside towards +x.
+impl IndexMut<Stuff> for Clay {
+    fn index_mut(&mut self, stuff: Stuff) -> &mut Shape {
+        &mut self.0[stuff as usize]
+    }
+}
+
+impl Clay {
+    pub fn fire(self) -> Shape {
+        let mut all = Shape::default();
+        for (kind, shape) in self.0.into_iter().enumerate() {
+            all.add(shape.stuff(kind), Transform::IDENTITY);
+        }
+        all
+    }
+}
+
+/// The parts of a car that can move on their own.
 #[derive(Default)]
-pub struct Wheel {
-    pub tyre: Shape,
-    pub rim: Shape,
-    pub disc: Shape,
-    pub caliper: Shape,
+pub struct Model {
+    pub body: Clay,
+    pub front: Clay,
+    pub rear: Clay,
+    pub wing: Clay,
+    /// The right one. The left one is its mirror image.
+    pub mirror: Clay,
+    /// A wing that swings out in the air. The same goes for it.
+    pub fin: Clay,
+    /// Drawn last, as you look through it.
+    pub glass: Clay,
 }
 
 pub const HUB: f32 = (WHEEL_R - RIDE) as f32;
@@ -99,24 +166,48 @@ pub fn whole<'a>(form: &'a dyn Fn(f32, f32) -> Vec3, steps: (usize, usize)) -> P
 pub const ARCH: f32 = 0.405;
 
 pub const BLACK: LinearRgba = LinearRgba::rgb(0.010, 0.011, 0.013);
+pub const DARK: LinearRgba = LinearRgba::rgb(0.0025, 0.0025, 0.003);
 pub const CARBON: LinearRgba = LinearRgba::rgb(0.020, 0.021, 0.024);
-pub const CREAM: LinearRgba = LinearRgba::rgb(0.80, 0.77, 0.70);
-pub const STEEL: LinearRgba = LinearRgba::rgb(0.30, 0.29, 0.28);
+pub const STEEL: LinearRgba = LinearRgba::rgb(0.50, 0.49, 0.47);
+pub const SILVER: LinearRgba = LinearRgba::rgb(0.82, 0.82, 0.80);
+const ANY: LinearRgba = LinearRgba::WHITE;
 
 /// Where the exhausts of each car end, on the right side.
-pub const EXHAUST: [Vec3; CARS] =
-    [Vec3::new(0.12, 0.045, 2.20), Vec3::new(0.10, 0.06, 2.10), Vec3::new(0.50, -0.27, 2.06), Vec3::new(0.34, -0.25, 2.16)];
+pub const EXHAUST: [Vec3; CARS] = [
+    Vec3::new(0.12, 0.045, 2.20), Vec3::new(0.10, 0.06, 2.10), Vec3::new(0.50, -0.27, 2.06), Vec3::new(0.34, -0.25, 2.16),
+    Vec3::new(0.26, 0.17, 1.86), Vec3::new(0.58, -0.255, 2.36), Vec3::new(0.10, -0.06, 2.00), Vec3::new(0.12, -0.05, 2.66),
+];
 /// The outer end of the tail lamps. They leave a trail at speed.
-pub const LAMP: [Vec3; CARS] =
-    [Vec3::new(0.89, 0.21, 2.02), Vec3::new(0.63, 0.30, 2.24), Vec3::new(0.80, 0.24, 2.00), Vec3::new(0.62, 0.13, 2.10)];
+pub const LAMP: [Vec3; CARS] = [
+    Vec3::new(0.89, 0.21, 2.02), Vec3::new(0.63, 0.30, 2.24), Vec3::new(0.80, 0.24, 2.00), Vec3::new(0.62, 0.13, 2.10),
+    Vec3::new(0.82, 0.04, 1.76), Vec3::new(0.80, 0.17, 2.30), Vec3::new(0.69, 0.18, 1.92), Vec3::new(0.46, 0.11, 2.62),
+];
 
-pub fn car(design: usize, color: LinearRgba) -> Model {
-    match design {
-        0 => swift::car(color),
-        1 => needle::car(color),
-        2 => badger::car(color),
-        _ => heron::car(color),
-    }
+/// Cars where the driver sits in the open, in the middle.
+pub fn open(design: usize) -> bool {
+    design == 1 || design == 4
+}
+
+pub fn form(design: usize) -> &'static Form {
+    [&swift::FORM, &needle::FORM, &badger::FORM, &heron::FORM, &wasp::FORM, &bison::FORM, &lynx::FORM, &kite::FORM][design]
+}
+
+pub fn car(design: usize) -> Model {
+    [swift::car, needle::car, badger::car, heron::car, wasp::car, bison::car, lynx::car, kite::car][design]()
+}
+
+/// A simple shell for cars made of light.
+pub fn shell(design: usize) -> Shape {
+    let form = form(design);
+    let mut m = Clay::default();
+    let zs: Vec<f32> = (0..=60).map(|i| form.nose() + (form.tail() - form.nose()) * i as f32 / 60.0).collect();
+    form.panel(&mut m[Paint], &zs, (0.0, 1.0), 18, 0.0, &|_| true);
+    let (a, b) = form.over_z;
+    form.on_over(&mut m[Paint], (0.0, 1.0), (a, b), (12, 26), 0.0, ANY);
+    let car = car(design);
+    let mut all = m.fire();
+    all.add(car.wing.fire(), Transform::IDENTITY);
+    all
 }
 
 /// The skin of a car as cross-sections: the place along the car, then points from the sill over the waist, the outer
@@ -128,6 +219,18 @@ pub struct Form {
     pub round: (f32, f32),
     /// The dark opening of the nose: how high its middle is.
     pub mouth: f32,
+    /// Where the bumpers end.
+    pub cuts: (f32, f32),
+    /// The second skin: a cabin, or the pods of a single seater. And where it starts and ends.
+    pub over: fn(&Form, f32, f32) -> Vec3,
+    pub over_z: (f32, f32),
+    /// Where the hull is open below the cabin.
+    pub hole: (f32, f32),
+    /// Where the start number stands: z, y and size on the door, x, z and size on top.
+    pub door: Vec3,
+    pub top: Vec3,
+    /// Panel gaps, vents and windows.
+    pub marks: fn(&mut Ink, &Spot),
 }
 
 /// The point at `u` on the smooth line through a cross-section. It arrives level in the middle of the car.
@@ -148,6 +251,10 @@ fn ring<const N: usize>(row: &[f32; N], u: f32) -> Vec2 {
 }
 
 const RIDGE: f32 = 4.0 / 7.0;
+
+/// Shares of the skin map for the hull and what is over it.
+const HULL_SHARE: f32 = 0.66;
+const OVER_AT: f32 = 0.70;
 
 impl Form {
     pub fn nose(&self) -> f32 {
@@ -178,7 +285,7 @@ impl Form {
         let mut p = self.hull(u, z);
         let row = curve(self.hull, z);
         let off = (z.abs() - WHEEL_Z as f32).abs();
-        if u < RIDGE && off < ARCH {
+        if !self.cabin.is_empty() && u < RIDGE && off < ARCH {
             let (sill, ridge) = (row[2], row[10]);
             let low = HUB + (ARCH * ARCH - off * off).sqrt();
             p.y = low + (p.y - sill) / (ridge - sill) * (ridge - low);
@@ -186,106 +293,155 @@ impl Form {
         p
     }
 
-    /// Places along the car, close together where the openings for the wheels start and end. Every fifth is one part.
-    fn along(&self, v: f32) -> f32 {
-        let w = WHEEL_Z as f32;
-        let part = ((v * 5.0).floor()).clamp(0.0, 4.0);
-        let t = v * 5.0 - part;
-        let round = -(t * std::f32::consts::PI).cos() * (ARCH - 1e-4);
-        match part as i32 {
-            0 => self.nose() + (-w - ARCH - self.nose()) * t,
-            1 => -w + round,
-            2 => -w + ARCH + 2.0 * (w - ARCH) * t,
-            3 => w + round,
-            _ => w + ARCH + (self.tail() - w - ARCH) * t,
+    /// A strip of the body between places along the car.
+    pub fn panel(&self, to: &mut Shape, zs: &[f32], u: (f32, f32), steps: usize, lift: f32, keep: &dyn Fn(Vec3) -> bool) {
+        let e = 0.004;
+        for mirror in [false, true] {
+            let mut points = Vec::with_capacity((steps + 1) * zs.len());
+            for &z in zs {
+                for i in 0..=steps {
+                    let i = if mirror { steps - i } else { i };
+                    let a = u.0 + (u.1 - u.0) * i as f32 / steps as f32;
+                    let n = (self.hull(a + e, z) - self.hull(a - e, z)).cross(self.hull(a, z + e) - self.hull(a, z - e)).normalize_or(Vec3::Y);
+                    let p = self.cut_hull(a, z) + n * lift;
+                    let flip = Vec3::new(if mirror { -1.0 } else { 1.0 }, 1.0, 1.0);
+                    points.push((p * flip, n * flip, ANY, Vec2::new(1.0 + a * HULL_SHARE, z)));
+                }
+            }
+            let row = steps + 1;
+            to.net(&points, row, |i| {
+                let middle = (points[i].0 + points[i + 1].0 + points[i + row].0 + points[i + row + 1].0) / 4.0;
+                keep(Vec3::new(middle.x.abs(), middle.y, middle.z))
+            });
         }
     }
 
-    /// The body in one piece on a sill of bare carbon, with houses for the wheels and closed ends.
-    pub fn shell(&self, m: &mut Model, color: LinearRgba) {
-        let form = |u: f32, v: f32| self.cut_hull(u, self.along(v));
-        let shade = |u: f32, v: f32| self.hull(u, self.along(v));
-        let sill = 0.12;
-        patch(&mut m.paint, Patch { shade: &shade, u: (sill, 1.0), ..whole(&form, (44, 100)) }, color);
-        patch(&mut m.carbon, Patch { shade: &shade, u: (0.0, sill), ..whole(&form, (4, 100)) }, CARBON);
-        for w in [-WHEEL_Z as f32, WHEEL_Z as f32] {
+    /// Whether this spot of the hull is under the cabin, where people sit.
+    fn covered(&self, p: Vec3) -> bool {
+        !self.cabin.is_empty() && p.y > 0.05 && p.z > self.hole.0 && p.z < self.hole.1 && p.x < curve(self.cabin, p.z)[1] - 0.05
+    }
+
+    /// The body in panels, with houses for the wheels and closed ends.
+    pub fn shell(&self, m: &mut Model) {
+        let w = WHEEL_Z as f32;
+        let (nose, tail) = (self.nose(), self.tail());
+        let even = |a: f32, b: f32, n: usize| (0..=n).map(move |i| a + (b - a) * i as f32 / n as f32);
+        // Close together where the openings for the wheels start and end.
+        let arch = |c: f32| (0..=30).map(move |i| c - (i as f32 / 30.0 * std::f32::consts::PI).cos() * (ARCH - 1e-4));
+        let (front, rear) = self.cuts;
+        let middle: Vec<f32> = even(front, -w - ARCH, 6).chain(arch(-w)).chain(even(-w + ARCH, w - ARCH, 40)).chain(arch(w)).chain(even(w + ARCH, rear, 6)).collect();
+        self.panel(&mut m.body[Paint], &middle, (0.0, 1.0), 52, 0.0, &|p| !self.covered(p));
+        self.panel(&mut m.front[Paint], &even(nose, front, 16).collect::<Vec<_>>(), (0.0, 1.0), 52, 0.0, &|_| true);
+        self.panel(&mut m.rear[Paint], &even(rear, tail, 10).collect::<Vec<_>>(), (0.0, 1.0), 52, 0.0, &|_| true);
+        for w in [-w, w] {
             let house = move |u: f32, v: f32| {
                 let a = (v * 1.3 - 0.15) * std::f32::consts::PI;
-                Vec3::new(0.74 + 0.235 * u, HUB + a.sin() * (ARCH + 0.004), w - a.cos() * (ARCH + 0.004))
+                Vec3::new(0.62 + 0.355 * u, HUB + a.sin() * (ARCH + 0.004), w - a.cos() * (ARCH + 0.004))
             };
-            patch(&mut m.carbon, Patch { inside: true, ..whole(&house, (1, 28)) }, BLACK);
-            let wall = move |u: f32, v: f32| {
-                let a = v * std::f32::consts::PI;
-                Vec3::new(0.66, (HUB + a.sin() * ARCH * u).min(0.24), w - a.cos() * ARCH * u)
-            };
-            patch(&mut m.carbon, Patch { shade: &|u, v| Vec3::new(0.0, u, -v), ..whole(&wall, (4, 20)) }, BLACK);
+            patch(&mut m.body[Trim], whole(&house, (1, 28)), BLACK);
+            // A rolled edge, so the metal looks as thick as it is.
             let lip = move |u: f32, v: f32| {
                 let a = v * std::f32::consts::PI;
                 let z = w - a.cos() * ARCH;
                 let edge = self.cut_hull(0.0, z.clamp(w - ARCH + 1e-3, w + ARCH - 1e-3));
-                Vec3::new(edge.x + 0.006, HUB + a.sin() * (ARCH + 0.022 * u), z)
+                let round = u * std::f32::consts::PI;
+                Vec3::new(edge.x - 0.004 + 0.013 * round.sin(), HUB + a.sin() * (ARCH - 0.004 + 0.022 * u), z + a.cos() * (0.004 - 0.022 * u))
             };
-            patch(&mut m.carbon, Patch { lift: 0.004, ..whole(&lip, (1, 28)) }, CARBON);
+            patch(&mut m.body[Trim], Patch { lift: 0.001, ..whole(&lip, (6, 32)) }, BLACK);
         }
-        let (nose, tail) = (self.nose(), self.tail());
-        // The nose and the tail are closed by dark panels with a painted rim.
+        // What is under the skin, so nobody sees through the car over a wheel or in a vent.
+        let tub = |u: f32, v: f32| {
+            let z = nose + 0.14 + (tail - nose - 0.30) * v;
+            let p = self.hull(u, z);
+            // Deeper behind the bumpers, which may hang loose.
+            let deep = 0.15 * ((front - z).max(z - rear) / 0.08 + 0.5).clamp(0.0, 1.0);
+            Vec3::new((p.x - 0.05 - deep).clamp(0.0, 0.655), p.y - 0.055 - deep, z + self.bow(p.x.min(0.655), z))
+        };
+        const WIDE: usize = 13;
+        let zs: Vec<(Vec3, Vec3)> = (0..=34).flat_map(|j| (0..WIDE).map(move |i| (i, j))).map(|(i, j)| (tub(i as f32 / (WIDE - 1) as f32, j as f32 / 34.0), Vec3::Y)).collect();
+        for side in [1.0f32, -1.0] {
+            let points: Vec<_> = zs.chunks(WIDE).flat_map(|row| {
+                let row: Vec<_> = if side > 0.0 { row.to_vec() } else { row.iter().rev().copied().collect() };
+                row.into_iter().map(move |(p, n)| (Vec3::new(p.x * side, p.y, p.z), n, DARK, Vec2::ZERO))
+            }).collect();
+            m.body[Trim].net(&points, WIDE, |i| {
+                let q = (points[i].0 + points[i + 1].0 + points[i + WIDE].0 + points[i + WIDE + 1].0) / 4.0;
+                !self.covered(Vec3::new(q.x.abs(), q.y + 0.055, q.z))
+            });
+        }
+        // The nose is closed by a honeycomb with a painted rim.
         let mouth = |u: f32, v: f32| {
             let p = self.hull(1.0 - u, nose);
             let to = Vec3::new(p.x.min(0.60) * 0.9, self.mouth, nose + 0.05);
             let mid = p.lerp(to, v);
-            Vec3::new(mid.x, mid.y, nose + self.bow(mid.x, nose) + if v > 0.2 { 0.05 } else { -0.012 * (v * 5.0 * std::f32::consts::PI).sin() + 0.05 * (v * 5.0) })
+            Vec3::new(mid.x, mid.y, nose + self.bow(mid.x, nose) + if v > 0.2 { 0.06 } else { -0.012 * (v * 5.0 * std::f32::consts::PI).sin() + 0.06 * (v * 5.0) })
         };
-        patch(&mut m.paint, Patch { v: (0.0, 0.22), ..whole(&mouth, (40, 6)) }, color);
-        patch(&mut m.carbon, Patch { v: (0.2, 1.0), ..whole(&mouth, (40, 5)) }, BLACK);
+        patch(&mut m.front[Paint], Patch { v: (0.0, 0.20), ..whole(&mouth, (40, 6)) }, ANY);
+        patch(&mut m.front[Grille], Patch { v: (0.2, 1.0), ..whole(&mouth, (40, 5)) }, BLACK);
+        // A nose that ends high above the road needs the lower half of its mouth, and a chin that closes it from below.
+        let low = self.hull(0.0, nose);
+        if low.y > -0.32 {
+            let jaw = |u: f32, v: f32| {
+                let x = low.x * (1.0 - u);
+                Vec3::new(x, low.y + (self.mouth + 0.02 - low.y) * v, nose + self.bow(x, nose) + 0.058)
+            };
+            patch(&mut m.front[Grille], whole(&jaw, (12, 3)), BLACK);
+            let chin = |u: f32, v: f32| {
+                let z = nose + (front - nose) * v;
+                let p = self.hull(0.0, z);
+                Vec3::new(p.x * (1.0 - u), p.y, z + self.bow(p.x * (1.0 - u), z))
+            };
+            patch(&mut m.front[Paint], Patch { inside: true, ..whole(&chin, (12, 8)) }, ANY);
+        }
         let back = |u: f32, v: f32| {
             let p = self.hull(u, tail);
             let to = Vec3::new(p.x.min(0.80), 0.10, 0.0);
             let mid = p.lerp(to, v);
             let t = (v / 0.16).min(1.0);
-            Vec3::new(mid.x, mid.y, tail + self.bow(mid.x, tail) + 0.022 * (t * std::f32::consts::PI).sin() - 0.05 * t * t)
+            Vec3::new(mid.x, mid.y, tail - 0.008 * (1.0 - t) + self.bow(mid.x, tail) + 0.022 * (t * std::f32::consts::PI).sin() - 0.05 * t * t)
         };
-        patch(&mut m.paint, Patch { v: (0.0, 0.16), ..whole(&back, (44, 6)) }, color);
-        patch(&mut m.carbon, Patch { v: (0.16, 1.0), ..whole(&back, (44, 5)) }, BLACK);
+        patch(&mut m.rear[Paint], Patch { v: (0.0, 0.16), ..whole(&back, (44, 6)) }, ANY);
+        patch(&mut m.rear[Trim], Patch { v: (0.16, 1.0), ..whole(&back, (44, 5)) }, BLACK);
+        let wide = self.hull(0.0, tail - 0.1).x.min(0.86) - 0.05;
+        // Below the tail it gets narrower and leans forward, down to the fins.
+        let panel = |y: f32, half: f32, z: f32| [Vec3::new(-half, y, z), Vec3::new(half, y, z)];
+        let ([a, b], [c, d], [e, f]) = (panel(0.14, wide, tail - 0.09), panel(-0.20, wide * 0.93, tail - 0.12), panel(-0.36, 0.64, tail - 0.40));
+        m.rear[Grille].quad([c, d, b, a], BLACK);
+        m.rear[Trim].quad([e, f, d, c], BLACK);
     }
 
-    pub fn on_hull(&self, to: &mut Shape, u: (f32, f32), z: (f32, f32), steps: (usize, usize), lift: f32, color: LinearRgba) {
-        patch(to, Patch { u, v: z, lift, ..whole(&|u, z| self.hull(u, z), steps) }, color);
-    }
-
-    pub fn on_cabin(&self, to: &mut Shape, u: (f32, f32), z: (f32, f32), steps: (usize, usize), lift: f32, color: LinearRgba) {
-        patch(to, Patch { u, v: z, lift, ..whole(&|u, z| self.cabin(u, z), steps) }, color);
-    }
-
-    /// The start number: an eight on a light disc, as it reads the same from both sides.
-    pub fn number(&self, to: &mut Shape, u: f32, z: f32, size: f32) {
-        let per = 0.05 / self.hull(u + 0.025, z).distance(self.hull(u - 0.025, z));
-        let at = |x: f32, y: f32| self.hull(u + y * size * per, z + x * size);
-        let round = std::f32::consts::TAU;
-        let disc = |u: f32, v: f32| at((v * round).sin() * u, (v * round).cos() * u);
-        patch(to, Patch { u: (0.01, 1.0), lift: 0.005, ..whole(&disc, (4, 40)) }, CREAM);
-        for (y, r) in [(0.27, 0.23), (-0.24, 0.29)] {
-            let ring = |u: f32, v: f32| at((v * round).sin() * (r - 0.13 + 0.13 * u), y + (v * round).cos() * (r - 0.13 + 0.13 * u));
-            patch(to, Patch { lift: 0.008, ..whole(&ring, (1, 28)) }, BLACK);
-        }
+    /// A piece of the second skin that takes its map.
+    pub fn on_over(&self, to: &mut Shape, u: (f32, f32), z: (f32, f32), steps: (usize, usize), lift: f32, color: LinearRgba) {
+        let before = to.count();
+        patch(to, Patch { u, v: z, lift, ..whole(&|u, z| (self.over)(self, u, z), steps) }, color);
+        // As `patch` lays them: row by row, the right side first, the left one the other way around.
+        let (nu, nv) = steps;
+        let uv = [false, true].into_iter().flat_map(|mirror| {
+            (0..=nv).flat_map(move |j| (0..=nu).map(move |i| {
+                let i = if mirror { nu - i } else { i };
+                Vec2::new(1.0 + OVER_AT + (1.0 - OVER_AT) * (u.0 + (u.1 - u.0) * i as f32 / nu as f32), z.0 + (z.1 - z.0) * j as f32 / nv as f32)
+            }))
+        });
+        to.lay(before, uv);
     }
 
     /// Mirrors on thin arms.
-    pub fn mirrors(&self, m: &mut Model, at: Vec3, color: LinearRgba) {
-        for s in [-1.0f32, 1.0] {
-            let p = at * Vec3::new(s, 1.0, 1.0);
-            m.carbon.tube(p + Vec3::new(-s * 0.26, -0.085, 0.10), p + Vec3::new(-s * 0.02, -0.01, 0.04), 0.012, CARBON);
-            m.paint.lathe(p - Vec3::Z * 0.08, p + Vec3::Z * 0.07, &[(0.0, 0.008), (0.25, 0.042), (0.75, 0.060), (1.0, 0.056)], 14, |_| color);
-            m.glass.lathe(p + Vec3::Z * 0.068, p + Vec3::Z * 0.075, &[(0.0, 0.053), (1.0, 0.0)], 14, |_| BLACK);
-        }
+    pub fn mirrors(&self, m: &mut Model, p: Vec3, stuff: Stuff) {
+        let m = &mut m.mirror;
+        m[Trim].tube(p + Vec3::new(-0.26, -0.085, 0.10), p + Vec3::new(-0.02, -0.01, 0.04), 0.012, BLACK);
+        let shell: Vec<(f32, f32)> = (0..=10).map(|i| i as f32 / 10.0).map(|t| (t, 0.064 * (1.0 - (1.0 - t).powi(3)).sqrt().max(0.05))).collect();
+        m[stuff].lathe(p - Vec3::Z * 0.085, p + Vec3::Z * 0.062, &shell, 20, |_| if matches!(stuff, Paint) { ANY } else { SILVER });
+        m[Trim].lathe(p + Vec3::Z * 0.061, p + Vec3::Z * 0.070, &[(0.0, 0.0645), (1.0, 0.062), (1.0, 0.054)], 20, |_| BLACK);
+        m[Chrome].lathe(p + Vec3::Z * 0.064, p + Vec3::Z * 0.066, &[(0.0, 0.056), (1.0, 0.0)], 20, |_| SILVER);
     }
 }
 
-/// Two pipes with a dark inside.
-pub fn pipes(m: &mut Model, at: Vec3, wide: f32) {
+/// Two pipes with a dark inside that glows after a boost.
+pub fn pipes(m: &mut Clay, at: Vec3, wide: f32) {
     for s in [-1.0f32, 1.0] {
         let end = at * Vec3::new(s, 1.0, 1.0);
-        let ring = [(0.0, wide), (1.0, wide), (0.98, wide * 0.80), (0.2, wide * 0.75), (0.21, 0.0)];
-        m.carbon.lathe(end - Vec3::Z * 0.16, end, &ring, 22, |k| if k < 2 { STEEL } else { LinearRgba::rgb(0.003, 0.003, 0.003) });
+        m[Chrome].lathe(end - Vec3::Z * 0.16, end, &[(0.0, wide * 0.96), (0.9, wide), (0.98, wide * 1.02), (1.0, wide * 0.97), (0.98, wide * 0.86)], 28, |_| STEEL);
+        m[Pipe].lathe(end - Vec3::Z * 0.16, end, &[(0.98, wide * 0.87), (0.2, wide * 0.80), (0.21, 0.0)], 28, |_| DARK);
     }
 }
 
@@ -336,94 +492,47 @@ pub fn lip(m: &mut Model, front: f32, round: f32) {
         let x = 0.93 * (1.0 - u);
         Vec3::new(x, -0.385 + 0.010 * (1.0 - v), front + round * x * x + v * (0.53 - round * x * x))
     };
-    patch(&mut m.carbon, whole(&plate, (18, 4)), CARBON);
-    patch(&mut m.carbon, Patch { lift: -0.022, inside: true, ..whole(&plate, (18, 4)) }, CARBON);
+    patch(&mut m.front[Carbon], whole(&plate, (18, 4)), CARBON);
+    patch(&mut m.front[Carbon], Patch { lift: -0.022, inside: true, ..whole(&plate, (18, 4)) }, CARBON);
     let rim = |u: f32, v: f32| plate(u, 0.0) + Vec3::Y * (v - 0.5) * 0.024;
-    patch(&mut m.paint, Patch { lift: 0.002, ..whole(&rim, (18, 1)) }, CREAM);
-    m.carbon.cuboid(Transform::from_xyz(0.0, -0.385, 0.0), Vec3::new(1.70, 0.03, 3.4), CARBON);
+    patch(&mut m.front[Rim], Patch { lift: 0.002, ..whole(&rim, (18, 1)) }, ANY);
+    m.body[Carbon].cuboid(Transform::from_xyz(0.0, -0.385, 0.0), Vec3::new(1.70, 0.03, 3.4), CARBON);
     for s in [-1.0f32, 1.0] {
-        m.carbon.cuboid(Transform::from_xyz(s * 0.915, -0.375, 0.0), Vec3::new(0.10, 0.022, 1.74), CARBON);
+        m.body[Carbon].cuboid(Transform::from_xyz(s * 0.915, -0.375, 0.0), Vec3::new(0.10, 0.022, 1.74), CARBON);
+        // Stays hold the lip.
+        m.front[Metal].tube(Vec3::new(s * 0.42, -0.38, front + round * 0.18 + 0.03), Vec3::new(s * 0.40, -0.27, front + round * 0.18 + 0.10), 0.006, STEEL);
     }
 }
 
 /// The floor rises to the tail between upright fins.
 pub fn diffuser(m: &mut Model, tail: f32) {
     let ramp = [Vec3::new(-0.62, -0.38, 1.45), Vec3::new(0.62, -0.38, 1.45), Vec3::new(0.62, -0.115, tail - 0.04), Vec3::new(-0.62, -0.115, tail - 0.04)];
-    m.carbon.quad(ramp, CARBON);
-    m.carbon.quad([ramp[3], ramp[2], ramp[1], ramp[0]], CARBON);
+    m.rear[Carbon].quad(ramp, CARBON);
+    m.rear[Carbon].quad([ramp[3], ramp[2], ramp[1], ramp[0]], CARBON);
     for x in [0.122, 0.366, 0.61] {
-        plate(&mut m.carbon, x, [(-0.385, 1.50), (-0.235, tail - 0.08), (-0.10, tail), (-0.34, 1.50)], CARBON);
+        plate(&mut m.rear[Carbon], x, [(-0.385, 1.50), (-0.235, tail - 0.08), (-0.10, tail), (-0.34, 1.50)], CARBON);
     }
+    // A rain lamp in the middle and a hook to pull it out of the gravel.
+    m.rear[Brake].cuboid(Transform::from_xyz(0.0, -0.17, tail - 0.015), Vec3::new(0.10, 0.045, 0.02), ANY);
+    m.rear[Red].lathe(Vec3::new(0.50, -0.05, tail - 0.02), Vec3::new(0.50, -0.05, tail + 0.05), &[(0.0, 0.020), (0.8, 0.020), (1.0, 0.014), (1.0, 0.0)], 12, |_| LinearRgba::rgb(0.7, 0.03, 0.02));
 }
 
-/// A round lamp that looks along `way`: a steel ring, the glass and its light.
-pub fn lamp(m: &mut Model, at: Vec3, way: Vec3, wide: f32, front: bool) {
+/// A round lamp that looks along `way`: a steel ring, a bowl that mirrors, its light and glass over it.
+pub fn lamp(m: &mut Clay, glass: &mut Clay, at: Vec3, way: Vec3, wide: f32, front: bool) {
     for s in [-1.0f32, 1.0] {
         let flip = Vec3::new(s, 1.0, 1.0);
         let (at, way) = (at * flip, (way * flip).normalize());
-        m.carbon.lathe(at - way * wide * 0.7, at + way * 0.012, &[(0.0, wide * 0.7), (0.6, wide), (1.0, wide), (1.0, wide * 0.86)], 24, |_| STEEL);
-        m.glass.lathe(at, at + way * 0.006, &[(0.0, wide * 0.88), (1.0, 0.0)], 24, |_| BLACK);
-        let light = if front { &mut m.head } else { &mut m.tail };
-        light.lathe(at + way * 0.007, at + way * 0.012, &[(0.0, wide * 0.62), (1.0, 0.0)], 24, |_| LinearRgba::WHITE);
-    }
-}
-
-pub fn wheel(design: usize) -> Wheel {
-    let mut w = Wheel::default();
-    // Half the width of the tyre, how many pairs of spokes, how far a pair leans apart and how thick a spoke is.
-    let (half, spokes, apart, thick) = [(0.155, 10, 0.13, 0.013), (0.200, 6, 0.10, 0.022), (0.150, 6, 0.0, 0.040), (0.140, 22, 0.40, 0.004)][design];
-    let r = WHEEL_R as f32;
-    let axis = |x: f32| Vec3::X * x;
-    let rubber = LinearRgba::rgb(0.017, 0.017, 0.018);
-    let metal = [
-        LinearRgba::rgb(0.20, 0.19, 0.18),
-        LinearRgba::rgb(0.05, 0.05, 0.055),
-        LinearRgba::rgb(0.75, 0.73, 0.68),
-        LinearRgba::rgb(0.55, 0.54, 0.52),
-    ][design];
-    let edge = [rgb(0.90, 0.30, 0.16), rgb(0.98, 0.78, 0.20), rgb(0.93, 0.92, 0.88), rgb(0.80, 0.80, 0.78)][design];
-    // From the inner bead over the tread to the outer bead.
-    let line = [
-        (-half + 0.015, 0.245), (-half - 0.004, 0.275), (-half - 0.004, 0.315), (-half + 0.012, 0.345), (-half + 0.035, r - 0.003),
-        (-0.05, r), (0.05, r), (half - 0.035, r - 0.003), (half - 0.012, 0.345), (half + 0.004, 0.315), (half + 0.004, 0.275), (half - 0.015, 0.245),
-    ];
-    let long = half * 2.0 + 0.02;
-    let rings: Vec<(f32, f32)> = line.iter().map(|(x, r)| ((x + half + 0.01) / long, *r)).collect();
-    w.tyre.lathe(axis(-half - 0.01), axis(half + 0.01), &rings, 44, |_| rubber);
-    for x in [-0.088, -0.03, 0.03, 0.088] {
-        w.tyre.lathe(axis(x - 0.006), axis(x + 0.006), &[(0.0, r + 0.0015), (1.0, r + 0.0015)], 44, |_| LinearRgba::rgb(0.004, 0.004, 0.004));
-    }
-    w.rim.lathe(axis(half - 0.012), axis(half + 0.004), &[(0.0, 0.250), (0.6, 0.252), (1.0, 0.243), (1.0, 0.232)], 44, |k| if k < 2 { edge } else { metal });
-    // The bowl of the rim, seen from outside.
-    let bowl: Vec<(Vec3, Vec3, LinearRgba, Vec2)> = [(half + 0.002, 0.236), (0.06, 0.222), (-0.06, 0.215)]
-        .into_iter()
-        .flat_map(|(x, r)| {
-            (0..=44).map(move |i| {
-                let a = i as f32 / 44.0 * std::f32::consts::TAU;
-                let out = Vec3::new(0.0, a.cos(), a.sin());
-                (Vec3::X * x + out * r, -out, LinearRgba::rgb(0.05, 0.05, 0.05), Vec2::ZERO)
-            })
-        })
-        .collect();
-    w.rim.net(&bowl, 45, |_| true);
-    for i in 0..spokes {
-        let turn = Quat::from_rotation_x(i as f32 / spokes as f32 * std::f32::consts::TAU);
-        for lean in [-apart, apart] {
-            let v = |x: f32, y: f32, z: f32| turn * Vec3::new(x, y, z + lean * smoothstep(0.05, 0.24, y) * 0.32);
-            let (n, f) = (thick, thick * 0.85);
-            // Seen from outside the car, x points at you.
-            w.rim.hexa(
-                [
-                    v(0.095, 0.05, n), v(0.125, 0.05, n), v(0.125, 0.05, -n), v(0.095, 0.05, -n),
-                    v(0.115, 0.238, f), v(half - 0.004, 0.238, f), v(half - 0.004, 0.238, -f), v(0.115, 0.238, -f),
-                ],
-                metal,
-            );
+        m[Trim].lathe(at - way * wide * 0.8, at + way * 0.004, &[(0.0, wide * 0.55), (0.5, wide * 0.98), (1.0, wide * 1.02)], 28, |_| BLACK);
+        m[Chrome].lathe(at, at + way * 0.016, &[(0.0, wide * 1.02), (0.6, wide * 1.03), (1.0, wide * 0.98), (0.9, wide * 0.90)], 32, |_| SILVER);
+        m[Chrome].lathe(at - way * wide * 0.5, at + way * 0.010, &[(1.0, wide * 0.90), (0.35, wide * 0.62), (0.0, wide * 0.22), (0.0, 0.0)], 28, |_| SILVER * 0.8);
+        if front {
+            m[Head].lathe(at - way * wide * 0.42, at - way * wide * 0.1, &[(0.0, wide * 0.30), (0.7, wide * 0.27), (1.0, wide * 0.14), (1.0, 0.0)], 20, |_| ANY);
+            m[Head].lathe(at - way * 0.004, at + way * 0.004, &[(0.0, wide * 0.86), (1.0, wide * 0.85), (1.0, wide * 0.77), (0.0, wide * 0.76)], 32, |_| ANY * 0.8);
+        } else {
+            m[Tail].lathe(at - way * 0.012, at - way * 0.004, &[(0.0, wide * 0.84), (1.0, wide * 0.83), (1.0, wide * 0.62), (0.0, wide * 0.61)], 32, |_| ANY);
+            m[Brake].lathe(at - way * 0.03, at - way * 0.012, &[(0.0, wide * 0.42), (1.0, wide * 0.36), (1.0, 0.0)], 20, |_| ANY);
         }
+        let dome: Vec<(f32, f32)> = (0..=6).map(|i| (i as f32 / 6.0 * std::f32::consts::FRAC_PI_2).sin_cos()).map(|(s, c)| (s, c * wide * 0.92)).collect();
+        glass[Lens].lathe(at + way * 0.006, at + way * (0.006 + wide * 0.16), &dome, 28, |_| if front { LinearRgba::BLACK } else { LinearRgba::rgb(0.45, 0.01, 0.01) });
     }
-    w.rim.lathe(axis(0.08), axis(0.15), &[(0.0, 0.066), (0.55, 0.062), (0.70, 0.030), (1.0, 0.026), (1.0, 0.0)], 20, |k| if k < 2 { metal } else { edge });
-    w.disc.lathe(axis(0.035), axis(0.062), &[(0.0, 0.0), (0.0, 0.190), (1.0, 0.190), (1.0, 0.10)], 40, |_| LinearRgba::rgb(0.16, 0.15, 0.145));
-    let hold = Quat::from_rotation_x(-0.9);
-    w.caliper.cuboid(Transform::from_rotation(hold) * Transform::from_xyz(0.05, 0.165, 0.0), Vec3::new(0.085, 0.075, 0.17), edge);
-    w
 }

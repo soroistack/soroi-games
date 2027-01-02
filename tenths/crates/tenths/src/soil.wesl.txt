@@ -1,0 +1,324 @@
+struct Soil {
+    colour: vec3<f32>,
+    slope: vec3<f32>,
+    rough: f32,
+    burns: vec3<f32>,
+    shut: f32,
+};
+
+// Shadows of clouds that wander over the land.
+fn passing(p: vec3<f32>) -> f32 {
+    // Not under smoke, on the salt, over the clouds or at night.
+    let day = smoothstep(6.0, 3.6, look.w) * (1.0 - now.fall.z) * f32(look.z < 7.5 || look.z > 12.5);
+    if day <= 0.01 { return 1.0; }
+    let q = (p.xz + vec2<f32>(9.0, 5.0) * globals.time + p.y * 0.6) * 0.00125;
+    let four = textureSampleLevel(detail, smooth_, q, 4, 2.0);
+    let c = four.b * 0.74 + four.g * 0.26;
+    return 1.0 - 0.46 * day * smoothstep(0.50, 0.60, c);
+}
+
+// Dirt that wheels have packed. The road and the land beside it share it, so no line shows where they meet.
+fn trodden(land: i32) -> vec3<f32> {
+    if land == 1 { return vec3<f32>(0.215, 0.190, 0.160); }
+    if land == 2 || land == 14 { return vec3<f32>(0.470, 0.200, 0.095); }
+    if land == 3 || land == 13 { return vec3<f32>(0.185, 0.122, 0.070); }
+    if land == 4 { return vec3<f32>(0.600, 0.640, 0.700); }
+    if land == 5 || land == 7 || land == 12 { return vec3<f32>(0.170, 0.162, 0.150); }
+    if land == 6 { return vec3<f32>(0.500, 0.400, 0.265); }
+    if land == 8 { return vec3<f32>(0.075, 0.062, 0.058); }
+    if land == 10 { return vec3<f32>(0.620, 0.560, 0.520); }
+    return vec3<f32>(0.285, 0.235, 0.175);
+}
+
+// The dirt beside the road: how far from the road, how much of it lies there, and the ruts of other cars.
+fn beside(mark: f32, wide: f32, broad: f32, tone: f32) -> vec3<f32> {
+    let away = (1.0 - mark) * 14.0;
+    let there = f32(mark > 0.0) * (1.0 - smoothstep(6.5, 11.5, away + (wide - 0.5) * 6.0 + (tone - 0.5) * 3.0));
+    let line = away + (broad - 0.5) * 9.0 + (wide - 0.5) * 1.6;
+    let first = abs(abs(line - 2.6) - 0.85);
+    let second = abs(abs(line - 5.6) - 0.85);
+    let ruts = exp(-first * first * 14.0) + exp(-second * second * 14.0) * 0.7;
+    return vec3<f32>(away, there, ruts * there * smoothstep(0.30, 0.55, tone * 0.35 + wide * 0.65));
+}
+
+// Everything the land is covered with. In the colour of the corners: gravel beside the road, snow, and wood (above
+// zero) or a wet bank (below). Cliffs keep the depth of their cracks in uv.x.
+@if(SOIL)
+fn soil(p: vec3<f32>, n: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, mark: vec3<f32>, uv: vec2<f32>, four: vec4<f32>, to_eye: vec3<f32>) -> Soil {
+    var out: Soil;
+    let wide = four.b;
+    let small = four.g;
+    let dist = distance(view.world_position, p);
+    let land = LAND;
+    let near = 1.0 - smoothstep(130.0, 190.0, dist);
+    let close = 1.0 - smoothstep(38.0, 62.0, dist);
+    let wood = max(mark.b, 0.0);
+    let bank = max(-mark.b, 0.0);
+    let city = land == 5 || land == 12;
+    let paved = city || land == 7;
+    let red = land == 2 || land == 14;
+    let winter = land == 4;
+
+    // Dark and light layers of the stone, then two tones of what grows and a darker one in between.
+    var stones = array<vec3<f32>, 2>(vec3<f32>(0.25, 0.215, 0.17), vec3<f32>(0.50, 0.455, 0.375));
+    var plants = array<vec3<f32>, 3>(vec3<f32>(0.050, 0.092, 0.020), vec3<f32>(0.135, 0.150, 0.042), vec3<f32>(0.026, 0.060, 0.018));
+    var earth = vec3<f32>(0.185, 0.130, 0.080);
+    var sand = vec3<f32>(0.42, 0.35, 0.25);
+    var leaves = array<vec3<f32>, 2>(vec3<f32>(0.115, 0.075, 0.035), vec3<f32>(0.060, 0.060, 0.022));
+    if land == 1 {
+        stones = array<vec3<f32>, 2>(vec3<f32>(0.115, 0.118, 0.128), vec3<f32>(0.30, 0.295, 0.29));
+        plants = array<vec3<f32>, 3>(vec3<f32>(0.038, 0.092, 0.016), vec3<f32>(0.110, 0.150, 0.032), vec3<f32>(0.020, 0.054, 0.016));
+        earth = vec3<f32>(0.130, 0.098, 0.066);
+        leaves = array<vec3<f32>, 2>(vec3<f32>(0.090, 0.052, 0.024), vec3<f32>(0.034, 0.048, 0.016));
+    } else if land == 2 {
+        stones = array<vec3<f32>, 2>(vec3<f32>(0.33, 0.088, 0.036), vec3<f32>(0.64, 0.31, 0.160));
+        plants = array<vec3<f32>, 3>(vec3<f32>(0.42, 0.195, 0.092), vec3<f32>(0.54, 0.31, 0.170), vec3<f32>(0.25, 0.165, 0.072));
+        earth = vec3<f32>(0.40, 0.170, 0.082);
+        sand = vec3<f32>(0.50, 0.29, 0.17);
+    } else if land == 3 {
+        stones = array<vec3<f32>, 2>(vec3<f32>(0.15, 0.140, 0.125), vec3<f32>(0.34, 0.315, 0.270));
+        plants = array<vec3<f32>, 3>(vec3<f32>(0.125, 0.112, 0.026), vec3<f32>(0.270, 0.185, 0.052), vec3<f32>(0.066, 0.082, 0.020));
+        earth = vec3<f32>(0.145, 0.092, 0.052);
+        leaves = array<vec3<f32>, 2>(vec3<f32>(0.42, 0.130, 0.020), vec3<f32>(0.46, 0.270, 0.035));
+    } else if winter {
+        stones = array<vec3<f32>, 2>(vec3<f32>(0.105, 0.112, 0.130), vec3<f32>(0.28, 0.29, 0.31));
+        plants = array<vec3<f32>, 3>(vec3<f32>(0.66, 0.73, 0.83), vec3<f32>(0.80, 0.84, 0.89), vec3<f32>(0.55, 0.64, 0.77));
+        earth = vec3<f32>(0.30, 0.27, 0.24);
+        sand = vec3<f32>(0.45, 0.48, 0.52);
+        leaves = array<vec3<f32>, 2>(vec3<f32>(0.46, 0.50, 0.55), vec3<f32>(0.20, 0.17, 0.12));
+    } else if land == 6 {
+        stones = array<vec3<f32>, 2>(vec3<f32>(0.135, 0.132, 0.118), vec3<f32>(0.42, 0.40, 0.34));
+        plants = array<vec3<f32>, 3>(vec3<f32>(0.044, 0.122, 0.018), vec3<f32>(0.120, 0.180, 0.034), vec3<f32>(0.018, 0.070, 0.018));
+        earth = vec3<f32>(0.30, 0.215, 0.130);
+        sand = vec3<f32>(0.66, 0.58, 0.43);
+        leaves = array<vec3<f32>, 2>(vec3<f32>(0.130, 0.090, 0.040), vec3<f32>(0.050, 0.075, 0.020));
+    } else if land == 13 {
+        stones = array<vec3<f32>, 2>(vec3<f32>(0.105, 0.112, 0.106), vec3<f32>(0.28, 0.28, 0.26));
+        plants = array<vec3<f32>, 3>(vec3<f32>(0.032, 0.074, 0.016), vec3<f32>(0.088, 0.094, 0.028), vec3<f32>(0.048, 0.038, 0.018));
+        earth = vec3<f32>(0.135, 0.092, 0.056);
+        leaves = array<vec3<f32>, 2>(vec3<f32>(0.110, 0.060, 0.026), vec3<f32>(0.036, 0.050, 0.016));
+    } else if land == 14 {
+        stones = array<vec3<f32>, 2>(vec3<f32>(0.30, 0.072, 0.032), vec3<f32>(0.67, 0.34, 0.180));
+        plants = array<vec3<f32>, 3>(vec3<f32>(0.39, 0.180, 0.088), vec3<f32>(0.51, 0.31, 0.175), vec3<f32>(0.16, 0.150, 0.060));
+        earth = vec3<f32>(0.37, 0.155, 0.076);
+        sand = vec3<f32>(0.46, 0.26, 0.15);
+    } else if land == 15 {
+        plants = array<vec3<f32>, 3>(vec3<f32>(0.078, 0.126, 0.028), vec3<f32>(0.155, 0.162, 0.054), vec3<f32>(0.056, 0.098, 0.024));
+        earth = vec3<f32>(0.200, 0.150, 0.098);
+    } else if land == 8 {
+        stones = array<vec3<f32>, 2>(vec3<f32>(0.020, 0.018, 0.019), vec3<f32>(0.074, 0.060, 0.055));
+        plants = array<vec3<f32>, 3>(vec3<f32>(0.029, 0.026, 0.026), vec3<f32>(0.060, 0.048, 0.041), vec3<f32>(0.085, 0.036, 0.021));
+        earth = vec3<f32>(0.040, 0.031, 0.028);
+        sand = vec3<f32>(0.018, 0.015, 0.015);
+    }
+
+    // Two pictures of the same patches, turned, so no pattern shows from above.
+    let turned = vec2<f32>(p.x * 0.80 + p.z * 0.60, p.z * 0.80 - p.x * 0.60);
+    let tdx = vec2<f32>(dx.x * 0.80 + dx.z * 0.60, dx.z * 0.80 - dx.x * 0.60);
+    let tdy = vec2<f32>(dy.x * 0.80 + dy.z * 0.60, dy.z * 0.80 - dy.x * 0.60);
+    let far_off = field(turned, tdx, tdy, 0.0031);
+    let broad = far_off.b;
+    // Small pictures lie shifted by the wide ones, so they never repeat side by side.
+    let shift = vec3<f32>((far_off.r - 0.5) * 16.0 + (four.r - 0.5) * 2.5, 0.0, (far_off.g - 0.5) * 5.0 + (wide - 0.5) * 2.5);
+
+    // Rock: big blocks everywhere, small ones where you can see them.
+    var crag = Detail(vec3<f32>(0.0), 0.5, 0.5);
+    var chips = crag;
+    // Layers of the stone, and what rain has left on it.
+    var layer = 0.5;
+    var run = 0.5;
+    let bend = wide * 0.22 + broad * 0.35;
+    let steep = 1.0 - smoothstep(0.86, 0.95, n.y);
+    if steep > 0.0 {
+        crag = surface(6, p, n, 0.034, dx, dy);
+        let hand = 1.0 - smoothstep(85.0, 125.0, dist);
+        if hand > 0.0 {
+            chips = surface(6, p + 3.7, n, 0.145, dx, dy);
+            chips.tone = mix(0.5, chips.tone, hand);
+            chips.slope *= hand;
+        }
+        layer = textureSampleGrad(detail, smooth_, vec2<f32>(p.y * 0.034 + bend, 0.3), 4, vec2<f32>(dx.y * 0.034, 0.0), vec2<f32>(dy.y * 0.034, 0.0)).b;
+        run = textureSampleGrad(detail, smooth_, vec2<f32>((p.x - p.z) * 0.09, p.y * 0.007), 4, vec2<f32>((dx.x - dx.z) * 0.09, dx.y * 0.007), vec2<f32>((dy.x - dy.z) * 0.09, dy.y * 0.007)).b;
+    }
+    var stone = mix(stones[0], stones[1], smoothstep(0.34, 0.64, layer));
+    if red && steep > 0.0 {
+        // Pale and dark bands, some no thicker than a hand.
+        let thin = textureSampleGrad(detail, smooth_, vec2<f32>(p.y * 0.19 + bend * 2.0, 0.7), 4, vec2<f32>(dx.y * 0.19, 0.0), vec2<f32>(dy.y * 0.19, 0.0)).b;
+        stone = mix(stone, vec3<f32>(0.70, 0.46, 0.29), smoothstep(0.60, 0.72, layer) * 0.75);
+        stone *= 0.76 + 0.48 * smoothstep(0.35, 0.62, thin);
+    }
+    stone *= (0.36 + crag.tone * 1.28) * (0.52 + chips.tone * 0.96);
+    stone *= 1.0 - 0.42 * smoothstep(0.52, 0.72, run) * (1.0 - n.y);
+    let cleft = select(0.0, uv.x, uv.y > 0.1 && uv.y < 0.4);
+    stone *= 1.0 - 0.55 * cleft;
+
+    // Grass: blades up close, tufts and patches further out.
+    var g = Detail(vec3<f32>(0.0), 0.5, 0.5);
+    if near > 0.0 && n.y > 0.45 {
+        g = surface(3, p + shift, n, 0.16, dx, dy);
+        g.tone = mix(0.5, g.tone, near);
+        g.slope *= near;
+    }
+    var green = mix(plants[0], plants[1], smoothstep(0.30, 0.68, wide * 0.45 + broad * 0.40 + small * 0.15));
+    green = mix(green, plants[2], smoothstep(0.52, 0.66, small * 0.5 + wide * 0.5) * 0.75);
+    if winter {
+        // Snow is even. The wind leaves long low waves in it, and it glitters.
+        let drift = textureSampleGrad(detail, smooth_, vec2<f32>(turned.x * 0.085, turned.y * 0.021), 5, tdx * 0.05, tdy * 0.05);
+        green *= 0.90 + g.tone * 0.12 + (drift.b - 0.5) * 0.10;
+        g.slope = g.slope * 0.30 + vec3<f32>(drift.r - 0.5, 0.0, drift.g - 0.5) * 0.38 * near;
+        if close > 0.0 {
+            let grain = floor(p * 46.0);
+            let spark = luck(grain.xz + grain.y * 3.1);
+            let facing = fract(dot(to_eye, vec3<f32>(17.0, 11.0, 23.0)) * 1.4 + spark.x);
+            out.burns += vec3<f32>(0.75, 0.85, 1.0) * step(0.9925, spark.y) * smoothstep(0.86, 1.0, facing) * close * 0.55 * (1.0 - now.fall.z) * smoothstep(6.0, 3.6, look.w);
+        }
+    } else {
+        green *= (0.40 + g.tone * 0.70 + small * 0.52) * (1.0 + (broad - 0.5) * 0.5);
+    }
+
+    // Bare earth where people walk and where nothing grows.
+    let level = smoothstep(0.90, 0.965, n.y);
+    // From high up a path is only a tone in the meadow, not a drawn line.
+    let trail = smoothstep(0.15, 0.80, far_off.a) * level * (1.0 - 0.80 * smoothstep(110.0, 300.0, dist));
+    let bare = smoothstep(0.60, 0.70, wide * 0.62 + (1.0 - g.tone) * 0.18 + (1.0 - broad) * 0.20) * f32(!winter && !paved);
+    let loose = smoothstep(0.62, 0.74, n.y + (wide - 0.5) * 0.10) * (1.0 - smoothstep(0.80, 0.90, n.y + (wide - 0.5) * 0.16));
+    let by = beside(mark.r, wide, broad, g.tone);
+    let worn = 1.0 - smoothstep(0.6, 3.6, by.x);
+    let gravel = smoothstep(0.35, 0.75, worn + (g.tone - 0.5) * 0.7 + (wide - 0.5) * 0.4) * f32(!paved);
+    var ground = green;
+    var bumps = g.slope * 1.1;
+    var rough = 0.94;
+    if !paved {
+        let want = max(max(loose, gravel), max(trail * 0.9, max(bare, bank)));
+        // Stones that lie about and grit that wheels have packed are one picture.
+        var rubble = Detail(vec3<f32>(0.0), 0.46, 0.4);
+        if near > 0.0 && max(want, by.y) > 0.02 {
+            rubble = surface(7, p + shift, n, 0.31, dx, dy);
+            rubble.tone = mix(0.46, rubble.tone, near);
+            rubble.slope *= near;
+        }
+        if want > 0.02 {
+            let grey = mix(stones[0], stones[1], 0.35 + 0.5 * rubble.rough) * (0.35 + rubble.tone * 1.35);
+            let dirt = earth * (0.45 + rubble.tone * 0.75 + g.tone * 0.35);
+            let kind = mix(dirt, grey, clamp(max(loose, gravel * 0.75) + rubble.tone * 0.35, 0.0, 1.0));
+            // Grass keeps the hollows between the stones.
+            let part = smoothstep(0.30, 0.62, want + (rubble.tone - 0.5) * 0.55 * near) * select(1.0, 0.55, winter);
+            ground = mix(ground, kind, part);
+            bumps = mix(bumps, rubble.slope * 1.5, part);
+        }
+        if by.y > 0.01 {
+            // Packed by wheels that left the road.
+            var packed = trodden(land);
+            packed *= (0.60 + rubble.tone * 0.68 + (small - 0.5) * 0.35) * (1.0 - by.z * select(0.42, 0.24, winter));
+            ground = mix(ground, packed, by.y * (1.0 - gravel * 0.30));
+            bumps = mix(bumps, rubble.slope * (1.0 - by.z * 0.8) * 0.8, by.y);
+        }
+        if wood > 0.02 {
+            var fallen = Detail(vec3<f32>(0.0), 0.5, 0.5);
+            if near > 0.0 {
+                fallen = surface(8, p + shift, n, 0.30, dx, dy);
+                fallen.tone = mix(0.5, fallen.tone, near);
+                fallen.rough = mix(0.5, fallen.rough, near);
+                fallen.slope *= near;
+            }
+            let on = smoothstep(0.30, 0.62, wood + (fallen.tone - 0.5) * 0.5 + (small - 0.5) * 0.6) * (1.0 - gravel) * (1.0 - by.y * 0.85);
+            let one = mix(leaves[0], leaves[1], smoothstep(0.35, 0.65, fallen.rough)) * (0.30 + fallen.tone * 1.35);
+            ground = mix(ground, one, on * select(0.92, 0.35, winter));
+            bumps = mix(bumps, fallen.slope * 0.9, on * f32(!winter));
+        }
+    }
+
+    // What grows holds on to flat places, and to every ledge.
+    var grown = smoothstep(0.66, 0.80, n.y + (chips.tone - 0.5) * 0.20 + (crag.tone - 0.5) * 0.22 + (wide - 0.5) * 0.15);
+    if land == 1 {
+        // High up it stays white.
+        let white = smoothstep(105.0, 135.0, p.y + (wide - 0.5) * 60.0 + (crag.tone - 0.5) * 40.0) * smoothstep(0.50, 0.72, n.y + (chips.tone - 0.5) * 0.25);
+        ground = mix(ground, vec3<f32>(0.78, 0.82, 0.88), white);
+        grown = max(grown, white);
+    }
+    if land == 6 {
+        // Vines hang down the rocks wherever they find a ledge.
+        grown = max(grown, smoothstep(0.48, 0.66, chips.tone * 0.30 + wide * 0.5 + n.y * 0.55) * 0.92);
+    } else if land == 0 || land == 1 || land == 3 || land == 13 || land == 15 {
+        let moss = smoothstep(0.50, 0.70, wide * 0.55 + chips.tone * 0.30 + n.y * 0.28 + wood * 0.2);
+        stone = mix(stone, plants[2] * (0.6 + chips.tone * 1.3), moss * 0.62);
+    }
+    if paved {
+        let far = exp(-dist * 0.02);
+        if city {
+            // Slabs, small stones in rows, and lawns between.
+            let joint = max(abs(fract(p.x / 2.4) - 0.5), abs(fract(p.z / 2.4) - 0.5));
+            let lines = smoothstep(0.482, 0.492, joint) * far;
+            let slab = luck(floor(p.xz / 2.4)).x;
+            var paving = vec3<f32>(0.235, 0.222, 0.205) * (0.52 + slab * 0.16 + chips.tone * 0.3 + wide * 0.35 + (small - 0.5) * 0.25) * (1.0 - lines * 0.5);
+            let q = vec2<f32>(turned.x / 0.36 + 0.5 * floor(turned.y / 0.18), turned.y / 0.18);
+            let brick = max(abs(fract(q.x) - 0.5), abs(fract(q.y) - 0.5) * 0.92);
+            let fine = 1.0 - smoothstep(16.0, 44.0, dist);
+            let setts = vec3<f32>(0.215, 0.135, 0.100) * (0.62 + luck(floor(q)).x * 0.42 * fine + 0.21 * (1.0 - fine) + (wide - 0.5) * 0.4) * (1.0 - smoothstep(0.40, 0.47, brick) * 0.5 * fine);
+            paving = mix(paving, setts, smoothstep(0.545, 0.555, broad));
+            let lawn = smoothstep(0.50, 0.53, broad * 0.5 + wide * 0.5) * (1.0 - worn) * (1.0 - by.y);
+            let mown = 0.86 + 0.22 * smoothstep(-0.2, 0.2, sin(turned.x * 1.9));
+            ground = mix(paving, vec3<f32>(0.046, 0.088, 0.020) * (0.40 + g.tone * 0.8 + small * 0.4) * mown, lawn);
+            bumps *= lawn;
+            rough = mix(0.80, 0.94, lawn);
+            // A pale kerb beside the road.
+            let kerb = smoothstep(0.93, 0.95, worn) * (1.0 - smoothstep(0.985, 0.995, worn));
+            ground = mix(ground, vec3<f32>(0.40, 0.39, 0.37) * (0.7 + g.tone * 0.4), kerb * 0.8);
+            stone = vec3<f32>(0.26, 0.25, 0.24) * (0.5 + chips.tone * 0.9);
+        } else {
+            // A quay: big slabs, painted lanes and rust.
+            let slab = max(abs(fract(p.x / 7.0) - 0.5), abs(fract(p.z / 7.0) - 0.5));
+            let line = smoothstep(0.490, 0.495, slab) * exp(-dist * 0.012);
+            ground = vec3<f32>(0.115, 0.115, 0.118) * (0.45 + luck(floor(p.xz / 7.0)).x * 0.20 + g.tone * 0.4 + wide * 0.6) * (1.0 - line * 0.6);
+            ground = mix(ground, vec3<f32>(0.10, 0.055, 0.030), smoothstep(0.62, 0.80, broad * 0.4 + wide * 0.6) * 0.5);
+            // Oil, and the marks of heavy wheels.
+            ground *= 1.0 - 0.55 * smoothstep(0.60, 0.72, small * 0.6 + wide * 0.4);
+            let lane = abs(fract(p.x / 28.0) - 0.5) * 28.0;
+            ground = mix(ground, vec3<f32>(0.60, 0.36, 0.03), (1.0 - smoothstep(0.10, 0.16, lane)) * smoothstep(0.35, 0.55, g.tone) * 0.8);
+            bumps *= 0.3;
+            stone = vec3<f32>(0.17, 0.165, 0.16) * (0.5 + chips.tone * 0.9);
+        }
+        ground *= 1.0 - by.z * 0.35;
+        grown = smoothstep(0.70, 0.84, n.y);
+    }
+    // Short grass that a car can cut across.
+    let lawn = short(mark.r);
+    ground = mix(ground, trimmed(p, plants[1], g.tone), lawn);
+    grown = max(grown, lawn);
+    var colour = mix(stone, ground, grown);
+    out.slope = mix(chips.slope * 1.7 + crag.slope * 1.5, bumps, grown);
+
+    // Woods and snow of the far mountains, which have no trees of their own.
+    if dist > 700.0 && wood > 0.0 {
+        colour = mix(colour, plants[2] * (0.35 + small * 1.1 + (crag.tone - 0.5) * 0.4), wood * 0.9);
+    }
+    if mark.g > 0.0 {
+        let white = smoothstep(0.35, 0.60, mark.g + (crag.tone - 0.5) * 0.5 + (wide - 0.5) * 0.25);
+        colour = mix(colour, vec3<f32>(0.76, 0.81, 0.88) * (0.86 + crag.tone * 0.2), white);
+    }
+
+    sand *= 0.72 + g.tone * 0.30 + small * 0.18;
+    let shore = p.y + (wide - 0.5) * 2.0;
+    let beach = (1.0 - smoothstep(1.0, 2.2, shore)) * smoothstep(0.75, 0.9, n.y) * f32(land == 0 || land == 5 || land == 6);
+    // A line of weed where the last high water was.
+    let weed = exp(-pow((p.y - 1.05 + (small - 0.5) * 0.5) * 7.0, 2.0)) * smoothstep(0.46, 0.60, small * 0.5 + g.tone * 0.5) * f32(land == 0 || land == 6);
+    colour = mix(colour, mix(sand, vec3<f32>(0.060, 0.048, 0.026), weed * 0.8), beach);
+    out.rough = rough;
+    out.shut = max(wood * 0.34 * f32(dist < 700.0), cleft * 0.55);
+    if land == 8 {
+        // Ash glows from below in fine cracks near the lakes.
+        let q = p.xz + p.y * 0.4;
+        let deep = cracks(q, dx.xz + dx.y * 0.4, dy.xz + dy.y * 0.4, 0.019) * near;
+        // Only where the crust is thin.
+        let thin = smoothstep(0.50, 0.70, broad * 0.45 + wide * 0.55 + exp(-max(p.y, 0.0) * 0.09) * 0.22);
+        let glow = deep * deep * thin * (0.6 + 0.4 * sin(globals.time * 0.8 + p.x * 0.05 + p.z * 0.07));
+        // From far away the cracks melt into a glow.
+        out.burns = vec3<f32>(1.0, 0.17, 0.012) * (glow * 3.6 + thin * (1.0 - near) * 0.12 + smoothstep(1.3, 0.0, p.y + (g.tone - 0.5)) * 2.2);
+    }
+    // Wet up to where the waves reach, and beside a stream.
+    let soaked = max((1.0 - smoothstep(0.35, 0.95, p.y + (g.tone - 0.5) * 0.7)) * f32(land != 8), smoothstep(0.35, 0.8, bank + (g.tone - 0.5) * 0.4));
+    colour *= 1.0 - soaked * 0.58;
+    out.rough = mix(out.rough, 0.35, soaked);
+    out.colour = colour;
+    return out;
+}

@@ -1,11 +1,11 @@
 //! Lets phones on the same network join: serves them one page and listens to their buttons over a WebSocket. It runs
-//! only while players race together.
+//! from the moment somebody asks for the code, and then until the game closes.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,9 +18,16 @@ const MOST: u32 = 32;
 /// What a phone says. The number is its connection.
 pub enum Call {
     Hello { line: u32, token: String, name: String },
-    Wheel(u32, Input),
+    /// Where its thumbs are. The last number is its own clock, for the answer.
+    Wheel(u32, Input, u64),
+    /// Nothing new, but it is still there.
+    Here(u32, u64),
     /// The large button is 0, the small one 1.
     Tap(u32, u8),
+    /// An arrow or a button on the page that leads the menus, by its number in `remote`.
+    Press(u8),
+    /// The car it wants and how that looks, as `Livery::write` puts it.
+    Look(u32, usize, String),
     Gone(u32),
 }
 
@@ -45,7 +52,7 @@ impl Phones {
         let lines = Lines::default();
         let closed = Arc::new(AtomicBool::new(false));
         let phones = Phones {
-            address: format!("http://{}:{port}", local_address()),
+            address: address(port),
             port,
             calls: Mutex::new(calls),
             lines: lines.clone(),
@@ -80,6 +87,11 @@ impl Phones {
         self.calls.get_mut().unwrap().try_iter().collect()
     }
 
+    /// The network may come or change while the players wait.
+    pub fn find_address(&mut self) {
+        self.address = address(self.port);
+    }
+
     pub fn tell(&self, line: u32, words: String) {
         if let Some((send, _)) = self.lines.lock().unwrap().get(&line) {
             let _ = send.send(words);
@@ -99,13 +111,14 @@ impl Drop for Phones {
 }
 
 /// The address this computer has on its network. Nothing is sent to the address asked for.
-fn local_address() -> String {
-    UdpSocket::bind("0.0.0.0:0")
+fn address(port: u16) -> String {
+    let ip = UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| {
             s.connect("192.0.2.1:9")?;
             s.local_addr()
         })
-        .map_or("127.0.0.1".into(), |a| a.ip().to_string())
+        .map_or("127.0.0.1".into(), |a| a.ip().to_string());
+    format!("http://{ip}:{port}")
 }
 
 fn answer(mut stream: TcpStream, line: u32, send: &Sender<Call>, lines: &Lines) -> io::Result<()> {
@@ -117,7 +130,8 @@ fn answer(mut stream: TcpStream, line: u32, send: &Sender<Call>, lines: &Lines) 
         let mut byte = [0];
         stream.read_exact(&mut byte)?;
         head.push(byte[0]);
-        if head.len() > 8000 {
+        // Some browsers try https first. A quick no makes them open the page at once.
+        if head.len() > 8000 || head[0] == 0x16 {
             return Ok(());
         }
     }
@@ -131,6 +145,7 @@ fn answer(mut stream: TcpStream, line: u32, send: &Sender<Call>, lines: &Lines) 
     let (kind, body): (&str, &[u8]) = match head.split(' ').nth(1).unwrap_or_default() {
         "/" => ("text/html; charset=utf-8", include_bytes!("phone.html")),
         "/font" => ("font/ttf", include_bytes!("../assets/Geist-SemiBold.ttf")),
+        "/awake" => ("video/mp4", include_bytes!("../assets/awake.mp4")),
         "/join" => {
             // Other websites must not steer.
             let ours = field("Host").map(|h| format!("http://{h}"));
@@ -157,19 +172,14 @@ fn answer(mut stream: TcpStream, line: u32, send: &Sender<Call>, lines: &Lines) 
 }
 
 fn listen(mut stream: TcpStream, line: u32, send: &Sender<Call>, lines: &Lines) -> io::Result<()> {
-    // The phone answers a ping every 4 seconds, so this much silence means it is gone.
-    stream.set_read_timeout(Some(Duration::from_secs(12)))?;
+    // A phone says something at least twice a second, so this much silence means it is locked or gone.
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     let (say, said) = channel::<String>();
     lines.lock().unwrap().insert(line, (say, stream.try_clone()?));
     let mut out = stream.try_clone()?;
     std::thread::spawn(move || {
-        loop {
-            let (kind, words) = match said.recv_timeout(Duration::from_secs(4)) {
-                Ok(words) => (0x81, words),
-                Err(RecvTimeoutError::Timeout) => (0x89, String::new()),
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
-            let mut frame = vec![kind];
+        for words in said {
+            let mut frame = vec![0x81];
             match words.len() {
                 n @ 0..126 => frame.push(n as u8),
                 n => {
@@ -231,9 +241,13 @@ fn parse(line: u32, words: &str) -> Option<Call> {
         "wheel" => {
             let steer = words.next()?.parse::<i32>().ok()?.clamp(-127, 127) as i8;
             let held: u8 = words.next()?.parse().ok()?;
-            Call::Wheel(line, Input { steer, gas: held & 1 != 0, brake: held & 2 != 0, respawn: held & 4 != 0 })
+            let input = Input { steer, gas: held & 1 != 0, brake: held & 2 != 0, respawn: held & 4 != 0 };
+            Call::Wheel(line, input, words.next()?.parse().ok()?)
         }
+        "here" => Call::Here(line, words.next()?.parse().ok()?),
         "tap" => Call::Tap(line, words.next()?.parse().ok()?),
+        "press" => Call::Press(words.next()?.parse().ok()?),
+        "look" => Call::Look(line, words.next()?.parse().ok()?, words.next()?.into()),
         _ => return None,
     })
 }
@@ -315,7 +329,7 @@ pub mod tests {
 
         pub fn wheel(&mut self, input: Input) {
             let held = input.gas as u8 | (input.brake as u8) << 1 | (input.respawn as u8) << 2;
-            self.say(&format!("wheel\t{}\t{held}", input.steer));
+            self.say(&format!("wheel\t{}\t{held}\t0", input.steer));
         }
     }
 

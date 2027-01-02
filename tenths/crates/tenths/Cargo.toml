@@ -7,3 +7,4 @@ edition.workspace = true
 tenths-sim = { path = "../sim" }
 bevy = "0.20.1"
 fastrand = "2"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
