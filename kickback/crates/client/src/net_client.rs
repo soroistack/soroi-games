@@ -93,7 +93,7 @@ pub fn leave(ecs: &mut bevy::ecs::world::World) -> bool {
 }
 
 /// Back to the offline game, and to the menu so the player sees why.
-fn disconnect(ecs: &mut bevy::ecs::world::World) {
+fn disconnect(ecs: &mut bevy::ecs::world::World, reason: &str) {
     let was_joined = leave(ecs);
     // Also when the server never answered: the farm behind the menu goes too.
     if ecs.resource::<Sim>().0.horde.is_some() {
@@ -108,7 +108,12 @@ fn disconnect(ecs: &mut bevy::ecs::world::World) {
     }
     #[cfg(feature = "menu")]
     {
-        let notice = if was_joined { "Lost the server" } else { "Server not reachable" };
+        let notice = match () {
+            _ if reason.contains("out of date") && cfg!(target_arch = "wasm32") => "New version out. Reload the page",
+            _ if reason.contains("out of date") => "New version out. Download it again",
+            _ if was_joined => "Lost the server",
+            _ => "Server not reachable",
+        };
         ecs.insert_resource(crate::menu::MenuNotice(notice.into()));
         ecs.resource_mut::<crate::menu::MenuOpen>().0 = true;
     }
@@ -167,7 +172,7 @@ fn net_tick(
             Incoming::Msg(ServerMsg::Pong { t }) => status.ping_ms = now_ms.wrapping_sub(t),
             Incoming::Closed(reason) => {
                 warn!("disconnected: {reason}");
-                commands.queue(disconnect);
+                commands.queue(move |ecs: &mut bevy::ecs::world::World| disconnect(ecs, &reason));
                 return;
             }
         }

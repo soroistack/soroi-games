@@ -1,0 +1,59 @@
+name: Portals
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      BUTLER_API_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release to send, like kickback-v0.22.1
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  itch:
+    if: vars.ITCH_USER != ''
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release download "$TAG" --dir files
+      - run: |
+          curl -fsSL -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
+          unzip -q butler.zip -d butler
+          chmod +x butler/butler
+      - env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+          ITCH_USER: ${{ vars.ITCH_USER }}
+        run: |
+          game="${TAG%-v*}"
+          push() { butler/butler push "files/$game-$1" "$ITCH_USER/$game:$2" --userversion "${TAG##*-v}"; }
+          push loader.zip html5
+          push linux-x86_64.tar.gz linux
+          push windows-x86_64.zip windows
+          push macos.zip mac
+
+  by-hand:
+    if: vars.PORTALS_BY_HAND != ''
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          PORTALS: ${{ vars.PORTALS_BY_HAND }}
+        run: |
+          {
+            echo "Upload [${TAG%-v*}-web.zip](https://github.com/$GH_REPO/releases/download/$TAG/${TAG%-v*}-web.zip) to each site, then tick it."
+            echo
+            echo "$PORTALS" | sed '/^[[:space:]]*$/d; s/^/- [ ] /'
+          } | gh issue create --title "Portals for $TAG" --body-file -

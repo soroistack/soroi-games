@@ -111,10 +111,11 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - run: bash web/build.sh
       - run: cd dist && zip ../kickback-web.zip index.html kickback.js kickback_bg.wasm
+      - run: mkdir loader && cp web/loader.html loader/index.html && zip -j kickback-loader.zip loader/index.html
       - uses: actions/upload-artifact@v4
         with:
           name: web
-          path: kickback/kickback-web.zip
+          path: kickback/kickback-*.zip
 
   release:
     needs: [linux, windows, macos, web]
@@ -128,3 +129,13 @@ jobs:
         with:
           files: dist/*
           make_latest: true
+
+  portals:
+    needs: release
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/portals.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit

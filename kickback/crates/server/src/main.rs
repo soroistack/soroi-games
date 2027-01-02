@@ -256,6 +256,11 @@ async fn serve_page(stream: &mut TcpStream, board: &BoardJson) {
         None => None,
     };
     let mut encoding = String::new();
+    let cache = match path {
+        "/play/" | "/play/index.html" => "no-cache",
+        _ if web.is_some() => "max-age=86400",
+        _ => "max-age=300",
+    };
     let (mut status, kind, mut body) = match (&web, LANDING.iter().find(|(p, ..)| *p == path)) {
         (Some((kind, raw, bytes)), _) => {
             if let Some(raw) = raw {
@@ -275,7 +280,7 @@ async fn serve_page(stream: &mut TcpStream, board: &BoardJson) {
         body = &body[start..=end];
     }
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{encoding}{range}Accept-Ranges: bytes\r\nCache-Control: max-age=300\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{encoding}{range}Accept-Ranges: bytes\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes()).await;

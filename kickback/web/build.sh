@@ -10,5 +10,6 @@ wasm-bindgen --target web --no-typescript --remove-name-section --out-dir dist -
 if command -v wasm-opt >/dev/null; then
   wasm-opt -Oz --all-features -o dist/kickback_bg.wasm dist/kickback_bg.wasm
 fi
-cp web/index.html dist/
+version="$(cat dist/kickback.js dist/kickback_bg.wasm | sha256sum | cut -c1-12)"
+sed "s/\.\/kickback\(\.js\|_bg\.wasm\)/&?v=$version/" web/index.html > dist/index.html
 gzip -9k dist/kickback_bg.wasm dist/kickback.js
