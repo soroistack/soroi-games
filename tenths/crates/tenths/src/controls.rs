@@ -58,6 +58,7 @@ fn hide(page: Res<Page>, mut all: Query<&mut Visibility, With<Behind>>) {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum Row {
     Level,
     Scale,
@@ -83,7 +84,7 @@ enum Row {
     Shake,
 }
 
-const GRAPHICS: [Row; 17] = [
+const GRAPHICS: &[Row] = &[
     Row::Level,
     Row::Scale,
     Row::Dynamic,
@@ -97,14 +98,17 @@ const GRAPHICS: [Row; 17] = [
     Row::Blur,
     Row::Sway,
     Row::View,
+    #[cfg(not(target_arch = "wasm32"))]
     Row::Limit,
+    #[cfg(not(target_arch = "wasm32"))]
     Row::Sync,
+    #[cfg(not(target_arch = "wasm32"))]
     Row::Full,
     Row::Rate,
 ];
 
 const TABS: [(&str, &[Row]); 3] = [
-    ("Graphics", &GRAPHICS),
+    ("Graphics", GRAPHICS),
     ("Sound", &[Row::Sound, Row::Music]),
     ("Controls", &[Row::Turn, Row::Dead, Row::Shake]),
 ];

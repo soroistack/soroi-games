@@ -2,6 +2,7 @@
 //! rain in the same corner. A track without one drives as it always did.
 
 use glam::{DVec2, DVec3};
+use serde::{Deserialize, Serialize};
 
 use crate::bot::racing_line;
 use crate::car::HZ;
@@ -9,7 +10,7 @@ use crate::ground::noise;
 use crate::math::{Dice, cos, exp, sin, smooth};
 use crate::track::{Node, Surface, Track};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Weather {
     Clear,
     Clouds,
@@ -191,7 +192,7 @@ fn pool(dip: f64, fill: f64) -> f64 {
 }
 
 /// Where water stands and where tyres run, for each node of the road.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Chart {
     /// Dip and line of each cell, from left to right, node after node.
     pub cells: Vec<[u8; 2]>,

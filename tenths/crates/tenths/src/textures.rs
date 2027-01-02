@@ -249,7 +249,7 @@ fn layer(layer: usize, kind: fn(Vec2) -> Spot) -> Vec<u8> {
 /// alpha how rough. The patches have no slope: there red and green are two more fields of patches. Comes in all sizes down to one pixel, so nothing shimmers far away.
 pub fn detail() -> Image {
     let kinds: [fn(Vec2) -> Spot; LAYERS] = [asphalt, concrete, rock, grass, patches, patches, crag, scree, litter];
-    let layers = std::thread::scope(|scope| {
+    let layers = crate::threads::scope(|scope| {
         let work: Vec<_> = kinds.into_iter().enumerate().map(|(i, kind)| scope.spawn(move || layer(i, kind))).collect();
         work.into_iter().map(done).collect::<Vec<_>>()
     });

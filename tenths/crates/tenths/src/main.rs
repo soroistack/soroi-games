@@ -27,6 +27,7 @@ mod crew;
 mod debrief;
 mod debris;
 mod director;
+mod disk;
 mod driver;
 mod far;
 mod field;
@@ -67,6 +68,7 @@ mod music;
 mod noise;
 mod online;
 mod parts;
+mod parcel;
 mod party;
 mod party_ui;
 mod pause;
@@ -107,6 +109,7 @@ mod style;
 mod synth;
 mod terrain;
 mod textures;
+mod threads;
 mod thumbs;
 mod titles;
 mod town;
@@ -120,6 +123,11 @@ use bevy::prelude::*;
 use tenths_sim::make::Make;
 
 fn main() {
+    #[cfg(target_arch = "wasm32")]
+    if web_sys::window().is_none() {
+        std::panic::set_hook(Box::new(|why| wasm_bindgen::throw_str(&why.to_string())));
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--bake") {
         sky::bake(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets")));
         return;
@@ -127,17 +135,16 @@ fn main() {
     let shot = shot::Shot::from_args();
     let mut app = App::new();
     shot::add_default_plugins(&mut app, shot.as_ref());
-    let mut library = library::Library::new(
-        shot.is_some(),
-        shot.as_ref().is_none_or(|s| s.menu),
-        shot.as_ref().map_or(0, |s| s.track),
-        shot.as_ref().and_then(|s| s.day),
-    );
     // Checks never touch the settings of the player.
     let kept = shot.as_ref().is_none_or(|s| s.fresh && std::env::var_os("TENTHS_DATA").is_some());
     let mut settings = if kept { settings::Settings::load() } else { settings::Settings::default() };
+    let mut library = library::Library::new(
+        shot.is_some(),
+        shot.as_ref().is_none_or(|s| s.menu),
+        shot.as_ref().map_or_else(|| settings.last_track(), |s| s.track),
+        shot.as_ref().and_then(|s| s.day),
+    );
     if shot.is_none() {
-        library.selected = settings.last_track();
         (library.weather, library.hour) = (settings.weather, settings.hour);
     }
     if let Some(shot) = &shot {
@@ -213,5 +220,15 @@ fn main() {
             }
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    app.add_systems(First, threads::next).add_systems(Last, tell_page);
     app.run();
+}
+
+#[cfg(target_arch = "wasm32")]
+fn tell_page(now: Res<world::Now>, mut frames: Local<u32>) {
+    *frames += !now.track.is_empty() as u32;
+    if *frames == 10 {
+        let _ = js_sys::Reflect::set(&js_sys::global(), &"tenthsReady".into(), &true.into());
+    }
 }

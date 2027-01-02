@@ -97,8 +97,27 @@ jobs:
           name: macos
           path: tenths/dist/tenths-macos.zip
 
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tenths
+      - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - run: bash web/build.sh
+      - run: cd dist && zip -r ../tenths-web.zip .
+      - run: mkdir loader && cp web/loader.html loader/index.html && zip -j tenths-loader.zip loader/index.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: tenths/tenths-*.zip
+
   release:
-    needs: [linux, windows, macos]
+    needs: [linux, windows, macos, web]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -109,3 +128,13 @@ jobs:
         with:
           files: dist/*
           make_latest: false
+
+  portals:
+    needs: release
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/portals.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit

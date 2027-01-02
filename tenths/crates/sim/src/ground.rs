@@ -2,6 +2,7 @@
 //! what stands on it. Cars that leave the road drive on.
 
 use glam::{DVec2, DVec3};
+use serde::{Deserialize, Serialize};
 
 use crate::collide::{Hit, WALL_THICKNESS};
 use crate::math::{Dice, atan2, cos, sin, smooth};
@@ -9,7 +10,7 @@ use crate::track::{Landmark, Node, Sight, Surface};
 use crate::yards::{self, What};
 
 /// What a region looks like.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Land {
     /// Cliffs and meadows that end at the sea.
     #[default]
@@ -66,7 +67,7 @@ fn off_apron(p: DVec2) -> f64 {
 /// Where the tracks of the day may lie.
 pub const LANDS: [Land; 6] = [Land::Coast, Land::Alps, Land::Canyon, Land::Autumn, Land::Winter, Land::City];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Tree,
     Rock,
@@ -80,7 +81,7 @@ pub enum Kind {
 }
 
 /// Something that stands on the land. A car that hits it glides off a round post of this radius, or off a long one.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Thing {
     pub kind: Kind,
     pub foot: DVec3,
@@ -119,7 +120,7 @@ const BLOCK: f64 = 16.0;
 /// How high the salt lies over the sea.
 const SALT: f64 = 1.2;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Ground {
     pub land: Land,
     lo: DVec2,
@@ -136,7 +137,7 @@ pub struct Ground {
 }
 
 /// The land as it would be without the road.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Shape {
     land: Land,
     seed: u64,

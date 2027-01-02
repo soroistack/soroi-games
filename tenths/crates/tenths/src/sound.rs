@@ -1,7 +1,7 @@
 //! Listens to the game and turns the dials of the synth.
 
 use std::sync::Arc;
-use std::thread::JoinHandle;
+use crate::threads::JoinHandle;
 use std::time::Duration;
 
 use bevy::audio::{AddAudioSource, ChannelCount, Decodable, SampleRate, Source};
@@ -144,7 +144,7 @@ fn turn_dials(
     {
         let track = entry.track.clone();
         let lamps = heads.as_ref().map_or(vec![], |h| h.0.to_vec());
-        *hearing = Some(Hearing(track.clone(), std::thread::spawn(move || Around::new(&track, &lamps))));
+        *hearing = Some(Hearing(track.clone(), crate::threads::spawn(move || Around::new(&track, &lamps))));
     }
     if let Some(Hearing(track, work)) = hearing.take_if(|h| h.1.is_finished() || shot.as_ref().is_some_and(|s| s.waits())) {
         *around = Some((track, work.join().expect("the surroundings can be heard")));
@@ -448,7 +448,7 @@ fn record(
         wav.extend(b"data");
         wav.extend(size.to_le_bytes());
         wav.extend(&*heard);
-        std::fs::write(path, wav).expect("can write the sound");
+        crate::disk::write(path, wav).expect("can write the sound");
     }
 }
 

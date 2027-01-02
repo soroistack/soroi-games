@@ -35,7 +35,7 @@ impl Plugin for CabinPlugin {
             .add_systems(Startup, |mut sight: ResMut<Sight>, shot: Option<Res<Shot>>| {
                 sight.inside = match shot {
                     Some(shot) => shot.inside,
-                    None => folder().and_then(|f| std::fs::read_to_string(f.join("view")).ok()).is_some_and(|t| t.trim() == "inside"),
+                    None => folder().and_then(|f| crate::disk::read_to_string(f.join("view")).ok()).is_some_and(|t| t.trim() == "inside"),
                 };
             })
             .add_systems(OnExit(Screen::Race), |mut sight: ResMut<Sight>| sight.on = false)
@@ -101,7 +101,7 @@ fn change(keys: Res<ButtonInput<KeyCode>>, pads: Query<&Gamepad>, seat: Single<&
     sight.inside = !sight.inside;
     let Some(folder) = folder().filter(|_| shot.is_none()) else { return };
     let word = if sight.inside { "inside" } else { "behind" };
-    if let Err(e) = std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(folder.join("view"), word)) {
+    if let Err(e) = crate::disk::create_dir_all(&folder).and_then(|_| crate::disk::write(folder.join("view"), word)) {
         warn!("could not save the view: {e}");
     }
 }

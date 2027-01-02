@@ -29,7 +29,8 @@ pub struct Undergrowth {
 /// Squares that are worked on together.
 const PATCH: f32 = 24.0;
 /// How far from the road things grow.
-const REACH: f32 = 54.0;
+const REACH: f32 = if cfg!(target_arch = "wasm32") { 36.0 } else { 54.0 };
+const MEADOW: f32 = if cfg!(target_arch = "wasm32") { 14.0 } else { 26.0 };
 
 /// The land and what already stands on it.
 struct Site<'a> {
@@ -388,7 +389,7 @@ fn meadow(out: &mut Undergrowth, site: &Site, from: Vec2) {
         }
         let Some(spot) = site.spot(p, 1.4, 0.1, 0.78) else { continue };
         // Only the first metres are seen from the car.
-        if spot.away > 26.0 || luck > turf.cover * (1.15 - spot.away / 34.0) {
+        if spot.away > MEADOW || luck > turf.cover * (1.15 - spot.away / 34.0) {
             continue;
         }
         let thick = fbm2(p / 14.0 + 3.0, 3);

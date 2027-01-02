@@ -91,7 +91,7 @@ impl Folks {
         let luck = dice.f32() * 0.98;
         let look = dice.u64(..);
         let bodies = self.0.entry(((feet.x / SQUARE).floor() as i32, (feet.z / SQUARE).floor() as i32)).or_default();
-        for (body, fine) in bodies.iter_mut().zip([true, false]) {
+        for (body, fine) in bodies.iter_mut().zip([true, false]).filter(|one| !one.1 || !cfg!(target_arch = "wasm32")) {
             put(body, look, feet, yaw, luck, along.rem_euclid(1.0).min(0.99), role, Dress::Visitor { cold }, None, fine);
         }
     }

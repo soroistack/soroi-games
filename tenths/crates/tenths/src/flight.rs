@@ -1,7 +1,7 @@
 //! What you see behind the menu: a slow flight over the track, then the auto driver on it, then your car on the line.
 
 use std::f32::consts::TAU;
-use std::thread::JoinHandle;
+use crate::threads::JoinHandle;
 
 use bevy::post_process::effect_stack::ChromaticAberration;
 use bevy::prelude::*;
@@ -126,7 +126,7 @@ fn fly(
     // The best place in the air takes a moment to find, so a thread looks for it as soon as a track is picked.
     if let Some(e) = library.current().filter(|e| plan.as_ref().is_none_or(|p| p.track != e.track.base())) {
         let (track, sun) = (e.track.clone(), MOODS[mood_of(&e.track, hour.0.or(library.hour_of(library.selected)))].sun_dir());
-        *plan = Some(Plan { track: track.base().into(), work: Some(std::thread::spawn(move || best_view(&track, sun))), over: None });
+        *plan = Some(Plan { track: track.base().into(), work: Some(crate::threads::spawn(move || best_view(&track, sun))), over: None });
     }
     if let Some(p) = &mut *plan
         && let Some(work) = p.work.take_if(|w| w.is_finished() || shot.is_some_and(|s| s.waits()))

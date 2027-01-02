@@ -1,8 +1,9 @@
 //! Racing together on one screen. Every phone that joins gets a car and a view. All start at the same moment, and the
 //! order at the end gives points. What counts in the quick games is in `modes`.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
 use tenths_sim::bot::{Bot, Style};
 use tenths_sim::car::DT;
@@ -16,7 +17,7 @@ use crate::garage::{CARS, Garage, USUAL};
 use crate::library::{Library, clock, way_in};
 use crate::livery::{Livery, NEW};
 use crate::modes::{Mode, Moment, ROUNDS, Round};
-use crate::phones::{Call, Phones};
+use crate::phones::{CAN_JOIN, Call, Phones};
 use crate::shot::Shot;
 use crate::world::{Now, SEATS};
 
@@ -240,6 +241,9 @@ impl Party {
 
     /// Lets phones connect.
     pub fn open_line(&mut self) {
+        if !CAN_JOIN {
+            return;
+        }
         match Phones::open() {
             Ok(phones) => self.phones = Some(phones),
             Err(e) => warn!("phones cannot join: {e}"),
@@ -296,7 +300,7 @@ impl Party {
 
     fn start(&mut self, round: &mut Round) -> bool {
         let there = self.there();
-        let dice = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.subsec_nanos());
+        let dice = fastrand::u32(..);
         if self.mix {
             let fit: Vec<Mode> = Mode::ALL.into_iter().filter(|m| *m != self.mode && *m != Mode::Race && m.needs() <= there.len()).collect();
             self.mode = fit.get(dice as usize / 1000 % fit.len().max(1)).copied().unwrap_or_default();
@@ -888,7 +892,7 @@ mod tests {
             if done(app.world()) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            crate::threads::sleep(Duration::from_millis(1));
         }
         panic!("no {what}");
     }
@@ -938,7 +942,7 @@ mod tests {
                 others.iter_mut().for_each(|phone| phone.wheel(Input::default()));
             }
             app.update();
-            std::thread::sleep(Duration::from_millis(1));
+            crate::threads::sleep(Duration::from_millis(1));
         }
         assert_eq!(names(app.world())[0], "Sam");
     }
@@ -1006,7 +1010,7 @@ mod tests {
                 phones.push(join(&app, "bbbbbbbbbbbbbbbbbbbbbbbb", "Sam"));
                 wait(&mut app, "phone back", |w| players(w) == 2);
             }
-            std::thread::sleep(Duration::from_micros(300));
+            crate::threads::sleep(Duration::from_micros(300));
             app.update();
         }
         let party = app.world().resource::<Party>();

@@ -14,6 +14,7 @@ use crate::list::{List, line};
 use crate::lobby::{code_image, join};
 use crate::parts::{Holds, button, goal};
 use crate::party::Party;
+use crate::phones::CAN_JOIN;
 use crate::school::School;
 use crate::settings::Settings;
 use crate::shot::Shot;
@@ -50,7 +51,10 @@ enum Door {
     Quit,
 }
 
-const DOORS: [Door; 8] = [Door::Drive, Door::Tracks, Door::Challenge, Door::Together, Door::Garage, Door::School, Door::Settings, Door::Quit];
+const DOORS: &[Door] = {
+    const ALL: &[Door] = &[Door::Drive, Door::Tracks, Door::Challenge, Door::Together, Door::Garage, Door::School, Door::Settings, Door::Quit];
+    if cfg!(target_arch = "wasm32") { ALL.split_at(7).0 } else { ALL }
+};
 
 impl Door {
     fn name(self) -> &'static str {
@@ -70,8 +74,10 @@ impl Door {
     fn about(self) -> String {
         match self {
             Door::Drive => "Straight to the start line".into(),
+            Door::Tracks if cfg!(target_arch = "wasm32") => format!("All {TRACKS} tracks, with medals and replays"),
             Door::Tracks => format!("All {TRACKS} tracks, with medals, replays and world times"),
             Door::Challenge => "One road and one rule, new every day".into(),
+            Door::Together if !CAN_JOIN => "Up to four players on this screen, with controllers".into(),
             Door::Together => "Up to four players on this screen, with controllers or phones".into(),
             Door::Garage => "Pick a car and paint it".into(),
             Door::School => "Short lessons with a teacher".into(),
@@ -178,7 +184,7 @@ fn write(
         Door::School if school.total() > 0 => format!("{} of 18", school.total()),
         _ => String::new(),
     };
-    let lines = DOORS.map(more);
+    let lines: Vec<String> = DOORS.iter().copied().map(more).collect();
     let guest = party.waiting.first().map(|w| w.2.clone());
     let now = format!("{lines:?} {holds:?} {} {guest:?} {} {}", home.code, party.address(), conditions::words(&library));
     if *was == now && !old.is_empty() {
@@ -213,7 +219,7 @@ fn write(
             p.spawn((Node { flex_direction: FlexDirection::Column, ..default() }, Pickable::IGNORE)).with_children(|p| {
                 p.spawn((fonts.strong("Tenths", style::NAME, INK), Pickable::IGNORE));
                 p.spawn((Node { height: px(32), ..default() }, Pickable::IGNORE));
-                for (no, (door, more)) in DOORS.into_iter().zip(&lines).enumerate() {
+                for (no, (door, more)) in DOORS.iter().copied().zip(&lines).enumerate() {
                     line(p, &fonts, holds, list.at, no, (door.name(), more.as_str()), door == Door::Drive, fresh);
                 }
             });
@@ -229,7 +235,9 @@ fn write(
             } else {
                 p.spawn((Node { column_gap: px(12), ..default() }, Pickable::IGNORE)).with_children(|p| {
                     conditions::way_in(p, &fonts, holds, &format!("Time and weather: {}", conditions::words(&library)));
-                    button(p, &fonts, holds.name("P", "X"), "Play with your phone", false).observe(|_: On<PointerPress>, mut home: ResMut<Home>| home.code = true);
+                    if CAN_JOIN {
+                        button(p, &fonts, holds.name("P", "X"), "Play with your phone", false).observe(|_: On<PointerPress>, mut home: ResMut<Home>| home.code = true);
+                    }
                 });
             }
         });
@@ -257,7 +265,7 @@ fn choose(
         return;
     }
     let pressed = |code: KeyCode, button| keys.just_pressed(code) || pads.iter().any(|p| p.just_pressed(button));
-    if pressed(KeyCode::KeyP, GamepadButton::West) {
+    if CAN_JOIN && pressed(KeyCode::KeyP, GamepadButton::West) {
         home.code = !home.code;
     }
     if pressed(KeyCode::Escape, GamepadButton::East) {

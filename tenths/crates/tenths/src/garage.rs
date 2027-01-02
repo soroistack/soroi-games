@@ -55,7 +55,7 @@ impl Default for Garage {
 
 impl Garage {
     pub fn load() -> Garage {
-        let read = |name: &str| folder().and_then(|f| std::fs::read_to_string(f.join(name)).ok()).unwrap_or_default();
+        let read = |name: &str| folder().and_then(|f| crate::disk::read_to_string(f.join(name)).ok()).unwrap_or_default();
         let mut garage = Garage { car: NAMES.iter().position(|n| *n == read("car").trim()).unwrap_or(0), ..default() };
         garage.read(&read("looks"));
         garage
@@ -78,7 +78,7 @@ impl Garage {
 
     fn keep(&self, name: &str, text: String) {
         let Some(folder) = folder().filter(|_| !self.open) else { return };
-        if let Err(e) = std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(folder.join(name), text)) {
+        if let Err(e) = crate::disk::create_dir_all(&folder).and_then(|_| crate::disk::write(folder.join(name), text)) {
             warn!("could not save the garage: {e}");
         }
     }

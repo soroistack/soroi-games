@@ -27,7 +27,7 @@ pub struct Book {
 
 impl Book {
     pub fn load(folder: Option<PathBuf>) -> Book {
-        let read = |name: &str| std::fs::read_to_string(folder.as_ref()?.join(name)).ok().and_then(|t| Book::read(&t));
+        let read = |name: &str| crate::disk::read_to_string(folder.as_ref()?.join(name)).ok().and_then(|t| Book::read(&t));
         // The one before is there if the game was stopped while it wrote.
         let days = read("book").or_else(|| read("book.old")).unwrap_or_default();
         Book { days, folder }
@@ -57,11 +57,11 @@ impl Book {
     pub fn save(&self) {
         let Some(folder) = &self.folder else { return };
         let (file, new, old) = (folder.join("book"), folder.join("book.new"), folder.join("book.old"));
-        let saved = std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&new, self.write())).and_then(|_| {
+        let saved = crate::disk::create_dir_all(folder).and_then(|_| crate::disk::write(&new, self.write())).and_then(|_| {
             if file.exists() {
-                std::fs::rename(&file, old)?;
+                crate::disk::rename(&file, old)?;
             }
-            std::fs::rename(new, &file)
+            crate::disk::rename(new, &file)
         });
         if let Err(e) = saved {
             warn!("could not save the challenges to {}: {e}", file.display());
@@ -112,7 +112,7 @@ mod tests {
     #[test]
     fn the_row_is_kept() {
         let folder = std::env::temp_dir().join(format!("tenths-challenge-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
+        let _ = crate::disk::remove_dir_all(&folder);
         let mut book = Book::load(Some(folder.clone()));
         let won = |own| Mark { medal: 2, best: Some(31_234), tries: 4, own };
         for (day, own) in [(0, true), (1, true), (2, true), (3, false), (4, true), (5, true)] {
@@ -124,6 +124,6 @@ mod tests {
         assert_eq!((book.won(), book.longest()), (6, 3));
         assert_eq!([5, 6, 7].map(|d| book.streak(FIRST + d)), [2, 2, 0]);
         assert_eq!(book.mark(FIRST + 6), Mark { tries: 2, ..default() });
-        std::fs::remove_dir_all(&folder).unwrap();
+        crate::disk::remove_dir_all(&folder).unwrap();
     }
 }

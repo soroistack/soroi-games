@@ -6,7 +6,7 @@ mod card;
 mod page;
 mod race;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -56,8 +56,9 @@ pub struct Days {
 }
 
 /// Builds the road of a day, with your best run there. The run of the auto driver is kept, so the next time is quick.
-fn lay(day: i64, folder: Option<&Path>) -> (Challenge, Entry) {
-    let read = |end: &str| std::fs::read_to_string(folder?.join(format!("{}.{end}", id(day)))).ok();
+fn lay((day, folder): (i64, Option<PathBuf>)) -> (Challenge, Entry) {
+    let folder = folder.as_deref();
+    let read = |end: &str| crate::disk::read_to_string(folder?.join(format!("{}.{end}", id(day)))).ok();
     let known = read("pilot").and_then(|text| {
         let (n, run) = text.split_once('\n')?;
         Some((n.parse().ok()?, Run::from_text(run)?))
@@ -66,7 +67,7 @@ fn lay(day: i64, folder: Option<&Path>) -> (Challenge, Entry) {
     if let Some(folder) = folder {
         // Only saves the wait next time.
         let file = folder.join(format!("{}.pilot", id(day)));
-        let _ = std::fs::create_dir_all(folder).and_then(|_| std::fs::write(file, format!("{n}\n{}", run.to_text())));
+        let _ = crate::disk::create_dir_all(folder).and_then(|_| crate::disk::write(file, format!("{n}\n{}", run.to_text())));
     }
     let best = read("run").and_then(|text| Trace::new(Run::from_text(&text)?, &track)).map(Arc::new);
     let pilot = Arc::new(Trace::new(run, &track).expect("a run that was just checked replays"));
@@ -153,9 +154,9 @@ impl Days {
         }
         self.asked.push(day);
         let (send, folder) = (self.send.clone(), self.folder.clone());
-        let work = std::thread::spawn(move || {
+        let work = crate::threads::errands(0, lay, vec![(day, folder)], move |made| {
             // Nobody listens any more once the game closes.
-            let _ = send.send(lay(day, folder.as_deref()));
+            let _ = send.send(made);
         });
         if self.wait {
             work.join().expect("the road of a day can be built");

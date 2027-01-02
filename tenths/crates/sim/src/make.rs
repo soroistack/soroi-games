@@ -1,10 +1,11 @@
 //! What sets the cars apart when they drive. The first four are all the usual one: its numbers are the constants the
 //! rules were made with, so old runs stay as they are.
 
+use serde::{Deserialize, Serialize};
 use crate::car::{GRIP, STEER_GRIP, TIGHTEST};
 use crate::track::Track;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Make {
     #[default]
     Usual,

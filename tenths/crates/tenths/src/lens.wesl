@@ -15,6 +15,7 @@ struct Lens {
 @if(MULTISAMPLED) @group(0) @binding(2) var depths: texture_depth_multisampled_2d;
 @if(!MULTISAMPLED) @group(0) @binding(2) var depths: texture_depth_2d;
 @group(0) @binding(3) var<uniform> lens: Lens;
+@group(0) @binding(4) var still: sampler;
 
 // Two passes: the first takes a few spots far apart, the second fills what lies between them. Together they are as smooth
 // as one pass with many times more.

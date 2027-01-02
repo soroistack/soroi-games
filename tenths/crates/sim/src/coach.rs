@@ -1,6 +1,7 @@
 //! The coach: finds where a drive lost time against the teacher, why, and says it in one sentence.
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 use crate::car::{DT, HZ};
 use crate::lessons::{Judge, Need, Skill};
@@ -43,7 +44,7 @@ pub struct Advice {
     pub lost: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Step {
     pub pos: DVec3,
     pub speed: f64,
@@ -62,6 +63,7 @@ pub struct Step {
     pub respawn: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Drive {
     pub steps: Vec<Step>,
     /// For each node of the road the first step that got that far. Shorter than the road when it never got there.

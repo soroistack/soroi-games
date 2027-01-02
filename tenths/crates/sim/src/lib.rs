@@ -20,6 +20,7 @@ pub mod weather;
 pub mod yards;
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 use car::{Car, HZ, RIDE};
 use challenge::Twist;
@@ -29,7 +30,7 @@ use track::{Spot, Track};
 /// Raise this when a change to the driving makes old runs replay differently, so old best runs are dropped.
 pub const RULES: u32 = 12;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Input {
     /// -127 left to 127 right.
     pub steer: i8,

@@ -14,6 +14,7 @@ use tenths_sim::track::Track;
 use crate::field;
 use crate::hud::{INK, night};
 use crate::noise::{fbm2, rows, smoothstep};
+use crate::parcel::Drawn;
 use crate::parts::MARK;
 use crate::shape::Shape;
 use crate::shot::Shot;
@@ -31,8 +32,8 @@ pub struct Thumbs {
     all: HashMap<String, Option<Handle<Image>>>,
     queue: VecDeque<Arc<Track>>,
     busy: bool,
-    send: Sender<(String, Image)>,
-    incoming: Mutex<Receiver<(String, Image)>>,
+    send: Sender<(String, Drawn)>,
+    incoming: Mutex<Receiver<(String, Drawn)>>,
 }
 
 impl Default for Thumbs {
@@ -65,9 +66,9 @@ fn arrive(mut thumbs: ResMut<Thumbs>, mut images: ResMut<Assets<Image>>, shot: O
         if !quiet.busy && let Some(track) = quiet.queue.pop_front() {
             quiet.busy = true;
             let send = quiet.send.clone();
-            std::thread::spawn(move || {
+            crate::threads::errands(1, |track: Arc<Track>| (track.base().to_string(), Drawn(draw(&track))), vec![track], move |made| {
                 // Nobody listens any more once the game closes.
-                let _ = send.send((track.base().to_string(), draw(&track)));
+                let _ = send.send(made);
             });
         }
         // Pictures for a film do not wait for the clock of the machine.
@@ -75,7 +76,7 @@ fn arrive(mut thumbs: ResMut<Thumbs>, mut images: ResMut<Assets<Image>>, shot: O
         let incoming = quiet.incoming.get_mut().unwrap();
         let Some((name, image)) = (if wait { incoming.recv().ok() } else { incoming.try_recv().ok() }) else { break };
         quiet.busy = false;
-        quiet.all.insert(name, Some(images.add(image)));
+        quiet.all.insert(name, Some(images.add(image.0)));
         new = true;
     }
     if new {

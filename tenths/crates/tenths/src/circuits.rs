@@ -4,6 +4,7 @@ use std::f32::consts::TAU;
 
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 use tenths_sim::ground::Land;
 use tenths_sim::track::{Node, Track, WALL_HEIGHT};
 
@@ -26,7 +27,7 @@ impl Plugin for CircuitsPlugin {
 }
 
 /// What a big thing does all day.
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone, Copy, Serialize, Deserialize)]
 pub enum Act {
     /// A dish that turns on its foot, in step with all others.
     Turn(Vec3),
@@ -42,7 +43,7 @@ pub enum Act {
 }
 
 /// A bird that stands in the water until a car comes, flies a round and lands where it was.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Bird {
     home: Vec3,
     /// Its round leads along this and then to the right of it.
@@ -52,7 +53,7 @@ pub struct Bird {
     since: Option<f32>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Part {
     Standing,
     Flying,

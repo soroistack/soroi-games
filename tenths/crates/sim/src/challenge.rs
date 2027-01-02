@@ -1,6 +1,7 @@
 //! The challenge of the day: one road, one car, one sky and one twist, made from the date alone, so everyone gets the
 //! same one. A day only stands when the auto driver gets round in it, quickly and also with little nerve.
 
+use serde::{Deserialize, Serialize};
 use crate::bot::{self, Style};
 use crate::daily::Date;
 use crate::ground::Land;
@@ -17,7 +18,7 @@ use crate::Input;
 pub const FIRST: i64 = 20_813;
 
 /// What is different today.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Twist {
     /// The brake does nothing.
     NoBrakes,
@@ -96,7 +97,7 @@ impl Twist {
 }
 
 /// One day.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Challenge {
     pub day: i64,
     /// Which of the built-in tracks it runs on.

@@ -1,12 +1,13 @@
 //! Places without a road: the road opens into a field that everybody crosses in their own way, and closes again behind it.
 
 use glam::{DVec2, DVec3};
+use serde::{Deserialize, Serialize};
 
 use crate::math::smooth;
 use crate::track::{Node, Surface};
 
 /// Which field it is. Each lies on one track.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Place {
     Beach,
     Stadium,
@@ -21,7 +22,7 @@ pub enum Place {
 }
 
 /// Something that stands on a field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum What {
     Boat,
     Rock,
@@ -374,7 +375,7 @@ impl Place {
 }
 
 /// A field in its place on a track.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Yard {
     pub place: Place,
     /// Left and right change places.
@@ -382,7 +383,7 @@ pub struct Yard {
 }
 
 /// Where a node lies on a field.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Here {
     pub yard: Yard,
     pub along: f64,

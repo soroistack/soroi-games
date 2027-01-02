@@ -1,6 +1,8 @@
 //! The leaderboards of games.soroi.dev. You sign in with your Soroi account in the browser, and from then on your best
 //! runs go there by themselves. Without an answer from there the game looks as if there were no leaderboards.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Write};
@@ -9,8 +11,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
 use crate::game::Screen;
@@ -95,16 +98,20 @@ pub struct Online {
 impl Online {
     /// Pictures and checks stay away from the real site. TENTHS_SITE is another one.
     pub fn new(offline: bool) -> Online {
+        let offline = offline || cfg!(target_arch = "wasm32");
         let site = std::env::var("TENTHS_SITE").ok().or((!offline).then(|| SITE.to_string()));
         let file = folder().filter(|_| site.is_some()).map(|f| f.join("account"));
-        let me = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|text| {
+        let me = file.as_ref().and_then(|f| crate::disk::read_to_string(f).ok()).and_then(|text| {
             let (token, name) = text.trim_end().split_once('\n')?;
             Some(Account { token: token.into(), name: name.into() })
         });
         let ((jobs, work), (send, incoming)) = (channel::<Job>(), channel());
+        #[cfg(target_arch = "wasm32")]
+        drop(work);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(site) = site.clone() {
             let send = send.clone();
-            std::thread::spawn(move || {
+            crate::threads::spawn(move || {
                 let agent: ureq::Agent =
                     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into();
                 for job in work {
@@ -130,7 +137,7 @@ impl Online {
         let Some(file) = &self.file else { return };
         let kept = match &self.me {
             Some(me) => keep(file, &format!("{}\n{}\n", me.token, me.name)),
-            None => std::fs::remove_file(file),
+            None => crate::disk::remove_file(file),
         };
         if let Err(e) = kept {
             warn!("could not keep the account in {}: {e}", file.display());
@@ -145,7 +152,7 @@ impl Online {
     pub fn sign_in(&self) {
         let Some(site) = self.site.clone() else { return };
         let send = self.send.clone();
-        std::thread::spawn(move || {
+        crate::threads::spawn(move || {
             let state = format!("{:016x}{:016x}", RandomState::new().hash_one(0), RandomState::new().hash_one(1));
             let come_back = || -> std::io::Result<Account> {
                 let door = TcpListener::bind(("127.0.0.1", 0))?;
@@ -180,7 +187,7 @@ impl Online {
 /// Only you can read the file, because the token in it is as good as your account's name on the boards.
 fn keep(file: &std::path::Path, text: &str) -> std::io::Result<()> {
     if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder)?;
+        crate::disk::create_dir_all(folder)?;
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -220,6 +227,7 @@ fn plain(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn ask(agent: &ureq::Agent, site: &str, job: Job) -> News {
     let bearer = job.token.map(|t| format!("Bearer {t}")).unwrap_or_default();
     let answer = match &job.run {

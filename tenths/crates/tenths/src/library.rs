@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 use tenths_sim::bot::Verdict;
 use tenths_sim::daily::{self, Date};
 use tenths_sim::make::Make;
@@ -28,7 +28,7 @@ const DAY: u64 = 24 * 3600;
 /// How many of your last runs on a track stay in memory.
 const TRIES: usize = 3;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Pose {
     pub pos: Vec3,
     pub rot: Quat,
@@ -63,6 +63,7 @@ pub fn way_in(track: &Track, p: Vec3, near: f32, lap: usize) -> f32 {
 }
 
 /// A run driven once, for ghosts and replays: the pose at every step.
+#[derive(Serialize, Deserialize)]
 pub struct Trace {
     /// Its time is 0 when it never reached the finish.
     pub run: Run,
@@ -173,13 +174,13 @@ fn medal_ghosts(entry: &Entry) -> [Arc<Trace>; 4] {
 
 /// The best run of the auto driver, with every way to drive tried at the same time.
 fn quickest(track: &Track) -> Option<Run> {
-    std::thread::scope(|all| {
+    crate::threads::scope(|all| {
         let tries = bot::STYLES.map(|(nerve, cut, slide)| all.spawn(move || bot::attempt(track, bot::Style { nerve, cut, slide }).map(|(run, _)| run)));
         tries.into_iter().filter_map(|t| t.join().ok()?).min_by_key(|run| run.time)
     })
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub track: Arc<Track>,
     pub pilot: Arc<Trace>,
@@ -248,7 +249,7 @@ impl Entry {
     /// A track with what the auto driver says about it.
     pub fn driven(track: Arc<Track>, verdict: Option<Verdict>, folder: Option<&PathBuf>) -> Entry {
         let saved = |end: &str| {
-            let text = std::fs::read_to_string(folder?.join(format!("{}.{end}", track.id))).ok()?;
+            let text = crate::disk::read_to_string(folder?.join(format!("{}.{end}", track.id))).ok()?;
             Trace::new(Run::from_text(&text)?, &track).map(Arc::new)
         };
         let best = saved("run");
@@ -306,6 +307,76 @@ fn pilot(track: &Track) -> Option<Run> {
     PILOTS.split("#\n").filter(|text| text.contains(&own)).filter_map(Run::from_text).find(|r| r.replay(track).is_some())
 }
 
+#[derive(Serialize, Deserialize)]
+struct Errand {
+    i: usize,
+    date: Date,
+    folder: Option<PathBuf>,
+    learner: bool,
+    offline: bool,
+}
+
+impl Errand {
+    fn run(self) -> (usize, Entry) {
+        let Errand { i, date, folder, learner, offline } = self;
+        let (track, run) = if i == 0 {
+            daily::build(date)
+        } else {
+            let track = tracks::build(i - 1);
+            let run = pilot(&track).or_else(|| bot::best(&track)).expect("the auto driver finishes every track");
+            (track, run)
+        };
+        let best = if offline {
+            let style = bot::Style { nerve: 47.0, cut: 0.6, slide: 1.3 };
+            bot::attempt(&track, style).and_then(|(r, _)| Trace::new(r, &track))
+        } else {
+            folder.as_ref()
+                .and_then(|f| crate::disk::read_to_string(f.join(file_name(&track))).ok())
+                .and_then(|text| Trace::new(Run::from_text(&text)?, &track))
+        };
+        let best = best.map(Arc::new);
+        let pilot = Arc::new(Trace::new(run, &track).expect("a fresh run replays"));
+        let mut tries = VecDeque::new();
+        if learner {
+            let more = [(41.0, 0.8), (36.0, 0.2)].map(|(nerve, cut)| bot::attempt(&track, bot::Style { nerve, cut, slide: 0.0 }));
+            tries.extend(more.into_iter().flatten().filter_map(|(r, _)| Trace::new(r, &track)).map(Arc::new));
+        }
+        let best_lap = best_lap(folder.as_ref(), &track, best.as_deref());
+        (i, Entry { track: Arc::new(track), pilot, together: None, best, best_lap, medals: None, tries, proven: true })
+    }
+}
+
+fn in_state((usual, want, folder, offline): (Entry, State, Option<PathBuf>, bool)) -> Entry {
+    let track = match want.0.filter(|w| usual.track.weather != Some(*w)) {
+        Some(weather) => &usual.track.in_weather(weather),
+        None => &*usual.track,
+    };
+    let track = Arc::new(track.for_make(want.1));
+    let file = folder.as_ref().map(|f| f.join(format!("{}.pilot", track.id)));
+    let known = file.as_ref().and_then(|f| Run::from_text(&crate::disk::read_to_string(f).ok()?)).filter(|r| r.replay(&track).is_some());
+    let run = known.or_else(|| pilot(&track)).or_else(|| {
+        let run = quickest(&track)?;
+        if let Some(file) = &file {
+            // Only saves the wait next time.
+            let _ = crate::disk::create_dir_all(file.parent()?).and_then(|_| crate::disk::write(file, run.to_text()));
+        }
+        Some(run)
+    });
+    let verdict = run.map(Verdict::Fine).or_else(|| bot::check(&track, || true));
+    let mut entry = Entry::driven(track, verdict, folder.as_ref());
+    if !entry.proven && usual.proven {
+        // A road this car is not made for: the usual one sets the medals.
+        entry.pilot = usual.pilot;
+        entry.proven = true;
+    }
+    if offline {
+        let style = bot::Style { nerve: 47.0, cut: 0.6, slide: 1.3 };
+        entry.best = bot::attempt(&entry.track, style).and_then(|(r, _)| Trace::new(r, &entry.track)).map(Arc::new);
+        entry.best_lap = best_lap(None, &entry.track, entry.best.as_deref());
+    }
+    entry
+}
+
 #[derive(Resource)]
 pub struct Library {
     /// The track of the day first, then the hand-made ones, the lesson and the challenge.
@@ -347,41 +418,13 @@ impl Library {
         }
         let (send, incoming) = channel();
         let date = Date::from_days(day.unwrap_or((now() / DAY) as i64));
-        // Today's track has a thread for itself, because the menu opens on it.
-        let parts = std::iter::once(vec![0]).chain((1..5).map(|first| (first..TRACKS).step_by(4).collect()));
-        let work: Vec<_> = parts.map(|part: Vec<usize>| {
-            let (send, from) = (send.clone(), folder.clone());
-            std::thread::spawn(move || {
-                for i in part.into_iter().filter(|i| all || *i == selected) {
-                    let (track, run) = if i == 0 {
-                        daily::build(date)
-                    } else {
-                        let track = tracks::build(i - 1);
-                        let run = pilot(&track).or_else(|| bot::best(&track)).expect("the auto driver finishes every track");
-                        (track, run)
-                    };
-                    let best = if offline {
-                        let style = bot::Style { nerve: 47.0, cut: 0.6, slide: 1.3 };
-                        bot::attempt(&track, style).and_then(|(r, _)| Trace::new(r, &track))
-                    } else {
-                        from.as_ref()
-                            .and_then(|f| std::fs::read_to_string(f.join(file_name(&track))).ok())
-                            .and_then(|text| Trace::new(Run::from_text(&text)?, &track))
-                    };
-                    let best = best.map(Arc::new);
-                    let pilot = Arc::new(Trace::new(run, &track).expect("a fresh run replays"));
-                    let mut tries = VecDeque::new();
-                    if offline && i == selected {
-                        // Two more runs of somebody who is still learning.
-                        let more = [(41.0, 0.8), (36.0, 0.2)].map(|(nerve, cut)| bot::attempt(&track, bot::Style { nerve, cut, slide: 0.0 }));
-                        tries.extend(more.into_iter().flatten().filter_map(|(r, _)| Trace::new(r, &track)).map(Arc::new));
-                    }
-                    let best_lap = best_lap(from.as_ref(), &track, best.as_deref());
-                    let entry = Entry { track: Arc::new(track), pilot, together: None, best, best_lap, medals: None, tries, proven: true };
-                    if send.send(News::Entry(i, Box::new(entry))).is_err() {
-                        return;
-                    }
-                }
+        let rest: Vec<usize> = (0..TRACKS).filter(|i| all && *i != selected).collect();
+        let parts = std::iter::once(vec![selected]).chain((0..4).map(|first| rest.iter().copied().skip(first).step_by(4).collect()));
+        let work: Vec<_> = parts.enumerate().map(|(rank, part)| {
+            let send = send.clone();
+            let part = part.into_iter().map(|i| Errand { i, date, folder: folder.clone(), learner: offline && i == selected, offline }).collect();
+            crate::threads::errands(rank.min(1) as u32, Errand::run, part, move |(i, entry)| {
+                let _ = send.send(News::Entry(i, Box::new(entry)));
             })
         }).collect();
         let mut library = Library {
@@ -486,34 +529,7 @@ impl Library {
             return;
         }
         let (send, folder, offline) = (self.send.get_mut().unwrap().clone(), self.folder.clone(), self.offline);
-        let work = std::thread::spawn(move || {
-            let track = match want.0.filter(|w| usual.track.weather != Some(*w)) {
-                Some(weather) => &usual.track.in_weather(weather),
-                None => &*usual.track,
-            };
-            let track = Arc::new(track.for_make(want.1));
-            let file = folder.as_ref().map(|f| f.join(format!("{}.pilot", track.id)));
-            let known = file.as_ref().and_then(|f| Run::from_text(&std::fs::read_to_string(f).ok()?)).filter(|r| r.replay(&track).is_some());
-            let run = known.or_else(|| pilot(&track)).or_else(|| {
-                let run = quickest(&track)?;
-                if let Some(file) = &file {
-                    // Only saves the wait next time.
-                    let _ = std::fs::create_dir_all(file.parent()?).and_then(|_| std::fs::write(file, run.to_text()));
-                }
-                Some(run)
-            });
-            let verdict = run.map(Verdict::Fine).or_else(|| bot::check(&track, || true));
-            let mut entry = Entry::driven(track, verdict, folder.as_ref());
-            if !entry.proven && usual.proven {
-                // A road this car is not made for: the usual one sets the medals.
-                entry.pilot = usual.pilot;
-                entry.proven = true;
-            }
-            if offline {
-                let style = bot::Style { nerve: 47.0, cut: 0.6, slide: 1.3 };
-                entry.best = bot::attempt(&entry.track, style).and_then(|(r, _)| Trace::new(r, &entry.track)).map(Arc::new);
-                entry.best_lap = best_lap(None, &entry.track, entry.best.as_deref());
-            }
+        let work = crate::threads::errands(0, in_state, vec![(usual, want, folder, offline)], move |entry| {
             let _ = send.send(News::Other(i, want, Box::new(entry)));
         });
         if offline {
@@ -550,7 +566,7 @@ impl Library {
         match known.into_iter().find(|e| e.track.id == id) {
             Some(entry) => Some(entry.best.as_ref()?.run.time),
             None => {
-                let text = std::fs::read_to_string(self.folder.as_ref()?.join(format!("{id}.run"))).ok()?;
+                let text = crate::disk::read_to_string(self.folder.as_ref()?.join(format!("{id}.run"))).ok()?;
                 text.lines().nth(2)?.parse().ok()
             }
         }
@@ -565,9 +581,10 @@ impl Library {
         let Some(entry) = self.entries[i].clone().filter(|e| !self.asked.contains(&e.track.id)) else { return };
         self.asked.push(entry.track.id.clone());
         let send = self.send.get_mut().unwrap().clone();
-        let work = std::thread::spawn(move || {
+        let id = entry.track.id.clone();
+        let work = crate::threads::errands(0, |entry: Entry| medal_ghosts(&entry), vec![entry], move |ghosts| {
             // Nobody listens any more once the game closes.
-            let _ = send.send(News::Medals(i, entry.track.id.clone(), medal_ghosts(&entry)));
+            let _ = send.send(News::Medals(i, id.clone(), ghosts));
         });
         if wait {
             work.join().expect("the auto driver drives slowly too");
@@ -594,7 +611,7 @@ impl Library {
             entry.best_lap = Some(time);
             if let Some(folder) = &self.folder {
                 let file = folder.join(format!("{}.lap", entry.track.id));
-                let saved = std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&file, format!("tenths {RULES}\n{time}\n")));
+                let saved = crate::disk::create_dir_all(folder).and_then(|_| crate::disk::write(&file, format!("tenths {RULES}\n{time}\n")));
                 if let Err(e) = saved {
                     warn!("could not save the lap to {}: {e}", file.display());
                 }
@@ -620,7 +637,7 @@ impl Library {
             let folder = &if index == CHALLENGE { folder.join("challenge") } else { folder.clone() };
             let file = folder.join(file_name(&entry.track));
             let saved =
-                std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&file, run.to_text()));
+                crate::disk::create_dir_all(folder).and_then(|_| crate::disk::write(&file, run.to_text()));
             if let Err(e) = saved {
                 warn!("could not save the run to {}: {e}", file.display());
             }
@@ -645,8 +662,11 @@ pub fn today() -> i64 {
 }
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    #[cfg(target_arch = "wasm32")]
+    return (js_sys::Date::now() / 1000.0) as u64;
+    #[cfg(not(target_arch = "wasm32"))]
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .expect("the clock is past 1970")
         .as_secs()
 }
@@ -656,7 +676,7 @@ fn best_lap(folder: Option<&PathBuf>, track: &Track, best: Option<&Trace>) -> Op
     if track.laps == 0 {
         return None;
     }
-    let saved = || lap_from_text(&std::fs::read_to_string(folder?.join(format!("{}.lap", track.id))).ok()?);
+    let saved = || lap_from_text(&crate::disk::read_to_string(folder?.join(format!("{}.lap", track.id))).ok()?);
     let driven = best.and_then(|b| lap_times(&b.splits, track.gates.len()).into_iter().min());
     saved().into_iter().chain(driven).min()
 }
@@ -671,17 +691,17 @@ fn lap_from_text(text: &str) -> Option<u32> {
 
 /// Runs and laps from before a change of the rules do not count any more, and a new best would write over them.
 fn put_old_runs_away(folder: &Path) {
-    let Ok(files) = std::fs::read_dir(folder) else { return };
+    let Ok(files) = crate::disk::read_dir(folder) else { return };
     for file in files.flatten().map(|f| f.path()) {
         let old = |text: String| match file.extension().and_then(|e| e.to_str()) {
             Some("run") => Run::from_text(&text).is_none(),
             Some("lap") => lap_from_text(&text).is_none(),
             _ => false,
         };
-        if std::fs::read_to_string(&file).is_ok_and(old) {
+        if crate::disk::read_to_string(&file).is_ok_and(old) {
             let away = folder.join("old-rules");
             let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let moved = std::fs::create_dir_all(&away).and_then(|_| std::fs::rename(&file, away.join(format!("{}-{name}", now()))));
+            let moved = crate::disk::create_dir_all(&away).and_then(|_| crate::disk::rename(&file, away.join(format!("{}-{name}", now()))));
             if let Err(e) = moved {
                 warn!("could not put {} away: {e}", file.display());
             }
@@ -699,6 +719,9 @@ pub fn folder() -> Option<PathBuf> {
     // Tests must not touch the saves of whoever runs them.
     if cfg!(test) {
         return None;
+    }
+    if cfg!(target_arch = "wasm32") {
+        return Some("tenths".into());
     }
     if let Some(dir) = var_os("TENTHS_DATA") {
         return Some(dir.into());
@@ -743,7 +766,7 @@ mod tests {
     fn open(folder: &Path) -> Library {
         let mut library = Library::open(Some(folder.into()), false, false, 1, None);
         while library.entries[1].is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            crate::threads::sleep(std::time::Duration::from_millis(20));
             library.receive();
         }
         library
@@ -761,25 +784,25 @@ mod tests {
     #[test]
     fn the_best_lap_is_kept() {
         let folder = std::env::temp_dir().join(format!("tenths-lap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
+        let _ = crate::disk::remove_dir_all(&folder);
         let mut track = tracks::build(0);
         track.laps = 2;
         let entry = || Entry::driven(Arc::new(track.clone()), None, Some(&folder));
         let mut library = Library::open(Some(folder.clone()), false, false, 0, None);
         library.entries[CHALLENGE] = Some(entry());
         assert_eq!([41_200, 43_000, 40_900].map(|time| library.lapped(CHALLENGE, time)), [None, Some(41_200), Some(41_200)]);
-        std::fs::write(folder.join("old.lap"), "tenths 3\n30000\n").unwrap();
+        crate::disk::write(folder.join("old.lap"), "tenths 3\n30000\n").unwrap();
         put_old_runs_away(&folder);
         assert_eq!(entry().best_lap, Some(40_900));
         assert!(!folder.join("old.lap").exists());
-        std::fs::remove_dir_all(&folder).unwrap();
+        crate::disk::remove_dir_all(&folder).unwrap();
     }
 
     /// The best times in all weathers and with all cars are there after a restart.
     #[test]
     fn best_times_are_kept() {
         let folder = std::env::temp_dir().join(format!("tenths-best-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
+        let _ = crate::disk::remove_dir_all(&folder);
         let (mut library, i) = (open(&folder), 1);
         let run = library.entries[i].as_ref().unwrap().pilot.run.clone();
         let time = run.time;
@@ -808,12 +831,12 @@ mod tests {
         library.receive();
         // A challenge on the same road leaves the usual best time alone.
         let file = file_name(&library.entries[i].as_ref().unwrap().track);
-        let usual = std::fs::read_to_string(folder.join(&file)).unwrap();
+        let usual = crate::disk::read_to_string(folder.join(&file)).unwrap();
         library.entries[CHALLENGE] = library.entries[i].clone().map(|e| Entry { best: None, ..e });
         let run = library.entries[i].as_ref().unwrap().pilot.run.clone();
         library.tried(CHALLENGE, run.inputs, Vec::new(), Vec::new(), run.time);
         assert!(folder.join("challenge").join(&file).exists());
-        assert_eq!(std::fs::read_to_string(folder.join(&file)).unwrap(), usual);
+        assert_eq!(crate::disk::read_to_string(folder.join(&file)).unwrap(), usual);
         // So has a race with a car that drives its own way.
         library.make = Make::Wasp;
         while library.current().is_none_or(|e| e.track.make != Make::Wasp) {
@@ -823,7 +846,7 @@ mod tests {
         assert!(library.best_time(i).is_none());
         library.tried(i, light.inputs.clone(), Vec::new(), Vec::new(), light.time);
         assert_eq!((library.best_time(i), library.best_in(i, Make::Usual)), (Some(light.time), Some(time)));
-        std::fs::write(folder.join("switchback.run"), "tenths 3\nswitchback\n17862\n").unwrap();
+        crate::disk::write(folder.join("switchback.run"), "tenths 3\nswitchback\n17862\n").unwrap();
 
         let mut again = open(&folder);
         assert_eq!(again.entries[i].as_ref().unwrap().best.as_ref().unwrap().run.time, time);
@@ -831,8 +854,8 @@ mod tests {
         assert_eq!(again.best_time(i), Some(wet.time));
         again.weather = None;
         assert_eq!((again.best_in(i, Make::Wasp), again.best_in(i, Make::Usual)), (Some(light.time), Some(time)));
-        let old = std::fs::read_dir(folder.join("old-rules")).unwrap().next().unwrap().unwrap().path();
-        assert!(std::fs::read_to_string(old).unwrap().contains("17862"), "an old best time is kept");
-        std::fs::remove_dir_all(&folder).unwrap();
+        let old = crate::disk::read_dir(folder.join("old-rules")).unwrap().next().unwrap().unwrap().path();
+        assert!(crate::disk::read_to_string(old).unwrap().contains("17862"), "an old best time is kept");
+        crate::disk::remove_dir_all(&folder).unwrap();
     }
 }

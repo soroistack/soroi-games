@@ -11,7 +11,7 @@ use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponentPlugin, UniformComponentPlugin};
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_asset::RenderAssets;
-use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_2d_array, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
+use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_2d_array, uniform_buffer};
 use bevy::render::render_resource::{
     BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, FilterMode,
     FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
@@ -57,6 +57,7 @@ struct Pipeline {
     /// For a depth with one sample, and with several.
     layouts: [BindGroupLayoutDescriptor; 2],
     sampler: Sampler,
+    still: Sampler,
     whole: FullscreenShader,
 }
 
@@ -64,9 +65,8 @@ struct Pipeline {
 struct PipelineId(CachedRenderPipelineId);
 
 fn set_up(mut commands: Commands, device: Res<RenderDevice>, whole: Res<FullscreenShader>) {
-    let picture = TextureSampleType::Float { filterable: true };
-    commands.insert_resource(Pipeline {
-        layouts: [texture_depth_2d(), texture_depth_2d_multisampled()].map(|depth| {
+    let picture = TextureSampleType::Float { filterable: true };    commands.insert_resource(Pipeline {
+        layouts: lens::depths().map(|depth| {
             BindGroupLayoutDescriptor::new(
                 "mist",
                 &BindGroupLayoutEntries::sequential(
@@ -81,11 +81,13 @@ fn set_up(mut commands: Commands, device: Res<RenderDevice>, whole: Res<Fullscre
                         sampler(SamplerBindingType::Filtering),
                         texture_2d_array(picture),
                         sampler(SamplerBindingType::Filtering),
+                        sampler(SamplerBindingType::NonFiltering),
                     ),
                 ),
             )
         }),
         sampler: device.create_sampler(&SamplerDescriptor { mag_filter: FilterMode::Linear, min_filter: FilterMode::Linear, ..default() }),
+        still: device.create_sampler(&SamplerDescriptor::default()),
         whole: whole.clone(),
     });
 }
@@ -156,6 +158,7 @@ fn pass(
             &air.sampler,
             &detail.texture_view,
             &detail.sampler,
+            &pipeline.still,
         )),
     );
     let mut render = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {

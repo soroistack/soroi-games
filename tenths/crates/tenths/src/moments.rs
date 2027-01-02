@@ -3,7 +3,7 @@
 //! car can feel them, and they keep off the road.
 
 use std::f32::consts::{PI, TAU};
-use std::thread::JoinHandle;
+use crate::threads::JoinHandle;
 
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
@@ -526,7 +526,7 @@ fn raise(
     }
     if starts {
         let (course, when) = (entry.track.clone(), entry.pilot.when.clone());
-        *work = Some((track.id.clone(), std::thread::spawn(move || plan(&course, &when))));
+        *work = Some((track.id.clone(), crate::threads::spawn(move || plan(&course, &when))));
         *own = Moments::default();
         air.front = None;
     }

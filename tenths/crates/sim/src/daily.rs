@@ -1,5 +1,6 @@
 //! The track of the day: made from the date alone, so everyone gets the same one.
 
+use serde::{Deserialize, Serialize};
 use crate::bot;
 use crate::ground::Land;
 use crate::math::Dice;
@@ -8,7 +9,7 @@ use crate::track::{Block, Block::*, Plan, Sight, Surface, Track};
 use crate::yards::{self, Place};
 use crate::tracks::{HOP, LEDGE, dish, hill};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Date {
     pub year: i64,
     pub month: u32,

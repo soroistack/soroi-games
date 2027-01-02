@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 use tenths_sim::bot::Verdict;
 use tenths_sim::coach::{self, Advice};
 use tenths_sim::lessons::{self, Class, Judge, LESSONS};
@@ -54,11 +55,21 @@ pub enum Ask {
 }
 
 /// A lesson that is ready to drive.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Room {
     class: Arc<Class>,
     entry: Entry,
     teacher: Arc<coach::Drive>,
+}
+
+impl Room {
+    fn new((i, folder): (usize, Option<PathBuf>)) -> (usize, Room) {
+        let class = Arc::new(lessons::build(i));
+        let track = Arc::new(class.track.clone());
+        let teacher = Arc::new(coach::replay(&track, &class.teacher.inputs));
+        let entry = Entry::driven(track, Some(Verdict::Fine(class.teacher.clone())), folder.as_ref());
+        (i, Room { class, entry, teacher })
+    }
 }
 
 enum News {
@@ -151,7 +162,7 @@ impl School {
     }
 
     fn read(&mut self) {
-        let Some(text) = self.folder.as_ref().and_then(|f| std::fs::read_to_string(f.join("school")).ok()) else { return };
+        let Some(text) = self.folder.as_ref().and_then(|f| crate::disk::read_to_string(f.join("school")).ok()) else { return };
         for line in text.lines() {
             let mut words = line.split(' ');
             let Some(i) = words.next().and_then(|id| LESSONS.iter().position(|l| l.id == id)) else { continue };
@@ -166,7 +177,7 @@ impl School {
         let text: String = lines.map(|(i, l)| format!("{} {} {}\n", l.id, self.kept[i], self.best[i].unwrap_or(0))).collect();
         // Moved into place in one go, so a crash cannot leave half a file.
         let new = folder.join("school.new");
-        let saved = std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&new, text)).and_then(|_| std::fs::rename(&new, folder.join("school")));
+        let saved = crate::disk::create_dir_all(folder).and_then(|_| crate::disk::write(&new, text)).and_then(|_| crate::disk::rename(&new, folder.join("school")));
         if let Err(e) = saved {
             warn!("could not save the stars: {e}");
         }
@@ -178,17 +189,10 @@ impl School {
             return;
         }
         let (send, folder, at) = (self.send.get_mut().unwrap().clone(), self.folder.clone(), self.at);
-        std::thread::spawn(move || {
-            for step in 0..LESSONS.len() {
-                let i = (at + step) % LESSONS.len();
-                let class = Arc::new(lessons::build(i));
-                let track = Arc::new(class.track.clone());
-                let teacher = Arc::new(coach::replay(&track, &class.teacher.inputs));
-                let entry = Entry::driven(track, Some(Verdict::Fine(class.teacher.clone())), folder.as_ref());
-                if send.send(News::Room(i, Box::new(Room { class, entry, teacher }))).is_err() {
-                    return;
-                }
-            }
+        let all = (0..LESSONS.len()).map(|step| ((at + step) % LESSONS.len(), folder.clone())).collect();
+        crate::threads::errands(0, Room::new, all, move |(i, room)| {
+            // Nobody listens any more once the game closes.
+            let _ = send.send(News::Room(i, Box::new(room)));
         });
     }
 
@@ -238,7 +242,7 @@ impl School {
         self.write();
         self.thinking = true;
         let (send, starts, inputs, skill) = (self.send.get_mut().unwrap().clone(), self.starts, race.inputs.clone(), LESSONS[self.at].skill);
-        std::thread::spawn(move || {
+        crate::threads::spawn(move || {
             let mine = Arc::new(coach::replay(&class.track, &inputs));
             let advice = coach::advise(&class.track, skill, &mine, &teacher, &judge);
             // Nobody listens any more once the game closes.
@@ -352,11 +356,11 @@ mod tests {
         school.kept[2] = 5;
         school.best[2] = Some(21_345);
         school.write();
-        let text = std::fs::read_to_string(folder.join("school")).unwrap();
-        std::fs::write(folder.join("school"), format!("nonsense\n{text}school-line x\n")).unwrap();
+        let text = crate::disk::read_to_string(folder.join("school")).unwrap();
+        crate::disk::write(folder.join("school"), format!("nonsense\n{text}school-line x\n")).unwrap();
         let again = School::new(Some(folder.clone()));
         assert_eq!((again.kept, again.best), (school.kept, school.best));
         assert_eq!((again.stars(2), again.total()), (2, 2));
-        std::fs::remove_dir_all(&folder).unwrap();
+        crate::disk::remove_dir_all(&folder).unwrap();
     }
 }

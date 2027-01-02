@@ -169,7 +169,7 @@ pub fn bake(design: usize) -> Image {
     let long = form.tail() - form.nose();
     let mut inks: Vec<(f32, f32, f32, f32)> = vec![(0.0, 1.0, 1.0, 1.0); w * h];
     let threads = 4;
-    std::thread::scope(|scope| {
+    crate::threads::scope(|scope| {
         for (n, part) in inks.chunks_mut(w * h / threads).enumerate() {
             scope.spawn(move || {
                 for (j, line) in part.chunks_mut(w).enumerate() {

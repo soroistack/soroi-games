@@ -2,6 +2,7 @@
 //! where to drive and what to do there. They come from a run of the auto driver, so they can always be reached.
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 use crate::Race;
 use crate::bot::{self, Style};
@@ -78,7 +79,7 @@ pub const LESSONS: [Lesson; 6] = [
 ];
 
 /// What the car has to do inside a mark.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Need {
     Pass,
     Brake,
@@ -86,7 +87,7 @@ pub enum Need {
     Land,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Mark {
     pub node: usize,
     /// Metres along the surface from the middle, right positive, for Node::at and Node::frame.
@@ -98,7 +99,7 @@ pub struct Mark {
     pub need: Need,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Class {
     /// Settled, with its weather in place.
     pub track: Track,

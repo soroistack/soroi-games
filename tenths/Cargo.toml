@@ -8,7 +8,8 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-glam = "0.33"
+glam = { version = "0.33", features = ["serde"] }
+serde = { version = "1", features = ["derive", "rc"] }
 
 [profile.dev]
 opt-level = 2
@@ -20,3 +21,8 @@ debug = false
 
 [profile.release]
 debug = false
+
+[profile.wasm-release]
+inherits = "release"
+lto = "off"
+strip = "debuginfo"

@@ -28,6 +28,7 @@ struct Mist {
 @group(0) @binding(6) var taps: sampler;
 @group(0) @binding(7) var detail: texture_2d_array<f32>;
 @group(0) @binding(8) var tiles: sampler;
+@group(0) @binding(9) var still: sampler;
 
 //#air
 

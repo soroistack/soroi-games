@@ -24,6 +24,7 @@ use crate::game::Screen;
 use crate::garage::Garage;
 use crate::livery::{Livery, Row};
 use crate::noise::smoothstep;
+use crate::parcel::Drawn;
 use crate::shape::{Shape, rgb};
 use crate::sky::{EXPOSURE, add_shader, cubes};
 use crate::wear::Wear;
@@ -140,7 +141,7 @@ struct Hall {
     below: Handle<Mesh>,
     floor: Handle<Mesh>,
     looks: [Handle<Walls>; 3],
-    light: Mutex<Receiver<(Image, Image)>>,
+    light: Mutex<Receiver<(Drawn, Drawn)>>,
     around: Option<(Handle<Image>, Handle<Image>)>,
 }
 
@@ -181,9 +182,9 @@ struct Scene {
 
 fn set_up(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut walls: ResMut<Assets<Walls>>) {
     let (send, light) = channel();
-    std::thread::spawn(move || {
+    crate::threads::errands(0, |_: ()| cubes(hall), vec![()], move |made| {
         // Nobody listens any more once the game closes.
-        let _ = send.send(cubes(hall));
+        let _ = send.send(made);
     });
     let mut floor = Shape::default();
     floor.quad([Vec3::new(-9.0, 0.0, 12.0), Vec3::new(9.0, 0.0, 12.0), Vec3::new(9.0, 0.0, -9.0), Vec3::new(-9.0, 0.0, -9.0)], of(Stuff::Floor, LinearRgba::BLACK));
@@ -328,10 +329,13 @@ fn open(
     eyes: Query<(Entity, &Eye)>,
 ) {
     let hall = &mut *hall;
-    if hall.around.is_none()
-        && let Ok((diffuse, shiny)) = hall.light.get_mut().unwrap().recv()
-    {
-        hall.around = Some((images.add(diffuse), images.add(shiny)));
+    if hall.around.is_none() {
+        let light = hall.light.get_mut().unwrap();
+        if let Some((diffuse, shiny)) = if cfg!(target_arch = "wasm32") { light.try_recv().ok() } else { light.recv().ok() } {
+            hall.around = Some((images.add(diffuse.0), images.add(shiny.0)));
+        } else if cfg!(target_arch = "wasm32") {
+            return;
+        }
     }
     *desk = Desk::default();
     commands.insert_resource(Scene {

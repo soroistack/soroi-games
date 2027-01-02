@@ -1,6 +1,7 @@
 //! The triangles of a track in a flat grid of cells, so a car only looks at the few around it.
 
 use glam::{DVec2, DVec3};
+use serde::{Deserialize, Serialize};
 
 use crate::edge::{Edges, Kind};
 use crate::track::{DISH, Node, Surface, THICKNESS, WALL_HEIGHT};
@@ -13,7 +14,7 @@ pub const WALL_THICKNESS: f64 = 0.35;
 /// The hump between two lanes from left to right: the way out from the middle, and how high.
 pub const HUMP: [(f64, f64); 6] = [(-1.0, 0.0), (-0.65, 0.22), (-0.3, 0.42), (0.3, 0.42), (0.65, 0.22), (1.0, 0.0)];
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Tri {
     pub p: [DVec3; 3],
     pub n: DVec3,
@@ -27,7 +28,7 @@ pub struct Tri {
     soft: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Collider {
     pub tris: Vec<Tri>,
     cells: Vec<Vec<u32>>,

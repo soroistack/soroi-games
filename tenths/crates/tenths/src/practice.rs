@@ -143,7 +143,7 @@ fn find(track: &Track, best: Option<Run>, file: Option<PathBuf>) -> Found {
     if let Some(run) = best {
         drive_again(run, track, Some(&mut marks));
     }
-    let text = file.and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    let text = file.and_then(|f| crate::disk::read_to_string(f).ok()).unwrap_or_default();
     let mut parts = Vec::new();
     for block in text.split("\n\n") {
         let Some((numbers, run)) = block.split_once('\n') else { continue };
@@ -460,7 +460,7 @@ fn prepare(screen: Res<State<Screen>>, drive: Option<ResMut<Drive>>, mut library
         }
         let (send, found) = channel();
         let (road, best, from) = (track.clone(), entry.best.as_ref().map(|b| b.run.clone()), file.clone());
-        let work = std::thread::spawn(move || {
+        let work = crate::threads::spawn(move || {
             // Nobody listens any more once the track changes.
             let _ = send.send(find(&road, best, from));
         });
@@ -505,7 +505,7 @@ fn prepare(screen: Res<State<Screen>>, drive: Option<ResMut<Drive>>, mut library
 
 fn save(file: &Path, text: &str) {
     let folder = file.parent().unwrap_or(Path::new("."));
-    if let Err(e) = std::fs::create_dir_all(folder).and_then(|_| std::fs::write(file, text)) {
+    if let Err(e) = crate::disk::create_dir_all(folder).and_then(|_| crate::disk::write(file, text)) {
         warn!("could not save the best parts to {}: {e}", file.display());
     }
 }
@@ -548,6 +548,6 @@ mod tests {
             again.offer(*part, trace, &track);
         }
         assert_eq!(again.sum(), drill.sum());
-        std::fs::remove_file(&file).unwrap();
+        crate::disk::remove_file(&file).unwrap();
     }
 }

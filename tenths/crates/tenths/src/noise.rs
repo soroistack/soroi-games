@@ -95,9 +95,9 @@ pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 
 /// Splits rows of work over the processor's cores.
 pub fn rows<T: Send>(data: &mut [T], width: usize, work: impl Fn(usize, &mut [T]) + Sync) {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+    let threads = crate::threads::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
     let next = std::sync::Mutex::new(data.chunks_mut(width).enumerate());
-    std::thread::scope(|scope| {
+    crate::threads::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
                 loop {

@@ -2,9 +2,10 @@
 //! so no page has to know about phones. While players race together, `party` listens to the phones instead.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bevy::input::InputSystems;
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
 use tenths_sim::Input;
 

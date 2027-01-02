@@ -2,6 +2,7 @@
 //! races the same plane. After that it circles over the track.
 
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 use tenths_sim::car::HZ;
 
 use crate::circuits::Act;
@@ -20,7 +21,7 @@ impl Plugin for PlanePlugin {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Part {
     Body,
     /// They go in once it flies.

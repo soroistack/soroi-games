@@ -42,6 +42,8 @@ pub struct Phones {
     closed: Arc<AtomicBool>,
 }
 
+pub const CAN_JOIN: bool = !cfg!(target_arch = "wasm32");
+
 impl Phones {
     pub fn open() -> io::Result<Phones> {
         let listener = (PORT..PORT + 10)
@@ -58,7 +60,7 @@ impl Phones {
             lines: lines.clone(),
             closed: closed.clone(),
         };
-        std::thread::spawn(move || {
+        crate::threads::spawn(move || {
             let open = Arc::new(AtomicU32::new(0));
             for (line, stream) in (0..).zip(listener.incoming()) {
                 if closed.load(Relaxed) {
@@ -70,7 +72,7 @@ impl Phones {
                     continue;
                 }
                 let (send, lines, open) = (send.clone(), lines.clone(), open.clone());
-                std::thread::spawn(move || {
+                crate::threads::spawn(move || {
                     // A phone that hangs up in the middle is nothing to report.
                     let _ = answer(stream, line, &send, &lines);
                     if lines.lock().unwrap().remove(&line).is_some() {
@@ -177,7 +179,7 @@ fn listen(mut stream: TcpStream, line: u32, send: &Sender<Call>, lines: &Lines) 
     let (say, said) = channel::<String>();
     lines.lock().unwrap().insert(line, (say, stream.try_clone()?));
     let mut out = stream.try_clone()?;
-    std::thread::spawn(move || {
+    crate::threads::spawn(move || {
         for words in said {
             let mut frame = vec![0x81];
             match words.len() {

@@ -130,7 +130,7 @@ struct CoDriver {
 
 impl CoDriver {
     fn load(&mut self) {
-        let Some(text) = folder().and_then(|f| std::fs::read_to_string(f.join("notes")).ok()) else { return };
+        let Some(text) = folder().and_then(|f| crate::disk::read_to_string(f.join("notes")).ok()) else { return };
         let mut lines = text.lines();
         let word = lines.next().unwrap_or_default();
         self.mode = Mode::ALL.iter().find(|m| m.1 == word).map_or(Mode::First, |m| m.0);
@@ -143,7 +143,7 @@ impl CoDriver {
         for (id, count) in &self.tries {
             text += &format!("{id} {count}\n");
         }
-        if let Err(e) = std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(folder.join("notes"), text)) {
+        if let Err(e) = crate::disk::create_dir_all(&folder).and_then(|_| crate::disk::write(folder.join("notes"), text)) {
             warn!("could not save the co-driver: {e}");
         }
     }

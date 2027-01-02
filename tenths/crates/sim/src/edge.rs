@@ -2,12 +2,13 @@
 //! and the picture use the same shapes, so nothing lies between road and ground.
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 use crate::collide::WALL_THICKNESS;
 use crate::ground::Ground;
 use crate::track::{Node, WALL_HEIGHT};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     /// Packed earth from the edge of the road down to the land.
     Bank,
@@ -20,7 +21,7 @@ pub enum Kind {
 }
 
 /// Four corners, counter-clockwise seen from the free side.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Face {
     pub p: [DVec3; 4],
     pub n: [DVec3; 4],
@@ -29,7 +30,7 @@ pub struct Face {
     pub node: usize,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Edges {
     pub faces: Vec<Face>,
     /// Whether nothing can get under the road between the node before and this one.

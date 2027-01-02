@@ -2,6 +2,7 @@
 //! grandstand at the start.
 
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 use tenths_sim::ground::{Kind, Land as Region, Thing};
 use tenths_sim::track::Track;
 
@@ -25,7 +26,7 @@ struct Island {
 }
 
 /// A full tree: which one, and whether you ever come near it.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Tree {
     pub which: usize,
     pub foot: Vec3,
@@ -128,7 +129,7 @@ impl Island {
 pub fn build(track: &Track) -> Land {
     let rivers = river::find(track);
     let net = terrain::Net::new(track, &rivers);
-    std::thread::scope(|scope| {
+    crate::threads::scope(|scope| {
         let ground = scope.spawn(|| terrain::build(&net));
         let far = scope.spawn(|| far::build(track));
         let cliffs = scope.spawn(|| cliffs::build(track));

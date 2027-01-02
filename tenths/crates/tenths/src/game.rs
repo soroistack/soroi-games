@@ -901,6 +901,6 @@ mod tests {
 
         let next_time = game(&folder);
         assert_eq!(best(&next_time), kept);
-        std::fs::remove_dir_all(&folder).unwrap();
+        crate::disk::remove_dir_all(&folder).unwrap();
     }
 }

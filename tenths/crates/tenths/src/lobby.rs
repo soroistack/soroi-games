@@ -14,6 +14,7 @@ use crate::modes::{Mode, ROUNDS};
 use crate::parts::{Holds, MARK, button, cap, foot};
 use crate::party::{PLAYERS, Party};
 use crate::party_ui::{clear, gap, row};
+use crate::phones::CAN_JOIN;
 use crate::qr;
 use crate::ring::Stop;
 use crate::style::{Comes, ROUND, TITLE, page};
@@ -115,7 +116,9 @@ fn lobby(
                     p.spawn(gap(14.0));
                     players(p, &fonts, &party);
                 });
-                join(p, &fonts, &party, pictures.code.clone());
+                if CAN_JOIN {
+                    join(p, &fonts, &party, pictures.code.clone());
+                }
             });
             p.spawn((Comes::with_page(0.0, 90.0), column)).with_children(|p| {
                 p.spawn(Node { align_items: AlignItems::End, column_gap: px(14), ..default() }).with_children(|p| {

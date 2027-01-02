@@ -1,9 +1,10 @@
 //! How much there is to draw. A level sets everything at once, and each part can be changed by itself. The first time the
 //! game starts it measures this computer and picks a level.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bevy::light::DirectionalLightShadowMap;
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
 use crate::game::{Screen, Seat};
@@ -52,6 +53,9 @@ impl Level {
 
     /// The best level for a computer that draws this many pictures a second with `High` and nothing that holds it back.
     fn of(rate: f32) -> Level {
+        if cfg!(target_arch = "wasm32") {
+            return if rate >= 45.0 { Level::Medium } else { Level::Low };
+        }
         match rate {
             r if r >= 150.0 => Level::Ultra,
             r if r >= 80.0 => Level::High,
@@ -96,6 +100,9 @@ impl Graphics {
 
     /// Metres that the shadows of the sun reach, and in how many steps.
     pub fn shadow(&self) -> Option<(f32, usize)> {
+        if cfg!(target_arch = "wasm32") {
+            return [None, Some((70.0, 1)), Some((110.0, 1)), Some((150.0, 1))][self.shadows];
+        }
         [None, Some((70.0, 1)), Some((150.0, 2)), Some((240.0, 3))][self.shadows]
     }
 
@@ -239,7 +246,7 @@ fn hold(settings: Res<Settings>, measure: Res<Measure>, mut due: Local<Option<In
     let now = Instant::now();
     let next = due.map_or(now, |d| d.max(now - long));
     if next > now {
-        std::thread::sleep(next - now);
+        crate::threads::sleep(next - now);
     }
     *due = Some(next + long);
 }

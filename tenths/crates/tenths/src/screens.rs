@@ -2,7 +2,7 @@
 //! When there is no car to show, they run stripes and chevrons.
 
 use std::f32::consts::TAU;
-use std::thread::JoinHandle;
+use crate::threads::JoinHandle;
 
 use bevy::asset::uuid_handle;
 use bevy::camera::visibility::RenderLayers;
@@ -517,7 +517,7 @@ fn hang(
         wall.track.clear();
         wall.sites.clear();
         let track = entry.track.clone();
-        *work = Some((now.track.clone(), std::thread::spawn(move || (sites(&track), covers(&track)))));
+        *work = Some((now.track.clone(), crate::threads::spawn(move || (sites(&track), covers(&track)))));
     }
     let Some((_, found)) = work.take_if(|w| w.1.is_finished() || shot.is_some_and(|s| s.waits())) else { return };
     (wall.sites, wall.roofs) = found.join().expect("every track can be looked at");

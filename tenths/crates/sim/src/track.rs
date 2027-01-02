@@ -2,6 +2,7 @@
 //! apart, and turns those into the triangles the car drives on.
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 use crate::challenge::Twist;
 use crate::collide::Collider;
@@ -28,7 +29,7 @@ const BESIDE: f64 = 15.0;
 const BEHIND: usize = 18;
 
 /// What the wheels stand on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Surface {
     #[default]
     Road,
@@ -147,7 +148,7 @@ pub enum Block {
 }
 
 /// What the land does beside the road, so there is something to drive towards and around. Sizes in metres.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Sight {
     /// A lone mountain.
     Peak { wide: f64, high: f64 },
@@ -160,13 +161,13 @@ pub enum Sight {
 }
 
 /// A sight in its place, at the height of the road beside it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Landmark {
     pub sight: Sight,
     pub at: DVec3,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Node {
     pub pos: DVec3,
     pub fwd: DVec3,
@@ -243,7 +244,7 @@ impl Node {
 }
 
 /// A flat rectangle on the road: the line of a checkpoint or a boost pad.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Spot {
     pub pos: DVec3,
     pub fwd: DVec3,
@@ -285,7 +286,7 @@ impl Spot {
 pub const PAD_LEN: f64 = 12.0;
 pub const PAD_HALF: f64 = 3.5;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Track {
     pub id: String,
     pub name: String,

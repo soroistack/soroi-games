@@ -8,6 +8,7 @@ use bevy::asset::{RenderAssetUsages, uuid_handle};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::math::Vec3Swizzles;
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 use bevy::render::render_resource::{
     AsBindGroup, Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
 };
@@ -15,6 +16,7 @@ use bevy::shader::ShaderRef;
 
 use crate::clouds::{self, Form, Scene, Weave};
 use crate::noise::{cells, fbm, fbm2, rows, smoothstep};
+use crate::parcel::Drawn;
 
 /// What a camera at EV 10.9 divides light by.
 pub const EXPOSURE: f32 = 2293.0;
@@ -497,14 +499,15 @@ pub const SKY_SIZE: (usize, usize) = (256, 128);
 const CLOUD_SIZE: (usize, usize) = (3072, 640);
 
 /// The finished sky of a mood, ready for the graphics card.
+#[derive(Serialize, Deserialize)]
 pub struct Sky {
     pub sun: LinearRgba,
     /// Light per square metre for the directional light.
     pub lux: f32,
-    pub air: Image,
-    pub clouds: Image,
-    pub diffuse: Image,
-    pub shiny: Image,
+    pub air: Drawn,
+    pub clouds: Drawn,
+    pub diffuse: Drawn,
+    pub shiny: Drawn,
     pub lid: Option<Lid>,
 }
 
@@ -809,7 +812,7 @@ pub fn bake(folder: &Path) {
         save(&march(&lumps, mood, air, light), &path);
     }
     for (mood, (tint, from, form)) in MOODS.iter().zip(&CLOUDS).filter(|(mood, (_, from, _))| mood.name != MOODS[*from].name) {
-        let borrowed = std::fs::read(folder.join(format!("clouds-{}.png", MOODS[*from].name))).expect("marched before");
+        let borrowed = crate::disk::read(folder.join(format!("clouds-{}.png", MOODS[*from].name))).expect("marched before");
         let (air, light) = dome_air(mood);
         let dome = Dome { air, clouds: Vec::new(), small: Vec::new(), sun: light };
         // The light on the clouds comes from where the sun stood when they were marched.
@@ -859,7 +862,25 @@ const CLOUDS: [(Vec3, usize, Form); MOODS.len()] = [
     (Vec3::new(0.98, 1.0, 1.03), 3, Form { cut: (0.10, 0.60), tall: 1.0, weave: Weave::Sheet, much: 0.8 }),
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
+fn baked(mood: usize) -> &'static [u8] {
+    PICTURES[mood]
+}
+
+#[cfg(target_arch = "wasm32")]
+fn baked(mood: usize) -> Vec<u8> {
+    let get = || {
+        let ask = web_sys::XmlHttpRequest::new()?;
+        ask.open_with_async("GET", &format!("clouds-{}.png", MOODS[mood].name), false)?;
+        ask.set_response_type(web_sys::XmlHttpRequestResponseType::Arraybuffer);
+        ask.send()?;
+        ask.response()
+    };
+    js_sys::Uint8Array::new(&get().expect("the clouds are beside the page")).to_vec()
+}
+
 /// What `--bake` made of them.
+#[cfg(not(target_arch = "wasm32"))]
 const PICTURES: [&[u8]; MOODS.len()] = [
     include_bytes!("../assets/clouds-noon.png"),
     include_bytes!("../assets/clouds-morning.png"),
@@ -962,7 +983,7 @@ impl Sky {
         let (air, light) = dome_air(mood);
         let mut dome = Dome { air, clouds: Vec::new(), small: Vec::new(), sun: light };
         let (tint, from, _) = CLOUDS[index];
-        let clouds = clouds_of(PICTURES[index], if from == index { tint } else { Vec3::ONE });
+        let clouds = clouds_of(&baked(index), if from == index { tint } else { Vec3::ONE });
         let mut small = clouds.clone();
         let (mut w, mut h) = CLOUD_SIZE;
         while w > SMALL.0 {
@@ -983,10 +1004,10 @@ impl Sky {
         Sky {
             sun: colour(light / strength),
             lux: strength * EXPOSURE,
-            clouds: clouds_image(&dome.clouds, true),
-            air: air_image,
-            diffuse: cube(16, 1, &diffuse),
-            shiny: cube(FACE, LEVELS as u32, &shiny),
+            clouds: Drawn(clouds_image(&dome.clouds, true)),
+            air: Drawn(air_image),
+            diffuse: Drawn(cube(16, 1, &diffuse)),
+            shiny: Drawn(cube(FACE, LEVELS as u32, &shiny)),
             lid: tone.map(|tone| {
                 let over = lid(mood, &dome, tone);
                 let (w, h) = SKY_SIZE;
@@ -1048,9 +1069,11 @@ fn mirror(mood: &Mood, sun: Vec3, seen: impl Fn(Vec3) -> Vec3 + Sync) -> (Vec<Ve
 }
 
 /// The light of a sky as plain numbers: the sky itself, for dull things and for shiny ones.
+#[derive(Serialize, Deserialize)]
 pub struct Flat([Vec<Vec3>; 3]);
 
 /// The same sky without and with a lid of clouds on it. What lies between them is a mix.
+#[derive(Serialize, Deserialize)]
 pub struct Lid {
     clear: Flat,
     grey: Flat,
@@ -1087,9 +1110,9 @@ fn lid(mood: &Mood, dome: &Dome, tone: f32) -> impl Fn(Vec3) -> Vec3 + Sync {
 }
 
 /// Two cube maps of what is around, seen from the middle: one for dull things and one for shiny ones.
-pub fn cubes(all: impl Fn(Vec3) -> Vec3 + Sync) -> (Image, Image) {
+pub fn cubes(all: impl Fn(Vec3) -> Vec3 + Sync) -> (Drawn, Drawn) {
     let (dull, shiny) = cube_light(all);
-    (cube(16, 1, &dull), cube(FACE, LEVELS as u32, &shiny))
+    (Drawn(cube(16, 1, &dull)), Drawn(cube(FACE, LEVELS as u32, &shiny)))
 }
 
 fn cube(size: usize, levels: u32, light: &[Vec3]) -> Image {
@@ -1183,8 +1206,23 @@ impl Material for SkyLook {
 }
 
 /// Puts the functions the sky, the sea and the land share into a shader.
+#[cfg(target_arch = "wasm32")]
+fn webgl_depths(source: &str) -> String {
+    let near = "fn depth_near(at: vec2<i32>) -> f32 {
+    return textureSampleLevel(depths, still, (vec2<f32>(at) + 0.5) / vec2<f32>(textureDimensions(depths)), 0.0).x;
+}
+";
+    let lines = source.lines().map(|line| match line.split_once("textureLoad(depths, ") {
+        Some((before, at)) => format!("{before}depth_near({}\n", at.replace(", 0);", ");")),
+        None => format!("{line}\n"),
+    });
+    lines.collect::<String>().replace("var depths: texture_depth_2d;", "var depths: texture_2d<f32>;") + near
+}
+
 pub fn add_shader(app: &mut App, handle: &Handle<Shader>, source: &str, name: &str) {
     let source = source.replace("//#air", AIR);
+    #[cfg(target_arch = "wasm32")]
+    let source = if source.contains("var depths") { webgl_depths(&source) } else { source };
     let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
     shaders.insert(handle, Shader::from_wesl(source, name.to_string())).expect("a free place for the shader");
 }

@@ -1,12 +1,13 @@
 //! A finished run as text: the track, the time and every input. Driving the inputs again gives the same run, so
 //! this is both the replay and the ghost.
 
+use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
 use crate::track::Track;
 use crate::{Input, RULES, Race};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     pub track: String,
     pub time: u32,

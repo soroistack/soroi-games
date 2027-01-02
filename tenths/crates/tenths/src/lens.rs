@@ -12,7 +12,7 @@ use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, FilterMode,
+    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindGroupLayoutEntryBuilder, CachedRenderPipelineId, ColorTargetState, ColorWrites, FilterMode,
     FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
     SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, SpecializedRenderPipeline, SpecializedRenderPipelines, TextureFormat,
     TextureSampleType, TextureUsages,
@@ -148,15 +148,21 @@ pub struct Pipeline {
     /// For a depth with one sample, and with several.
     layouts: [BindGroupLayoutDescriptor; 2],
     sampler: Sampler,
+    still: Sampler,
     whole: FullscreenShader,
 }
 
 #[derive(Component)]
 pub struct PipelineIds([CachedRenderPipelineId; 2]);
 
+pub fn depths() -> [BindGroupLayoutEntryBuilder; 2] {
+    let single = if cfg!(target_arch = "wasm32") { texture_2d(TextureSampleType::Float { filterable: false }) } else { texture_depth_2d() };
+    [single, texture_depth_2d_multisampled()]
+}
+
 fn set_up(mut commands: Commands, device: Res<RenderDevice>, whole: Res<FullscreenShader>) {
     commands.insert_resource(Pipeline {
-        layouts: [texture_depth_2d(), texture_depth_2d_multisampled()].map(|depth| {
+        layouts: depths().map(|depth| {
             BindGroupLayoutDescriptor::new(
                 "lens",
                 &BindGroupLayoutEntries::sequential(
@@ -166,11 +172,13 @@ fn set_up(mut commands: Commands, device: Res<RenderDevice>, whole: Res<Fullscre
                         sampler(SamplerBindingType::Filtering),
                         depth,
                         uniform_buffer::<Lens>(true),
+                        sampler(SamplerBindingType::NonFiltering),
                     ),
                 ),
             )
         }),
         sampler: device.create_sampler(&SamplerDescriptor { mag_filter: FilterMode::Linear, min_filter: FilterMode::Linear, ..default() }),
+        still: device.create_sampler(&SamplerDescriptor::default()),
         whole: whole.clone(),
     });
 }
@@ -235,7 +243,7 @@ pub fn pass(
         let group = ctx.render_device().create_bind_group(
             "lens",
             &cache.get_bind_group_layout(&pipeline.layouts[(msaa.samples() > 1) as usize]),
-            &BindGroupEntries::sequential((post.source, &pipeline.sampler, depth, uniforms.clone())),
+            &BindGroupEntries::sequential((post.source, &pipeline.sampler, depth, uniforms.clone(), &pipeline.still)),
         );
         let mut render = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
             label: Some(name),

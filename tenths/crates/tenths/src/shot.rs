@@ -151,7 +151,7 @@ impl Shot {
         let size = value("--size").map_or(vec![1600.0, 900.0], |s| numbers(s, 'x'));
         Some(Shot {
             path: value("--shot").unwrap_or_default(),
-            script: value("--script").map(|f| Script::read(&std::fs::read_to_string(f).expect("can read the script"))),
+            script: value("--script").map(|f| Script::read(&crate::disk::read_to_string(f).expect("can read the script"))),
             hall: has("--garage"),
             challenge: has("--challenge"),
             graphics: value("--graphics").map(|s| Level::ALL.into_iter().find(|l| l.name().eq_ignore_ascii_case(&s)).expect("a level of the graphics")),
@@ -189,7 +189,7 @@ impl Shot {
             played: value("--played").map_or(0, |s| s.parse().expect("a number of rounds")),
             orbit: value("--orbit").map(|s| Vec3::from_slice(&numbers(s, ','))),
             run: value("--run").map(|f| {
-                let text = std::fs::read_to_string(f).expect("can read the run");
+                let text = crate::disk::read_to_string(f).expect("can read the run");
                 Run::from_text(&text).expect("a saved run")
             }),
             again: value("--again").map(|s| s.parse().expect("seconds")),
@@ -640,8 +640,8 @@ fn live(
     mut bots: Local<(u32, Vec<Bot>)>,
 ) {
     let folder = shot.live.as_deref().unwrap_or_default();
-    if let Ok(name) = std::fs::read_to_string(format!("{folder}/ask")) {
-        let _ = std::fs::remove_file(format!("{folder}/ask"));
+    if let Ok(name) = crate::disk::read_to_string(format!("{folder}/ask")) {
+        let _ = crate::disk::remove_file(format!("{folder}/ask"));
         commands.spawn(Screenshot::image(target.0.clone())).observe(save_to_disk(format!("{folder}/{}.png", name.trim())));
     }
     let Some(entry) = library.current() else { return };

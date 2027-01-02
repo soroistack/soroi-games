@@ -26,6 +26,7 @@ use crate::library::Library;
 use crate::livery::{LAMPS, Livery, NEW, Paint};
 use crate::motor::{Motor, gears};
 use crate::noise::smoothstep;
+use crate::parcel::Drawn;
 use crate::replay::Reel;
 use crate::shape::{Shape, rgb};
 use crate::shot::Shot;
@@ -316,7 +317,7 @@ pub struct Kit {
     wheels: HashMap<(usize, usize, bool), [Handle<Mesh>; 4]>,
     maps: Vec<Handle<Image>>,
     digits: Handle<Image>,
-    baked: Mutex<Receiver<(usize, Image)>>,
+    baked: Mutex<Receiver<(usize, Drawn)>>,
     fire: Handle<Mesh>,
     pool: Handle<Mesh>,
     dark: Handle<Mesh>,
@@ -399,11 +400,9 @@ fn spawn(
 ) {
     let cars = (0..CARS).map(|design| parts(design, &mut meshes, false)).collect();
     let (send, baked) = channel();
-    std::thread::spawn(move || {
-        for design in 0..CARS {
-            // Nobody listens any more once the game closes.
-            let _ = send.send((design, skin::bake(design)));
-        }
+    crate::threads::errands(0, |design| (design, Drawn(skin::bake(design))), (0..CARS).collect(), move |made| {
+        // Nobody listens any more once the game closes.
+        let _ = send.send(made);
     });
     let maps = (0..CARS).map(|_| images.reserve_handle()).collect();
     let (fire, pool) = (meshes.add(boost::fire()), meshes.add(boost::pool()));
@@ -448,7 +447,7 @@ fn unpack(mut kit: ResMut<Kit>, mut images: ResMut<Assets<Image>>, shot: Option<
         let next = if shot.as_ref().is_some_and(|s| s.waits()) { baked.recv().ok() } else { baked.try_recv().ok() };
         let Some((design, image)) = next else { return };
         *left -= 1;
-        if let Err(e) = images.insert(&kit.maps[design], image) {
+        if let Err(e) = images.insert(&kit.maps[design], image.0) {
             warn!("no map for the skin of a car: {e}");
         }
     }

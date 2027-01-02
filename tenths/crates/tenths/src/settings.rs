@@ -87,7 +87,7 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Settings {
-        let text = folder().and_then(|f| std::fs::read_to_string(f.join("settings")).ok()).unwrap_or_default();
+        let text = folder().and_then(|f| crate::disk::read_to_string(f.join("settings")).ok()).unwrap_or_default();
         Settings { kept: true, ..Settings::read(&text) }
     }
 
@@ -99,7 +99,7 @@ impl Settings {
             match name {
                 "sound" => all.sound = up_to(LOUDEST, all.sound),
                 "music" => all.music = up_to(LOUDEST, all.music),
-                "full" => all.full = value == "1",
+                "full" if !cfg!(target_arch = "wasm32") => all.full = value == "1",
                 "level" => all.level = Level::ALL[up_to(Level::ALL.len() - 1, 0)],
                 "measured" => all.measured = number.filter(|n| (1..5).contains(n)).map(|n| Level::ALL[n]),
                 "own" => {
@@ -156,7 +156,7 @@ impl Settings {
 
     fn save(&self) {
         let Some(folder) = folder().filter(|_| self.kept) else { return };
-        if let Err(e) = std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(folder.join("settings"), self.write())) {
+        if let Err(e) = crate::disk::create_dir_all(&folder).and_then(|_| crate::disk::write(folder.join("settings"), self.write())) {
             warn!("could not save the settings: {e}");
         }
     }
@@ -177,11 +177,13 @@ impl Settings {
 
     /// What there is to draw now.
     pub fn graphics(&self) -> Graphics {
-        match self.level {
+        let parts = match self.level {
             Level::Own => self.own,
-            Level::Auto => self.measured.unwrap_or(Level::High).parts(),
+            Level::Auto => self.measured.unwrap_or(if cfg!(target_arch = "wasm32") { Level::Medium } else { Level::High }).parts(),
             level => level.parts(),
-        }
+        };
+        let smooth = if cfg!(target_arch = "wasm32") { parts.smooth.min(1) } else { parts.smooth };
+        Graphics { smooth, ..parts }
     }
 
     /// Changes one part. The others stay as they are now.

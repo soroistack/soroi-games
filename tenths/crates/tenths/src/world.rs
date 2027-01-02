@@ -6,11 +6,17 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use bevy::asset::uuid_handle;
+#[cfg(target_arch = "wasm32")]
+use bevy::{
+    mesh::PrimitiveTopology,
+    render::{Render, RenderApp, RenderSystems, mesh::{RenderMesh, allocator::allocate_and_free_meshes}, render_asset::ExtractedAssets},
+};
 use bevy::camera::visibility::{RenderLayers, VisibilityRange};
 use bevy::light::{CascadeShadowConfigBuilder, NotShadowCaster};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureFormat};
 use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
 use bevy::shader::ShaderRef;
@@ -30,6 +36,7 @@ use crate::library::{Library, TRACKS};
 use crate::mist::Around;
 use crate::moving;
 use crate::noise::smoothstep;
+use crate::parcel::{Drawn, Sewn};
 use crate::river::River;
 use crate::road;
 use crate::scenery::palm;
@@ -50,15 +57,26 @@ pub struct WorldPlugin;
 
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
-        add_shader(app, &SURFACE_SHADER, &include_str!("surface.wesl").replace("//#soil", include_str!("soil.wesl.txt")), "tenths/surface.wesl");
+        let surface = include_str!("surface.wesl").replace("//#soil", include_str!("soil.wesl.txt"));
+        #[cfg(target_arch = "wasm32")]
+        let surface = surface.replace("(detail, smooth_", "(detail, tiles");
+        add_shader(app, &SURFACE_SHADER, &surface, "tenths/surface.wesl");
         add_shader(app, &SEA_SHADER, include_str!("sea.wesl"), "tenths/sea.wesl");
         add_shader(app, &SWAY_SHADER, include_str!("sway.wesl"), "tenths/sway.wesl");
         add_shader(app, &POND_SHADER, include_str!("pond.wesl"), "tenths/pond.wesl");
         // They take a second, so they are made while the window opens.
-        let pictures = std::thread::spawn(|| {
-            std::thread::scope(|scope| [scope.spawn(textures::detail), scope.spawn(flora_art::leaves), scope.spawn(textures::twig)].map(done))
-        });
-        app.insert_resource(Pictures(Mutex::new(Some(pictures))));
+        let (send, pictures) = channel();
+        for i in 0..3 {
+            let send = send.clone();
+            crate::threads::errands(0, |i: usize| Drawn([textures::detail, flora_art::leaves, textures::twig][i]()), vec![i], move |one| {
+                let _ = send.send((i, one));
+            });
+        }
+        app.insert_resource(Pictures(Mutex::new(pictures)));
+        #[cfg(target_arch = "wasm32")]
+        app.add_systems(PreUpdate, hang).sub_app_mut(RenderApp).add_systems(Render, unbound.in_set(RenderSystems::PrepareAssets).before(allocate_and_free_meshes));
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_systems(Startup, hang.after(prepare));
         let hour = app.world().get_resource::<Shot>().and_then(|s| s.hour);
         app.add_plugins((MaterialPlugin::<Ground>::default(), MaterialPlugin::<Sea>::default(), MaterialPlugin::<Pond>::default()))
             .init_resource::<Builder>()
@@ -75,7 +93,7 @@ impl Plugin for WorldPlugin {
 
 /// The surface, the leaves and the twig, on their way.
 #[derive(Resource)]
-struct Pictures(Mutex<Option<std::thread::JoinHandle<[Image; 3]>>>);
+struct Pictures(Mutex<Receiver<(usize, Drawn)>>);
 
 /// The most players on one screen.
 pub const SEATS: usize = 4;
@@ -350,8 +368,8 @@ struct Light {
 type Lot = Vec<(Handle<Mesh>, bool)>;
 
 /// Cuts a shape into squares.
-fn sew(shape: Shape, size: f32) -> Vec<(Mesh, bool)> {
-    shape.squares(size).into_iter().map(|(part, land)| (part.mesh(), land)).collect()
+fn sew(shape: Shape, size: f32) -> Vec<(Sewn, bool)> {
+    shape.squares(size).into_iter().map(|(part, land)| (Sewn(part.mesh()), land)).collect()
 }
 
 /// How far you see grass, bushes and faces of rock.
@@ -366,9 +384,11 @@ struct Freight<'a> {
 }
 
 impl Freight<'_> {
-    fn add(&mut self, mesh: Mesh) -> Handle<Mesh> {
+    fn add(&mut self, Sewn(mesh): Sewn) -> Handle<Mesh> {
         let handle = self.meshes.reserve_handle();
-        self.waiting.push((handle.clone(), mesh));
+        if mesh.count_vertices() > 0 {
+            self.waiting.push((handle.clone(), mesh));
+        }
         handle
     }
 }
@@ -379,18 +399,19 @@ const HURRY: usize = 160_000;
 /// How many trees come into leaf in a frame. Until then their simple shapes stand there.
 const SPROUT: usize = 200;
 
-fn lay_out(sewn: Vec<(Mesh, bool)>, meshes: &mut Freight) -> Lot {
+fn lay_out(sewn: Vec<(Sewn, bool)>, meshes: &mut Freight) -> Lot {
     sewn.into_iter().map(|(mesh, land)| (meshes.add(mesh), land)).collect()
 }
 
 /// A road as meshes that are not on the graphics card yet.
+#[derive(Serialize, Deserialize)]
 struct RoadCut {
-    solid: Vec<(Mesh, bool)>,
-    lamps: Mesh,
-    arrows: Option<Mesh>,
-    gates: Vec<Mesh>,
-    pads: Option<Mesh>,
-    water: Option<Mesh>,
+    solid: Vec<(Sewn, bool)>,
+    lamps: Sewn,
+    arrows: Option<Sewn>,
+    gates: Vec<Sewn>,
+    pads: Option<Sewn>,
+    water: Option<Sewn>,
     heads: Vec<Vec3>,
 }
 
@@ -398,11 +419,11 @@ impl RoadCut {
     fn new(road: road::Road) -> RoadCut {
         RoadCut {
             solid: sew(road.solid, 90.0),
-            lamps: road.lamps.mesh(),
-            arrows: road.arrows.some_mesh(),
-            gates: road.gates.into_iter().map(Shape::mesh).collect(),
-            pads: road.pads.some_mesh(),
-            water: road.water.some_mesh(),
+            lamps: Sewn(road.lamps.mesh()),
+            arrows: road.arrows.some_mesh().map(Sewn),
+            gates: road.gates.into_iter().map(|g| Sewn(g.mesh())).collect(),
+            pads: road.pads.some_mesh().map(Sewn),
+            water: road.water.some_mesh().map(Sewn),
             heads: road.heads,
         }
     }
@@ -487,35 +508,54 @@ struct Set {
     puddles: Handle<Image>,
 }
 
+#[derive(Serialize, Deserialize)]
 enum Done {
     Lid(usize, Weather, Box<Sky>),
     Sky(usize, Box<Sky>),
     Set(String, Box<Raw>),
 }
 
+#[derive(Serialize, Deserialize)]
+enum Job {
+    Lid(usize, Weather, f32),
+    Sky(usize),
+    Set(Arc<Track>),
+}
+
+impl Job {
+    fn done(self) -> Done {
+        match self {
+            Job::Lid(mood, weather, tone) => Done::Lid(mood, weather, Box::new(Sky::new(mood, Some(tone)))),
+            Job::Sky(mood) => Done::Sky(mood, Box::new(Sky::new(mood, None))),
+            Job::Set(track) => Done::Set(track.base().to_string(), Box::new(Raw::new(&track))),
+        }
+    }
+}
+
 /// A set as it comes from its thread.
+#[derive(Serialize, Deserialize)]
 struct Raw {
     road: RoadCut,
-    solid: Vec<(Mesh, bool)>,
-    ground: Vec<(Mesh, bool)>,
-    folk: Vec<[Mesh; 2]>,
-    plants: [Vec<(Mesh, bool)>; 3],
-    glow: Option<Mesh>,
+    solid: Vec<(Sewn, bool)>,
+    ground: Vec<(Sewn, bool)>,
+    folk: Vec<[Sewn; 2]>,
+    plants: [Vec<(Sewn, bool)>; 3],
+    glow: Option<Sewn>,
     heads: Vec<Vec3>,
-    river: Option<Mesh>,
+    river: Option<Sewn>,
     life: Life,
     stands: Vec<Vec3>,
     trees: Vec<land::Tree>,
     rotors: Vec<(Vec3, f32)>,
-    sights: Vec<(Mesh, Vec<Act>)>,
-    chart: Image,
+    sights: Vec<(Sewn, Vec<Act>)>,
+    chart: Drawn,
     chart_at: Vec3,
-    puddles: Image,
+    puddles: Drawn,
 }
 
 impl Raw {
     fn new(track: &Track) -> Raw {
-        std::thread::scope(|scope| {
+        crate::threads::scope(|scope| {
         let road = scope.spawn(|| RoadCut::new(road::build(track)));
         let puddles = scope.spawn(|| puddles(track));
         let land = land::build(track);
@@ -537,25 +577,25 @@ impl Raw {
             solid: [solid, woods].concat(),
             ground: [ground, far].concat(),
             plants: [grass, near, cliffs],
-            folk: land.folk.meshes(),
-            glow: land.glow.some_mesh(),
+            folk: land.folk.meshes().into_iter().map(|two| two.map(Sewn)).collect(),
+            glow: land.glow.some_mesh().map(Sewn),
             heads: land.heads,
-            river: land.river.some_mesh(),
+            river: land.river.some_mesh().map(Sewn),
             life: land.life,
             stands: land.stands,
             trees: land.trees,
             rotors: land.rotors,
-            sights: land.sights.into_iter().map(|(shape, acts)| (shape.mesh(), acts)).collect(),
-            chart,
+            sights: land.sights.into_iter().map(|(shape, acts)| (Sewn(shape.mesh()), acts)).collect(),
+            chart: Drawn(chart),
             chart_at: land.chart_at,
-            puddles: done(puddles),
+            puddles: Drawn(done(puddles)),
         }
         })
     }
 }
 
 /// What a thread has made.
-pub fn done<T>(work: std::thread::ScopedJoinHandle<T>) -> T {
+pub fn done<T>(work: crate::threads::ScopedJoinHandle<T>) -> T {
     work.join().expect("the land is made")
 }
 
@@ -611,11 +651,11 @@ impl Builder {
         }
     }
 
-    fn work(&self, job: impl FnOnce() -> Done + Send + 'static) {
+    fn work(&self, job: Job) {
         let send = self.send.lock().unwrap().clone();
-        std::thread::spawn(move || {
+        crate::threads::errands(0, Job::done, vec![job], move |made| {
             // Nobody listens any more once the game closes.
-            let _ = send.send(job());
+            let _ = send.send(made);
         });
     }
 }
@@ -666,10 +706,10 @@ impl Light {
         let light = Light {
             sun: sky.sun,
             lux: sky.lux,
-            air: images.add(sky.air),
-            clouds: images.add(sky.clouds),
-            diffuse: images.add(sky.diffuse),
-            shiny: images.add(sky.shiny),
+            air: images.add(sky.air.0),
+            clouds: images.add(sky.clouds.0),
+            diffuse: images.add(sky.diffuse.0),
+            shiny: images.add(sky.shiny.0),
         };
         (light, sky.lid)
     }
@@ -687,16 +727,14 @@ pub fn mood_of(track: &Track, hour: Option<usize>) -> usize {
 fn prepare(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut images: ResMut<Assets<Image>>,
-    mut pictures: ResMut<Pictures>,
+    images: Res<Assets<Image>>,
     mut glows: ResMut<Assets<Glow>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let mut glow = |color: LinearRgba| {
         materials.add(StandardMaterial { base_color: Color::BLACK, emissive: color, ..default() })
     };
-    let pictures = pictures.0.get_mut().unwrap().take().expect("only once").join().expect("the pictures are made");
-    let [detail, leaves, twig] = pictures.map(|p| images.add(p));
+    let [detail, leaves, twig] = std::array::from_fn(|_| images.reserve_handle());
     let pads = glows.add(Glow::new(amber().with_alpha(2.5)));
     commands.insert_resource(Kit {
         detail,
@@ -718,6 +756,13 @@ fn prepare(
     commands.insert_resource(Pads(pads));
 }
 
+fn hang(mut pictures: ResMut<Pictures>, kit: Res<Kit>, mut images: ResMut<Assets<Image>>) {
+    let pictures = pictures.0.get_mut().unwrap();
+    while let Some((i, one)) = if cfg!(target_arch = "wasm32") { pictures.try_recv().ok() } else { pictures.recv().ok() } {
+        images.insert([&kit.detail, &kit.leaves, &kit.twig][i], one.0).expect("its place is kept for it");
+    }
+}
+
 fn receive(
     mut builder: ResMut<Builder>,
     shot: Option<Res<Shot>>,
@@ -736,27 +781,26 @@ fn receive(
     let weather = entry.track.weather;
     if let Some(weather) = weather.filter(|w| !builder.lids_asked.contains(&(mood, *w))) {
         builder.lids_asked.push((mood, weather));
-        builder.work(move || Done::Lid(mood, weather, Box::new(Sky::new(mood, Some(tone(weather) * if MOODS[mood].lamps > 5.0 { 2.3 } else { 1.0 })))));
+        builder.work(Job::Lid(mood, weather, tone(weather) * if MOODS[mood].lamps > 5.0 { 2.3 } else { 1.0 }));
     }
     // The sky in view first, then those of the other tracks one by one while nobody waits.
     let waiting = (0..MOODS.len()).any(|i| builder.skies[i] && builder.lights[i].is_none());
     let usual = |i: usize| library.entries.iter().flatten().any(|e| mood_of(&e.track, None) == i);
     let next = if builder.skies[mood] || weather.is_some() {
-        (0..MOODS.len()).find(|&i| !waiting && shot.is_none() && !builder.skies[i] && usual(i))
+        (0..MOODS.len()).find(|&i| !waiting && shot.is_none() && !cfg!(target_arch = "wasm32") && !builder.skies[i] && usual(i))
     } else {
         Some(mood)
     };
     if let Some(mood) = next {
         builder.skies[mood] = true;
-        builder.work(move || Done::Sky(mood, Box::new(Sky::new(mood, None))));
+        builder.work(Job::Sky(mood));
     }
     // The track in view first. In the menu and after a race the next ones come one by one, so they are there when you go on.
-    let idle = shot.is_none() && (*screen.get() == Screen::Menu || done) && builder.asked.len() == builder.sets.len();
+    let idle = shot.is_none() && !cfg!(target_arch = "wasm32") && (*screen.get() == Screen::Menu || done) && builder.asked.len() == builder.sets.len();
     let others = (1..TRACKS).filter(|_| idle).filter_map(|step| library.in_usual_state((library.selected + step) % TRACKS)).map(|e| &e.track);
     if let Some(track) = std::iter::once(&entry.track).chain(others).find(|t| !builder.asked.iter().any(|a| a == t.base())) {
         builder.asked.push(track.base().to_string());
-        let track = Arc::clone(track);
-        builder.work(move || Done::Set(track.base().to_string(), Box::new(Raw::new(&track))));
+        builder.work(Job::Set(Arc::clone(track)));
     }
     let builder = &mut *builder;
     // Pictures wait for the world, a game does not.
@@ -781,8 +825,8 @@ fn receive(
             }
             Some(Done::Set(id, set)) => {
                 // The challenges come and go, so only the last few stay.
-                let old: Vec<String> = builder.asked.iter().filter(|a| a.starts_with("challenge-")).cloned().collect();
-                for one in old.iter().rev().skip(4).filter(|a| Some(a.as_str()) != builder.shown.0.split('~').next()) {
+                let old: Vec<String> = builder.asked.iter().filter(|a| cfg!(target_arch = "wasm32") || a.starts_with("challenge-")).cloned().collect();
+                for one in old.iter().rev().skip(if cfg!(target_arch = "wasm32") { 1 } else { 4 }).filter(|a| Some(a.as_str()) != builder.shown.0.split('~').next()) {
                     builder.asked.retain(|a| a != one);
                     builder.sets.remove(one);
                 }
@@ -801,9 +845,9 @@ fn receive(
                     trees: set.trees,
                     rotors: set.rotors,
                     sights: set.sights.into_iter().map(|(mesh, acts)| (freight.add(mesh), acts)).collect(),
-                    chart: images.add(set.chart),
+                    chart: images.add(set.chart.0),
                     chart_at: set.chart_at,
-                    puddles: images.add(set.puddles),
+                    puddles: images.add(set.puddles.0),
                 };
                 let waiting = freight.waiting;
                 builder.arriving.push(Arriving { id, set, waiting });
@@ -816,6 +860,15 @@ fn receive(
     }
     let wanted = builder.arriving.iter().any(|a| a.id == entry.track.base());
     unload(builder, &mut meshes, if wanted { HURRY } else { CALM });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn unbound(mut fresh: ResMut<ExtractedAssets<RenderMesh>>) {
+    for (_, mesh) in &mut fresh.extracted {
+        if mesh.primitive_topology() == PrimitiveTopology::TriangleList {
+            mesh.final_aabb = None;
+        }
+    }
 }
 
 /// Sends the next meshes to the graphics card, about this many corners. A set is there when all of its meshes are.
@@ -967,7 +1020,8 @@ fn show(
     });
     next.grounds.push(next.folk.clone());
     for [near, far] in &set.folk {
-        for (mesh, from, to) in [(near, 0.0, FACES), (far, FACES, 900.0)] {
+        let faces = if cfg!(target_arch = "wasm32") { 0.0 } else { FACES };
+        for (mesh, from, to) in [(near, 0.0, faces), (far, faces, 900.0)] {
             commands.spawn((
                 Scenery,
                 Mesh3d(mesh.clone()),
@@ -1213,7 +1267,7 @@ fn reach(seats: Query<&Seat>, settings: Res<Settings>, mut all: Query<(Ref<Reach
         let end = |at: f32| if grows > 0.0 && at >= 900.0 { at } else { at * grows * if small { SMALL } else { 1.0 } };
         let (from, to) = (end(reach.0), end(reach.1) + if grows > 0.0 { reach.3 } else { 0.0 });
         // One shape of a tree melts into the next.
-        let soft = if reach.2 { 1.0 } else { 1.14 };
+        let soft = if reach.2 || cfg!(target_arch = "wasm32") { 1.0 } else { 1.14 };
         (range.start_margin, range.end_margin) = (from..from * soft, to..to * soft);
     }
     *was = small;
@@ -1233,7 +1287,7 @@ fn shadows(
     let menu = screen.get().flies();
     let reach = settings.graphics().shadow();
     let (far, steps) = match reach {
-        _ if menu => (700.0, 3),
+        _ if menu => (700.0, if cfg!(target_arch = "wasm32") { 1 } else { 3 }),
         Some(reach) if count < 2 => reach,
         _ if count > 2 => (45.0, 1),
         _ => (70.0, 1),

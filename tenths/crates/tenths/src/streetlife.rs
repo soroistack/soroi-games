@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bevy::camera::visibility::VisibilityRange;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 use fastrand::Rng;
 use tenths_sim::ground::Land;
 use tenths_sim::track::Track;
@@ -70,7 +71,7 @@ pub struct Swings {
 }
 
 /// One being of a track, not yet on the screen.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Being {
     Rides { body: usize, way: Arc<[Vec3]>, speed: f32, from: f32 },
     Walks { body: usize, way: Arc<[Vec3]>, speed: f32, from: f32 },
@@ -79,7 +80,7 @@ enum Being {
     Rolls { way: Arc<[Vec3]>, speed: f32, from: f32 },
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Life(Vec<Being>);
 
 /// Who lives beside this track.
